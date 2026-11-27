@@ -112,3 +112,17 @@ Before tagging or releasing any milestone:
    - Upstream repo `git status` — **100% clean**.
    - `ps5-native-tool self --inspect` — `integrity: valid`, `0 unresolved U imports`.
    - Sync both remotes cleanly (`git push all main --tags`).
+
+---
+
+## 6. PS5 Home Screen Artwork (`shadowmount`), Per-User Saves & Builder AppImage Checklist
+
+1. **PS5 Home Screen 4K Background (`shadowmount` Exact 4-File Layout):**
+   - `shadowmount` mirrors `/data/homebrew/<TITLE_ID>/sce_sys/` → `/user/appmeta/<TITLE_ID>/`.
+   - PS5 ShellUI displays the full-screen Home background **only** when `sce_sys/` contains `pic0.dds` and `pic1.dds` as **`3840x2160` `DX10` `DXGI_FORMAT_BC7_UNORM` (`dxgi_fmt=98`, `8,294,548` bytes exact)** alongside `icon0.png` (`512x512`) and `param.json` (do not ship conflicting `pic0.png`/`pic1.png` inside `appmeta`). Reuse `builder/bc7_dds.py` directly!
+2. **Per-User PS5 Save Isolation:**
+   - Call `sceUserServiceGetInitialUser(&uid)` at startup and route saves to `/data/<port>/saves/user_<uid_hex>/` so every PS5 user profile keeps independent saves.
+3. **FMEM (`720 MiB`) Telemetry Discipline:**
+   - Always log both `dmem_free` and `fmem_free` in the watchdog. Keep FMEM `>= 100 MiB` free during scene transitions and test mode-to-mode switches (e.g., side modes → main 3D world) at 1440p.
+4. **Standardized Builder AppImage & Public Repo Hygiene:**
+   - Reuse the `dkb-ps5-recomp/builder/` stack: Obsidian & Gold PyQt6 UI (bilingual ES/EN), unified **Folder OR File** input (`.nup`/`.nx`/`.xci`/`.nsp`/`.zip`/`.7z`/`.tar*`), built-in 4K `BC7_UNORM` cover composer (`builder/bc7_dds.py`), writable default output path in AppImage mode (never `/tmp/.mount_*`), save-safe FTP deploy, full **ES + EN** documentation (`README.md`, `CREDITS.md`, `LICENSE`, `docs/*.md` + `.en.md`/`.es.md`), and **zero hardcoded personal paths or copyrighted assets** (`git grep` + `pytest` gate before every push/release).
