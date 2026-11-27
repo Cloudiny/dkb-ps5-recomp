@@ -89,3 +89,17 @@ Antes de etiquetar o publicar cualquier hito:
    - Repo upstream `git status` → **100% limpio**.
    - `ps5-native-tool self --inspect` → `integrity: valid`, `0` símbolos `U` sin resolver.
    - Sincronización dual limpia (`git push all main --tags`).
+
+---
+
+## 6. Portada 4K en Menú PS5 (`shadowmount`), Saves por Usuario y Estándar del AppImage
+
+1. **Fondo 4K del Menú PS5 (`shadowmount` — Esquema Exacto de 4 Archivos):**
+   - `shadowmount` copia `/data/homebrew/<TITLE_ID>/sce_sys/` → `/user/appmeta/<TITLE_ID>/`.
+   - PS5 ShellUI muestra el fondo 4K completo **solo** cuando `sce_sys/` incluye `pic0.dds` y `pic1.dds` en **`3840x2160` `DX10` `DXGI_FORMAT_BC7_UNORM` (`dxgi_fmt=98`, `8,294,548` bytes exactos)** junto con `icon0.png` (`512x512`) y `param.json` (sin dejar `pic0.png`/`pic1.png` en conflicto en `appmeta`). Reutilizar `builder/bc7_dds.py` directamente.
+2. **Partidas Guardadas Independientes por Usuario PS5:**
+   - Consultar `sceUserServiceGetInitialUser(&uid)` al arrancar y aislar las partidas en `/data/<port>/saves/user_<uid_hex>/` para que cada perfil de PS5 tenga sus propios saves.
+3. **Disciplina de `FMEM` (`720 MiB`):**
+   - Registrar siempre tanto `dmem_free` como `fmem_free` en el watchdog. Vigilar que `fmem_free` mantenga margen (`>= 100 MiB`) en transiciones entre modos y pruebas a 1440p.
+4. **Estándar del Builder AppImage e Higiene del Repositorio:**
+   - Reutilizar la base de `dkb-ps5-recomp/builder/`: interfaz PyQt6 Obsidian & Gold (bilingüe ES/EN), soporte unificado de **Carpeta O Archivo** (`.nup`/`.nx`/`.xci`/`.nsp`/`.zip`/`.7z`/`.tar*`), generador 4K `BC7_UNORM` integrado (`builder/bc7_dds.py`), ruta de salida escribible en modo AppImage (nunca `/tmp/.mount_*`), despliegue FTP save-safe, documentación **100% bilingüe ES + EN** (`README.md`, `CREDITS.md`, `LICENSE`, `docs/`) y **cero rutas personales hardcodeadas ni archivos con derechos de autor** (compuerta `git grep` + `pytest` antes de cada push/release).
