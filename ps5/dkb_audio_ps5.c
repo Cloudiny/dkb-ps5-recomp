@@ -34,6 +34,9 @@ typedef struct DkbAudioRing {
 } DkbAudioRing;
 
 static int16_t dkb_f32_to_s16(float x) {
+    if (!(x == x)) {
+        return 0;
+    }
     if (x > 1.0f) {
         x = 1.0f;
     } else if (x < -1.0f) {
@@ -262,7 +265,7 @@ typedef struct DkbAudioOutStream {
     pthread_t thread;
     int has_thread;
     DkbAudioRing ring;
-    int16_t grain_s16[DKB_AUDIO_GRAIN_FRAMES * 2u];
+    _Alignas(64) int16_t grain_s16[DKB_AUDIO_GRAIN_FRAMES * 2u];
 } DkbAudioOutStream;
 
 static int g_audio_inited = 0;
@@ -325,10 +328,12 @@ DkbAudioOutStream *dkb_audio_open(
     void *userdata,
     void *stream_handle
 ) {
-    DkbAudioOutStream *s = (DkbAudioOutStream *)calloc(1, sizeof(*s));
-    if (s == NULL) {
+    void *raw_mem = NULL;
+    if (posix_memalign(&raw_mem, 64u, sizeof(DkbAudioOutStream)) != 0 || raw_mem == NULL) {
         return NULL;
     }
+    DkbAudioOutStream *s = (DkbAudioOutStream *)raw_mem;
+    memset(s, 0, sizeof(*s));
 
     s->channels = (channels > 0) ? channels : 2;
     s->freq = (freq > 0) ? freq : (int)DKB_AUDIO_SAMPLE_RATE;

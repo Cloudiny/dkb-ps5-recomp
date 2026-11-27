@@ -9,6 +9,7 @@
 #include <vulkan/vulkan.h>
 
 extern PFN_vkVoidFunction vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName);
+extern void dkb_fg_bridge_note_frame(uint64_t frame_count) __attribute__((weak));
 
 static VkInstance g_dkb_vk_instance = VK_NULL_HANDLE;
 static VkDevice g_dkb_vk_device = VK_NULL_HANDLE;
@@ -17,6 +18,7 @@ static PFN_vkGetDeviceProcAddr g_dkb_vk_get_dev_proc = NULL;
 static uint64_t g_dkb_vk_global_gen = 1u;
 static uint64_t g_dkb_vk_inst_gen = 1u;
 static uint64_t g_dkb_vk_dev_gen = 1u;
+static uint64_t g_dkb_vk_present_frames = 0u;
 
 static PFN_vkAcquireNextImage2KHR s_pfn_vkAcquireNextImage2KHR = NULL;
 static uint64_t s_gen_vkAcquireNextImage2KHR = 0u;
@@ -3475,8 +3477,8 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentI
     uint64_t cur_gen = __atomic_load_n(&g_dkb_vk_dev_gen, __ATOMIC_ACQUIRE);
     uint64_t cached_gen = __atomic_load_n(&s_gen_vkQueuePresentKHR, __ATOMIC_ACQUIRE);
     PFN_vkQueuePresentKHR fn = (__builtin_expect(cached_gen == cur_gen, 1))
-                        ? __atomic_load_n(&s_pfn_vkQueuePresentKHR, __ATOMIC_ACQUIRE)
-                        : NULL;
+                                   ? __atomic_load_n(&s_pfn_vkQueuePresentKHR, __ATOMIC_ACQUIRE)
+                                   : NULL;
     if (__builtin_expect(!fn, 0)) {
         fn = (PFN_vkQueuePresentKHR)dkb_vk_resolve_device("vkQueuePresentKHR", VK_NULL_HANDLE);
         if (fn && __atomic_load_n(&g_dkb_vk_dev_gen, __ATOMIC_ACQUIRE) == cur_gen) {
@@ -3484,7 +3486,11 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentI
             __atomic_store_n(&s_gen_vkQueuePresentKHR, cur_gen, __ATOMIC_RELEASE);
         }
     }
-    return fn ? fn(queue, pPresentInfo) : VK_ERROR_EXTENSION_NOT_PRESENT;
+    VkResult res = fn ? fn(queue, pPresentInfo) : VK_ERROR_EXTENSION_NOT_PRESENT;
+    if ((res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR) && dkb_fg_bridge_note_frame) {
+        dkb_fg_bridge_note_frame(__atomic_add_fetch(&g_dkb_vk_present_frames, 1u, __ATOMIC_RELAXED));
+    }
+    return res;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo* pSubmits, VkFence fence) {

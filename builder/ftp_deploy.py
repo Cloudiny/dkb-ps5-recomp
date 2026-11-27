@@ -14,8 +14,23 @@ from typing import Any
 from builder import PROJECT_ROOT, REMOTE_DATA_ROOT, REMOTE_TITLE_ROOT, TITLE_ID
 
 DEFAULT_TITLE_DIR = PROJECT_ROOT / "out" / f"{TITLE_ID}-vulkan"
-DEFAULT_PROMPTS_DIR = PROJECT_ROOT / "build" / "romfs-patches-playstation"
+PROMPTS_DIR_NAMES: dict[str, str] = {
+    "western": "romfs-patches-ps",
+    "nintendo": "romfs-patches-ps-nintendo",
+}
+DEFAULT_PROMPTS_DIR = PROJECT_ROOT / "build" / PROMPTS_DIR_NAMES["western"]
+DEFAULT_PROMPTS_NINTENDO_DIR = PROJECT_ROOT / "build" / PROMPTS_DIR_NAMES["nintendo"]
 DEFAULT_SHADER_CACHE_DIR = PROJECT_ROOT / "build" / "shader-cache"
+
+ALWAYS_UPLOAD_NAMES: frozenset[str] = frozenset(
+    {
+        "dkb_xlate.id",
+        "dkb.ini",
+        "param.json",
+        "manifest.tsv",
+    }
+)
+SIZE_SKIP_MIN_BYTES = 65536  # 64 KiB
 
 ALLOWED_REMOTE_PREFIXES: tuple[str, ...] = (
     REMOTE_TITLE_ROOT,
@@ -29,7 +44,8 @@ PLANNED_REMOTE_DIRS: tuple[str, ...] = (
     f"{REMOTE_DATA_ROOT}/logs",
     f"{REMOTE_DATA_ROOT}/mesa-cache",
     f"{REMOTE_DATA_ROOT}/shader-cache",
-    f"{REMOTE_DATA_ROOT}/romfs-patches-playstation",
+    f"{REMOTE_DATA_ROOT}/romfs-patches-ps",
+    f"{REMOTE_DATA_ROOT}/romfs-patches-ps-nintendo",
     f"{REMOTE_DATA_ROOT}/game",
     f"{REMOTE_DATA_ROOT}/aoc-0",
     PROTECTED_SAVE_PREFIX,
@@ -37,6 +53,40 @@ PLANNED_REMOTE_DIRS: tuple[str, ...] = (
     f"{REMOTE_TITLE_ROOT}/sce_module",
     f"{REMOTE_TITLE_ROOT}/sce_sys",
 )
+
+
+def prompts_dir_name_for_layout(layout: str = "western") -> str:
+    """Map layout ('western'|'nintendo') to upstream romfs.c:500-525 overlay folder name."""
+    if layout not in PROMPTS_DIR_NAMES:
+        raise ValueError(f"Unsupported prompts layout {layout!r}; expected one of {tuple(PROMPTS_DIR_NAMES)}")
+    return PROMPTS_DIR_NAMES[layout]
+
+
+def default_prompts_dir(layout: str = "western") -> Path:
+    """Return local build overlay directory for *layout*."""
+    return PROJECT_ROOT / "build" / prompts_dir_name_for_layout(layout)
+
+
+def should_skip_by_size(
+    remote_path: str,
+    local_size: int,
+    remote_size: int | None,
+    *,
+    force: bool = False,
+) -> bool:
+    """Return True if *remote_path* may be skipped by matching FTP SIZE.
+
+    Small files (<= 64 KiB) and mutable control/config/manifest files
+    (``dkb_xlate.id``, ``dkb.ini``, ``param.json``, ``manifest.tsv``) are
+    always uploaded so same-size updates are never skipped.
+    """
+    if force or remote_size is None:
+        return False
+    if local_size <= SIZE_SKIP_MIN_BYTES:
+        return False
+    if posixpath.basename(remote_path) in ALWAYS_UPLOAD_NAMES:
+        return False
+    return remote_size == local_size
 
 
 class ProtectedSavePathError(PermissionError, ValueError):
@@ -268,6 +318,7 @@ def _build_full_upload_plan(
     *,
     dkb_ini: Path | None = None,
     prompts_dir: Path | None = None,
+    prompts_layout: str = "western",
     shader_cache_dir: Path | None = None,
     game_dir: Path | None = None,
     include_shaders: bool = False,
@@ -310,9 +361,15 @@ def _build_full_upload_plan(
         plan.append((aoc_idx, _assert_writable_remote(f"{REMOTE_DATA_ROOT}/aoc-0/aoc-index.bin")))
 
     if include_prompts and prompts_dir is not None and Path(prompts_dir).is_dir():
+        resolved_prompts = Path(prompts_dir)
+        remote_prompts_name = (
+            PROMPTS_DIR_NAMES["nintendo"]
+            if prompts_layout == "nintendo" or resolved_prompts.name == PROMPTS_DIR_NAMES["nintendo"]
+            else prompts_dir_name_for_layout(prompts_layout)
+        )
         extra_dirs, prompt_uploads = _collect_tree_uploads(
-            Path(prompts_dir),
-            f"{REMOTE_DATA_ROOT}/romfs-patches-playstation",
+            resolved_prompts,
+            f"{REMOTE_DATA_ROOT}/{remote_prompts_name}",
         )
         dirs.extend(extra_dirs)
         plan.extend(prompt_uploads)
@@ -349,6 +406,7 @@ def deploy_full_title(
     *,
     dkb_ini: Path | None = None,
     prompts_dir: Path | None = DEFAULT_PROMPTS_DIR,
+    prompts_layout: str = "western",
     shader_cache_dir: Path | None = DEFAULT_SHADER_CACHE_DIR,
     game_dir: Path | None = None,
     include_shaders: bool = False,
@@ -360,10 +418,16 @@ def deploy_full_title(
 ) -> DeployResult:
     """Deploy the complete PPSA99200 bundle and PS5 data layout over passive FTP."""
     resolved_title = Path(title_dir)
+    resolved_prompts = (
+        default_prompts_dir(prompts_layout)
+        if prompts_dir == DEFAULT_PROMPTS_DIR and prompts_layout == "nintendo"
+        else prompts_dir
+    )
     dirs, plan = _build_full_upload_plan(
         resolved_title,
         dkb_ini=dkb_ini,
-        prompts_dir=prompts_dir,
+        prompts_dir=resolved_prompts,
+        prompts_layout=prompts_layout,
         shader_cache_dir=shader_cache_dir,
         game_dir=game_dir,
         include_shaders=include_shaders,
@@ -396,9 +460,10 @@ def deploy_full_title(
 
         for local_path, remote_path in plan:
             local_size = local_path.stat().st_size
-            if not force:
+            basename = posixpath.basename(remote_path)
+            if not force and local_size > SIZE_SKIP_MIN_BYTES and basename not in ALWAYS_UPLOAD_NAMES:
                 remote_size = deployer.size_if_exists(remote_path)
-                if remote_size is not None and remote_size == local_size:
+                if should_skip_by_size(remote_path, local_size, remote_size, force=force):
                     skipped.append(remote_path)
                     _log(f"skip (SIZE={local_size}): {remote_path}")
                     continue

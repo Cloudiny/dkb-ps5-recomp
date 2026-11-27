@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# dkb-ps5-recomp — Generate PlayStation button prompt RomFS overlays (romfs-patches-playstation/).
+# dkb-ps5-recomp — Generate PlayStation button prompt RomFS overlays (romfs-patches-ps{,-nintendo}/).
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Wrapper around ../dkb-pc-recomp/tools/dkb_ps_prompts.py for PS5 RomFS prompt overlays."""
 
@@ -18,13 +18,25 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 UPSTREAM_ROOT = PROJECT_ROOT.parent / "dkb-pc-recomp"
 UPSTREAM_TOOLS = UPSTREAM_ROOT / "tools"
 UPSTREAM_PS_PROMPTS = UPSTREAM_TOOLS / "dkb_ps_prompts.py"
-DEFAULT_OUT_DIR = PROJECT_ROOT / "build" / "romfs-patches-playstation"
 
 LAYOUT_MAP: dict[str, str] = {
     "western": "xbox",
     "nintendo": "nintendo",
 }
+LAYOUT_DIR_NAME: dict[str, str] = {
+    "western": "romfs-patches-ps",
+    "nintendo": "romfs-patches-ps-nintendo",
+}
+DEFAULT_OUT_DIR = PROJECT_ROOT / "build" / LAYOUT_DIR_NAME["western"]
 FONT_ARCHIVE_RE = re.compile(r"^Font(_\w+)?\.Nin_Ounce_NVN2\.bfarc\.zs$")
+
+
+def default_out_dir_for_layout(layout: str = "western", build_root: Path | None = None) -> Path:
+    """Return upstream-compatible RomFS overlay directory for *layout* (romfs.c:500-525)."""
+    if layout not in LAYOUT_DIR_NAME:
+        raise ValueError(f"Unsupported --layout {layout!r}; expected one of {tuple(LAYOUT_DIR_NAME)}")
+    root = build_root if build_root is not None else (PROJECT_ROOT / "build")
+    return root / LAYOUT_DIR_NAME[layout]
 
 
 def resolve_upstream_tool(tools_dir: Path = UPSTREAM_TOOLS) -> Path:
@@ -176,7 +188,7 @@ def _build_loose_index(loose_root: Path, archives: list[Path], staging_dir: Path
 
 def generate_ps_prompts(
     romfs_dir: Path,
-    out_dir: Path,
+    out_dir: Path | None = None,
     layout: str = "western",
     *,
     dry_run: bool = False,
@@ -185,14 +197,15 @@ def generate_ps_prompts(
     """Generate PlayStation prompt overlay into *out_dir* (or report plan on *dry_run*)."""
     tool_path = resolve_upstream_tool(tools_dir)
     upstream_layout = map_layout(layout)
+    resolved_out = (out_dir if out_dir is not None else default_out_dir_for_layout(layout)).resolve()
     kind, resolved_root, archives = resolve_romfs_source(romfs_dir)
-    cmd = build_upstream_cmd(tool_path, resolved_root, out_dir.resolve(), layout)
+    cmd = build_upstream_cmd(tool_path, resolved_root, resolved_out, layout)
 
     summary = {
         "upstream_tool": str(tool_path),
         "romfs_kind": kind,
         "romfs_root": str(resolved_root),
-        "out_dir": str(out_dir.resolve()),
+        "out_dir": str(resolved_out),
         "layout": layout,
         "upstream_layout": upstream_layout,
         "font_archives": [p.name for p in archives],
@@ -202,7 +215,6 @@ def generate_ps_prompts(
         return summary
 
     mod = _import_upstream_prompts(tools_dir)
-    resolved_out = out_dir.resolve()
     if kind == "indexed":
         mod.generate(resolved_root, resolved_out, upstream_layout)
     else:
@@ -214,7 +226,7 @@ def generate_ps_prompts(
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Generate PlayStation button prompt RomFS overlays (romfs-patches-playstation/)."
+        description="Generate PlayStation button prompt RomFS overlays (romfs-patches-ps/ or romfs-patches-ps-nintendo/)."
     )
     parser.add_argument(
         "--romfs-dir",
@@ -225,14 +237,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--out-dir",
         type=Path,
-        default=DEFAULT_OUT_DIR,
-        help=f"Output overlay directory (default: {DEFAULT_OUT_DIR}).",
+        default=None,
+        help="Output overlay directory (default: build/romfs-patches-ps for western, build/romfs-patches-ps-nintendo for nintendo).",
     )
     parser.add_argument(
         "--layout",
         choices=tuple(LAYOUT_MAP),
         default="western",
-        help="Face button layout: western (Cross=A/South) or nintendo (Circle=A/East). Default: western.",
+        help="Face button layout: western (Cross=A/South -> romfs-patches-ps) or nintendo (Circle=A/East -> romfs-patches-ps-nintendo). Default: western.",
     )
     parser.add_argument(
         "--check",
@@ -262,9 +274,10 @@ def main(argv: list[str] | None = None) -> int:
             print("ERROR: --romfs-dir is required unless --check is specified", file=sys.stderr)
             return 2
 
+        out_dir = args.out_dir if args.out_dir is not None else default_out_dir_for_layout(args.layout)
         result = generate_ps_prompts(
             romfs_dir=args.romfs_dir,
-            out_dir=args.out_dir,
+            out_dir=out_dir,
             layout=args.layout,
             dry_run=args.dry_run,
         )

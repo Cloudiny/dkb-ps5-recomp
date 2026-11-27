@@ -22,6 +22,7 @@ from builder.ftp_deploy import (
     DEFAULT_PROMPTS_DIR,
     DEFAULT_SHADER_CACHE_DIR,
     DEFAULT_TITLE_DIR,
+    default_prompts_dir,
     deploy_full_title,
 )
 
@@ -45,7 +46,7 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "dry_run": "Dry Run (no network)",
         "force": "Force re-upload (ignore SIZE)",
         "inc_shaders": "Include shader-cache/",
-        "inc_prompts": "Include romfs-patches-playstation/",
+        "inc_prompts": "Include romfs-patches-ps/ (PlayStation prompts)",
         "btn_check": "Check Environment",
         "btn_build": "Build PS5 Bundle",
         "btn_prompts": "Generate PS Prompts",
@@ -80,7 +81,7 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "dry_run": "Simulación Dry Run (sin red)",
         "force": "Forzar reenvío (ignorar SIZE)",
         "inc_shaders": "Incluir shader-cache/",
-        "inc_prompts": "Incluir romfs-patches-playstation/",
+        "inc_prompts": "Incluir romfs-patches-ps/ (prompts PlayStation)",
         "btn_check": "Verificar Entorno",
         "btn_build": "Compilar Paquete PS5",
         "btn_prompts": "Generar Prompts PS",
@@ -458,6 +459,7 @@ class PS5DkbBuilderWindow(QMainWindow):
             self._append_log(f"[ERR] {t['need_game']}")
             return
         layout = self.cmb_prompts_layout.currentText()
+        out_dir = default_prompts_dir(layout)
 
         def _task(log: Callable[[str], None]) -> str:
             cmd = [
@@ -466,14 +468,14 @@ class PS5DkbBuilderWindow(QMainWindow):
                 "--romfs-dir",
                 game_text,
                 "--out-dir",
-                str(DEFAULT_PROMPTS_DIR),
+                str(out_dir),
                 "--layout",
                 layout,
             ]
             proc = subprocess.run(cmd, cwd=PROJECT_ROOT, capture_output=True, text=True, check=True)
             if proc.stdout.strip():
                 log(proc.stdout.strip())
-            return str(DEFAULT_PROMPTS_DIR)
+            return str(out_dir)
 
         self._start_worker(_task)
 
@@ -490,13 +492,16 @@ class PS5DkbBuilderWindow(QMainWindow):
         force = self.chk_force.isChecked()
         inc_shaders = self.chk_shaders.isChecked()
         inc_prompts = self.chk_prompts.isChecked()
+        prompts_layout = self.cmb_prompts_layout.currentText()
+        prompts_dir = default_prompts_dir(prompts_layout)
 
         def _task(log: Callable[[str], None]) -> str:
             res = deploy_full_title(
                 host=host,
                 port=port,
                 title_dir=title_dir,
-                prompts_dir=DEFAULT_PROMPTS_DIR,
+                prompts_dir=prompts_dir,
+                prompts_layout=prompts_layout,
                 shader_cache_dir=DEFAULT_SHADER_CACHE_DIR,
                 include_shaders=inc_shaders,
                 include_prompts=inc_prompts,

@@ -116,29 +116,36 @@ def _stage_full_title(root: Path) -> dict[str, Path]:
     (title_dir / "sce_module").mkdir(parents=True, exist_ok=True)
     (title_dir / "sce_sys").mkdir(parents=True, exist_ok=True)
     (title_dir / "aoc-0").mkdir(parents=True, exist_ok=True)
-    (title_dir / "eboot.bin").write_bytes(b"FSELF_DKB_VULKAN_EBOOT")
-    (title_dir / "sce_module" / "libc.prx").write_bytes(b"FSELF_LIBC_PRX")
+    # Large binaries/archives (> 64 KiB) to exercise SIZE-based incremental skipping.
+    (title_dir / "eboot.bin").write_bytes(b"FSELF_DKB_VULKAN" * 4500)
+    (title_dir / "sce_module" / "libc.prx").write_bytes(b"FSELF_LIBC_PRX!!" * 4500)
     (title_dir / "sce_sys" / "icon0.png").write_bytes(b"\x89PNG\r\n\x1a\nICON0")
     (title_dir / "sce_sys" / "pic0.png").write_bytes(b"\x89PNG\r\n\x1a\nPIC0")
     (title_dir / "sce_sys" / "pic1.png").write_bytes(b"\x89PNG\r\n\x1a\nPIC1")
     (title_dir / "sce_sys" / "param.json").write_text('{"titleId": "PPSA99200"}', encoding="utf-8")
     (title_dir / "dkb.ini").write_text("[display]\nwindow_size = 1920x1080\n", encoding="utf-8")
-    (title_dir / "romfs-index.bin").write_bytes(b"ROMFSIDX" * 16)
-    (title_dir / "aoc-0" / "aoc-index.bin").write_bytes(b"AOCIDX" * 8)
+    (title_dir / "romfs-index.bin").write_bytes(b"ROMFSIDX" * 9000)
+    (title_dir / "aoc-0" / "aoc-index.bin").write_bytes(b"AOCIDX!!" * 9000)
 
-    prompts_dir = root / "build" / "romfs-patches-playstation"
+    prompts_dir = root / "build" / "romfs-patches-ps"
     (prompts_dir / "Font").mkdir(parents=True, exist_ok=True)
-    (prompts_dir / "Font" / "Font.Nin_Ounce_NVN2.bfarc.zs").write_bytes(b"ZSTD_FONT_MAIN")
-    (prompts_dir / "manifest.tsv").write_text("Font/Font.Nin_Ounce_NVN2.bfarc.zs\t14\n", encoding="utf-8")
+    (prompts_dir / "Font" / "Font.Nin_Ounce_NVN2.bfarc.zs").write_bytes(b"ZSTD_FONT_MAIN!!" * 4500)
+    (prompts_dir / "manifest.tsv").write_text("Font/Font.Nin_Ounce_NVN2.bfarc.zs\t72000\n", encoding="utf-8")
+
+    prompts_nintendo_dir = root / "build" / "romfs-patches-ps-nintendo"
+    (prompts_nintendo_dir / "Font").mkdir(parents=True, exist_ok=True)
+    (prompts_nintendo_dir / "Font" / "Font.Nin_Ounce_NVN2.bfarc.zs").write_bytes(b"ZSTD_FONT_NINT!!" * 4500)
+    (prompts_nintendo_dir / "manifest.tsv").write_text("Font/Font.Nin_Ounce_NVN2.bfarc.zs\t72000\n", encoding="utf-8")
 
     shader_dir = root / "build" / "shader-cache"
     shader_dir.mkdir(parents=True, exist_ok=True)
-    (shader_dir / "shader-cache.pack").write_bytes(b"TKSPACK1_SHADER_DATA")
+    (shader_dir / "shader-cache.pack").write_bytes(b"TKSPACK1_SHADERS" * 4500)
     (shader_dir / "dkb_xlate.id").write_text("a" * 64 + "\n", encoding="utf-8")
 
     return {
         "title_dir": title_dir,
         "prompts_dir": prompts_dir,
+        "prompts_nintendo_dir": prompts_nintendo_dir,
         "shader_dir": shader_dir,
     }
 
@@ -213,7 +220,8 @@ def test_builder_cli_check_and_show_layout() -> None:
         "dkb.ini",
         "romfs-index.bin",
         "aoc-0/aoc-index.bin",
-        "romfs-patches-playstation/",
+        "romfs-patches-ps/",
+        "romfs-patches-ps-nintendo/",
         "shader-cache/",
         "mesa-cache/",
         "logs/",
@@ -315,7 +323,7 @@ def test_ftp_deploy_confinement_save_protection_incremental_and_param_last(tmp_p
     assert "/data/dkb-ps5/dkb.ini" in res1.uploaded
     assert "/data/dkb-ps5/romfs-index.bin" in res1.uploaded
     assert "/data/dkb-ps5/aoc-0/aoc-index.bin" in res1.uploaded
-    assert "/data/dkb-ps5/romfs-patches-playstation/Font/Font.Nin_Ounce_NVN2.bfarc.zs" in res1.uploaded
+    assert "/data/dkb-ps5/romfs-patches-ps/Font/Font.Nin_Ounce_NVN2.bfarc.zs" in res1.uploaded
     assert "/data/dkb-ps5/shader-cache/shader-cache.pack" in res1.uploaded
     assert fake.files["/data/dkb-ps5/saves/slot0.bin"] == b"KEEP_MY_BANANZA_SAVE"
     assert not any(
@@ -330,7 +338,17 @@ def test_ftp_deploy_confinement_save_protection_incremental_and_param_last(tmp_p
         with pytest.raises((ValueError, PermissionError)):
             deployer.upload_file(staged["title_dir"] / "dkb.ini", "/data/dkb-ps5/saves/slot0.bin")
 
-    # Second deploy (force=False): unchanged files MUST be skipped via SIZE.
+    # Second deploy (force=False):
+    # - Modified SAME-SIZE dkb_xlate.id and dkb.ini MUST still be re-uploaded.
+    # - Small/mutable control files (param.json, manifest.tsv, <= 64 KiB) MUST be re-uploaded.
+    # - Unchanged large binaries/archives (> 64 KiB) MUST be skipped via SIZE.
+    updated_xlate = "b" * 64 + "\n"
+    updated_ini = "[display]\nwindow_size = 2560x1440\n"
+    assert len(updated_xlate.encode("utf-8")) == (staged["shader_dir"] / "dkb_xlate.id").stat().st_size
+    assert len(updated_ini.encode("utf-8")) == (staged["title_dir"] / "dkb.ini").stat().st_size
+    (staged["shader_dir"] / "dkb_xlate.id").write_text(updated_xlate, encoding="utf-8")
+    (staged["title_dir"] / "dkb.ini").write_text(updated_ini, encoding="utf-8")
+
     fake.uploads.clear()
     res2 = deploy_full_title(
         host="192.168.1.50",
@@ -344,10 +362,48 @@ def test_ftp_deploy_confinement_save_protection_incremental_and_param_last(tmp_p
         dry_run=False,
         ftp_factory=lambda: fake,
     )
-    assert res2.uploaded == []
-    assert fake.uploads == []
-    assert "/data/dkb-ps5/romfs-index.bin" in res2.skipped
-    assert "/data/dkb-ps5/shader-cache/shader-cache.pack" in res2.skipped
+    for expected_skipped in (
+        "/data/homebrew/PPSA99200/eboot.bin",
+        "/data/homebrew/PPSA99200/sce_module/libc.prx",
+        "/data/dkb-ps5/romfs-index.bin",
+        "/data/dkb-ps5/aoc-0/aoc-index.bin",
+        "/data/dkb-ps5/shader-cache/shader-cache.pack",
+        "/data/dkb-ps5/romfs-patches-ps/Font/Font.Nin_Ounce_NVN2.bfarc.zs",
+    ):
+        assert expected_skipped in res2.skipped, f"Expected large file skipped: {expected_skipped}"
+        assert expected_skipped not in res2.uploaded
+
+    for expected_always_uploaded in (
+        "/data/dkb-ps5/shader-cache/dkb_xlate.id",
+        "/data/dkb-ps5/dkb.ini",
+        "/data/dkb-ps5/romfs-patches-ps/manifest.tsv",
+        "/data/homebrew/PPSA99200/sce_sys/param.json",
+    ):
+        assert expected_always_uploaded in res2.uploaded, (
+            f"Expected small/mutable file re-uploaded: {expected_always_uploaded}"
+        )
+        assert expected_always_uploaded not in res2.skipped
+
+    assert fake.files["/data/dkb-ps5/shader-cache/dkb_xlate.id"] == updated_xlate.encode("utf-8")
+    assert fake.files["/data/dkb-ps5/dkb.ini"] == updated_ini.encode("utf-8")
+    assert res2.uploaded[-1] == "/data/homebrew/PPSA99200/sce_sys/param.json"
+
+    # Verify Nintendo layout prompts deploy to /data/dkb-ps5/romfs-patches-ps-nintendo/
+    res_nint = deploy_full_title(
+        host="192.168.1.50",
+        port=2121,
+        title_dir=staged["title_dir"],
+        prompts_dir=staged["prompts_nintendo_dir"],
+        prompts_layout="nintendo",
+        shader_cache_dir=staged["shader_dir"],
+        include_shaders=False,
+        include_prompts=True,
+        force=False,
+        dry_run=False,
+        ftp_factory=lambda: fake,
+    )
+    assert "/data/dkb-ps5/romfs-patches-ps-nintendo/Font/Font.Nin_Ounce_NVN2.bfarc.zs" in res_nint.uploaded
+    assert "/data/dkb-ps5/romfs-patches-ps-nintendo/manifest.tsv" in res_nint.uploaded
 
     # Third deploy (force=True): re-uploads all files, param.json strictly LAST.
     res3 = deploy_full_title(
@@ -363,6 +419,7 @@ def test_ftp_deploy_confinement_save_protection_incremental_and_param_last(tmp_p
         ftp_factory=lambda: fake,
     )
     assert len(res3.uploaded) == len(res1.uploaded)
+    assert res3.skipped == []
     assert res3.uploaded[-1] == "/data/homebrew/PPSA99200/sce_sys/param.json"
     assert fake.files["/data/dkb-ps5/saves/slot0.bin"] == b"KEEP_MY_BANANZA_SAVE"
 

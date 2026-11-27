@@ -20,6 +20,7 @@ from builder.ftp_deploy import (
     DEFAULT_PROMPTS_DIR,
     DEFAULT_SHADER_CACHE_DIR,
     DEFAULT_TITLE_DIR,
+    default_prompts_dir,
     deploy_full_title,
 )
 
@@ -198,8 +199,9 @@ def format_layout(lang: str = "en") -> str:
             "├── dkb.ini",
             "├── romfs-index.bin",
             "├── aoc-0/aoc-index.bin",
-            "├── romfs-patches-playstation/",
+            "├── romfs-patches-ps/              (western layout: Cross=A/South)",
             "│   └── Font/*.Nin_Ounce_NVN2.bfarc.zs",
+            "├── romfs-patches-ps-nintendo/     (nintendo layout: Circle=A/East)",
             "├── shader-cache/",
             "│   ├── shader-cache.pack",
             "│   └── dkb_xlate.id",
@@ -220,10 +222,11 @@ def run_build_pipeline(
     frame_gen: str = "off",
     include_prompts: bool = False,
     prompts_layout: str = "western",
-    prompts_dir: Path = DEFAULT_PROMPTS_DIR,
+    prompts_dir: Path | None = None,
     jobs: int | None = None,
 ) -> Path:
     """Invoke build_dkb_ps5.py --mode vulkan, gen_ps5_dkb_ini.py, artwork, and optional prompts."""
+    resolved_prompts_dir = prompts_dir if prompts_dir is not None else default_prompts_dir(prompts_layout)
     build_cmd = [
         sys.executable,
         str(PROJECT_ROOT / "scripts" / "build_dkb_ps5.py"),
@@ -262,7 +265,7 @@ def run_build_pipeline(
             "--romfs-dir",
             str(game_dir),
             "--out-dir",
-            str(prompts_dir),
+            str(resolved_prompts_dir),
             "--layout",
             prompts_layout,
         ]
@@ -342,7 +345,8 @@ def main(argv: list[str] | None = None) -> int:
             host=args.deploy_ftp or "",
             port=args.port,
             title_dir=args.title_dir,
-            prompts_dir=DEFAULT_PROMPTS_DIR,
+            prompts_dir=default_prompts_dir(args.prompts_layout),
+            prompts_layout=args.prompts_layout,
             shader_cache_dir=DEFAULT_SHADER_CACHE_DIR,
             include_shaders=args.include_shaders,
             include_prompts=args.include_prompts,
