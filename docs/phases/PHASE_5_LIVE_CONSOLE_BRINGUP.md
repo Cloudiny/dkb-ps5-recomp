@@ -1,3 +1,5 @@
+> 🌐 **Language / Idioma:** **English** | [Español](PHASE_5_LIVE_CONSOLE_BRINGUP.es.md)
+
 # Phase 5 — Live PS5 Console Bring-Up, Zero-Copy UMA, 0-Miss Offline Shaders & PS5DkbBuilder Custom Artwork
 
 **Status:** 1080p Live 3D Gameplay Verified (`54.4–57.9 FPS`, 0 offline shader misses, 0 crashes across 9,500+ frames) · 1440p Title & DK Artist Verified (`59.9 FPS`) · 1440p Ingot Isle panic under active post-panic log investigation  
@@ -36,8 +38,10 @@
 - Added `stage_ps5_branded_source()` to stage PS5-branded copies of `ui/menu.cpp` and `ui_text.c` into `build/<mode>/ps5_ui/` at build time without modifying upstream `dkb-pc-recomp`.
 - Verified live on PS5 hardware: port overlay displays `DONKEY KONG BANANZA · PS5 RECOMP`, `DKB PS5 Recomp 0.1.0-ps5`, and `for PlayStation 5.`.
 
-### 1.6 User-Supplied PS5 Home Screen Artwork in `PS5DkbBuilder` (`builder/artwork.py`, `builder/cli.py`, `builder/gui.py`)
-- Added optional `--cover-image`, `--logo-image`, `--artwork-fit` (`cover|contain`), `--cover-zoom`, `--cover-offset-x/y`, `--logo-scale`, `--logo-offset-x/y`, and `--generate-artwork` flags (plus bilingual EN/ES GUI controls in `builder/gui.py`) so users can supply and frame their own PS5 `icon0.png` (512×512), `pic0.png` (1920×1080), and `pic1.png` (1920×1080) locally.
+### 1.6 User-Supplied PS5 Home Screen Artwork, Obsidian & Gold GUI & Folder/File Support (`builder/`)
+- **Unified Folder or File Input (`builder/game_source.py`):** Supports both extracted game folders (`exefs/` + `romfs/`) and single containers/archives (`.nup`, `.nx`, `.xci`, `.nsp`, `.zip`, `.7z`, `.tar*`) with path-traversal guards and stamp caching.
+- **Per-User PS5 Save Isolation (`ps5/dkb_platform_ps5.c`):** Queries `sceUserServiceGetInitialUser()` at startup and isolates saves per PS5 profile under `/data/dkb-ps5/saves/user_<uid_hex>/` via `DKB_PROFILE_DIR`.
+- **Obsidian & Gold PyQt6 UI (`builder/gui.py`):** Bilingual ES/EN tabbed interface with optional Cover/Logo upload & framing (`icon0.png` 512×512, `pic0.png` 1920×1080, `pic1.png` 1920×1080) and guaranteed writable default output path in AppImage mode.
 - **Strict Copyright Hygiene:** Zero third-party cover or logo assets are tracked in Git or bundled into `PS5DkbBuilder-v0.1.0-linux-x64.AppImage` (verified: only procedural `PS5DkbBuilder.png` icon exists inside the AppImage squashfs).
 
 ---

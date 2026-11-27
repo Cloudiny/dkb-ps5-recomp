@@ -16,6 +16,7 @@ from typing import Any
 
 from builder import PROJECT_ROOT, REMOTE_DATA_ROOT, REMOTE_TITLE_ROOT, TITLE_ID, __version__
 from builder.artwork import ArtworkOptions, generate_dkb_artwork
+from builder.game_source import resolve_game_source
 from builder.ftp_deploy import (
     DEFAULT_PROMPTS_DIR,
     DEFAULT_SHADER_CACHE_DIR,
@@ -40,9 +41,12 @@ def is_appimage_mode() -> bool:
 
 
 def default_title_dir() -> Path:
-    """Return mutable default PPSA99200 output directory (cwd in AppImage mode)."""
+    """Return mutable default PPSA99200 output directory (writable path in AppImage mode)."""
     if is_appimage_mode():
-        return Path.cwd() / "out" / f"{TITLE_ID}-vulkan"
+        cwd = Path.cwd()
+        if str(cwd).startswith("/tmp/.mount_") or not os.access(cwd, os.W_OK):
+            return Path.home() / "PS5DkbBuilder-out" / f"{TITLE_ID}-vulkan"
+        return cwd / "out" / f"{TITLE_ID}-vulkan"
     return DEFAULT_TITLE_DIR
 
 
@@ -352,21 +356,39 @@ def run_build_pipeline(
     prompts_dir: Path | None = None,
     jobs: int | None = None,
     artwork_options: ArtworkOptions | None = None,
+    keys_path: Path | None = None,
+    log_cb=None,
 ) -> Path:
-    """Invoke build_dkb_ps5.py --mode vulkan, gen_ps5_dkb_ini.py, artwork, and optional prompts."""
+    """Invoke build_dkb_ps5.py --mode vulkan, gen_ps5_dkb_ini.py, artwork, and optional prompts.
+
+    *game_dir* may be either an extracted game dump directory OR a single container/archive file
+    (``.nup``, ``.nx``, ``.xci``, ``.nsp``, ``.zip``, ``.7z``, ``.tar*``).
+    """
     resolved_prompts_dir = (
         prompts_dir if prompts_dir is not None else default_cli_prompts_dir(prompts_layout)
     )
     sub_cwd = Path.cwd() if is_appimage_mode() else PROJECT_ROOT
+    upstream_root = resolve_upstream_root()
     env = os.environ.copy()
     env["DKB_PS5_SDK_SRC"] = str(resolve_sdk_dir())
-    env["DKB_UPSTREAM_SRC"] = str(resolve_upstream_root())
+    env["DKB_UPSTREAM_SRC"] = str(upstream_root)
+
+    effective_game_dir = game_dir
+    if game_dir.is_file() or not (game_dir / "exefs").is_dir():
+        extract_work = title_dir.parent / "extracted-dumps"
+        effective_game_dir = resolve_game_source(
+            game_dir,
+            work_dir=extract_work,
+            upstream_root=upstream_root,
+            keys_path=keys_path,
+            log_cb=log_cb,
+        )
 
     build_cmd = [
         sys.executable,
         str(PROJECT_ROOT / "scripts" / "build_dkb_ps5.py"),
         "--game-dir",
-        str(game_dir),
+        str(effective_game_dir),
         "--mode",
         "vulkan",
         "--out-dir",
@@ -398,7 +420,7 @@ def run_build_pipeline(
             sys.executable,
             str(PROJECT_ROOT / "scripts" / "gen_ps_prompts.py"),
             "--romfs-dir",
-            str(game_dir),
+            str(effective_game_dir),
             "--out-dir",
             str(resolved_prompts_dir),
             "--layout",
@@ -430,7 +452,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Include PlayStation button prompt overlays (default: enabled on deploy).",
     )
     parser.add_argument("--prompts-layout", choices=("western", "nintendo"), default="western")
-    parser.add_argument("--game-dir", type=Path, default=None, help="External read-only game dump directory.")
+    parser.add_argument(
+        "--game-dir",
+        type=Path,
+        default=None,
+        help="External read-only game dump folder OR container/archive file (.nup/.nx/.xci/.nsp/.zip/.7z/.tar*).",
+    )
+    parser.add_argument(
+        "--game-file",
+        type=Path,
+        default=None,
+        help="Alias for --game-dir when pointing to a single container or archive file.",
+    )
+    parser.add_argument(
+        "--keys",
+        type=Path,
+        default=None,
+        help="Optional user-supplied prod.keys path (only needed for encrypted .xci/.nsp files).",
+    )
     parser.add_argument(
         "--title-dir",
         type=Path,
@@ -512,7 +551,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.build:
         ran_action = True
-        game_dir = args.game_dir or (Path(os.environ["DKB_GAME_DIR"]) if os.environ.get("DKB_GAME_DIR") else None)
+        game_dir = (
+            args.game_file
+            or args.game_dir
+            or (Path(os.environ["DKB_GAME_DIR"]) if os.environ.get("DKB_GAME_DIR") else None)
+        )
         if game_dir is None:
             print(t["need_game_dir"], file=sys.stderr)
             return 2
@@ -539,6 +582,8 @@ def main(argv: list[str] | None = None) -> int:
             prompts_dir=prompts_dir,
             jobs=args.jobs,
             artwork_options=artwork_opts,
+            keys_path=args.keys,
+            log_cb=print,
         )
         print(f"{t['build_done']} {eboot}")
 
