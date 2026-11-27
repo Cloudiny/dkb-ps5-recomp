@@ -50,6 +50,7 @@ flowchart TD
 | **Fase 1** | `dkb_platform_ps5.c`, `dkb_mem_ps5.c` (DMEM/FMEM, tabla 2 niveles, `--wrap=malloc`, `16 KiB`) y arranque headless `nnMain` | `phase-1-verified` | [PHASE_1_PLATFORM_HEADLESS.md](phases/PHASE_1_PLATFORM_HEADLESS.md) | `phase-1-verified` |
 | **Fase 2** | `dkb_vk_dispatch.c`, `dkb_display_ps5.c`, `shader-cache.pack`, `dkb_radv_fixes.h`, `vk_astc_bc1.c`, `vk_fsr3*`, `DKB_SKIP_SHADER` + `vk_crumbs.c` | `phase-2-verified` | [PHASE_2_SHADERS_RADV_FRAME.md](phases/PHASE_2_SHADERS_RADV_FRAME.md) | `phase-2-verified` |
 | **Fase 3** | `dkb_input_ps5.c`, `dkb_audio_ps5.c`, `dkb_video_ps5.c`, `dkb_fg_bridge.c` (FG neural 2x/3x + FSR 4.1.2 Lite) y `PS5DkbBuilder` (`builder/`) | `phase-3-verified` | [PHASE_3_DUALSENSE_FG_BUILDER.md](phases/PHASE_3_DUALSENSE_FG_BUILDER.md) | `phase-3-verified` |
+| **Fase 4** | Traductor NativeAOT `dkb_xlate` (`.NET 10.0.114`), prompts PS (`western` + `nintendo`), `scripts/make_appimage.py` y `PS5DkbBuilder-v0.1.0-linux-x64.AppImage` (`0` archivos del juego) | `phase-4-verified` | [PHASE_4_PRODUCTION_PACKAGING.md](phases/PHASE_4_PRODUCTION_PACKAGING.md) | `phase-4-verified` |
 
 ---
 
@@ -102,12 +103,14 @@ Configurado en `sce_sys/param.json` con `titleId: "PPSA99200"` y `attribute3: 0x
 └── game/                              # Dump externo de solo lectura (base + updates/458752 + dlc/040074a01bf13001)
 ```
 
-Comandos `PS5DkbBuilder` (`builder/`):
+Comandos `PS5DkbBuilder` (`builder/` y Linux AppImage):
 
 ```bash
 python3 -m builder.cli --check
 python3 -m builder.cli --show-layout
 python3 -m builder.cli --deploy-ftp <PS5_IP> --port 2121 --dry-run
+python3 scripts/make_appimage.py
+./out/PS5DkbBuilder-v0.1.0-linux-x64.AppImage --appimage-extract-and-run --check
 ```
 
 ---
@@ -139,4 +142,4 @@ Cada fase culmina en un punto de verificación atómico con etiqueta git inmutab
    - Regresión en Fase 1 → volver a `phase-0-verified` (toolchain + `smoke/dkb_ps5_smoke.c` íntegros).
    - Regresión en Fase 2 → volver a `phase-1-verified` (`nnMain` headless + memoria verificados).
    - Regresión en Fase 3 → volver a `phase-2-verified` (primer frame y ruta jugable RADV estables).
-   - Regresión post-empaquetado → volver a `phase-3-verified`.
+   - Regresión en Fase 4 / empaquetado AppImage → volver a `phase-3-verified`.
