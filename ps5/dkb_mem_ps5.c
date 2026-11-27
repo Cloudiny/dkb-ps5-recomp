@@ -1,10 +1,17 @@
 /*
- * dkb-ps5-recomp — PS5 memory arena query and floor check (Phase 0).
+ * dkb-ps5-recomp — PS5 virtual memory, DMEM backing, and memory telemetry layer.
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #include "dkb_plat_ps5.h"
 
+#include <ps5platform/heap.h>
+#include <ps5platform/kernel.h>
+#include <ps5platform/klog.h>
 #include <ps5platform/memory.h>
+
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
 
 int dkb_mem_avail_floor_ok(const DkbPs5Arena *arena) {
     if (arena == NULL) {
@@ -37,3 +44,975 @@ int dkb_mem_query_arena(DkbPs5Arena *out) {
     out->floor_ok = dkb_mem_avail_floor_ok(out);
     return 1;
 }
+
+int dkb_mem_query_heap(DkbPs5HeapInfo *out) {
+    struct ps5_heap_stats hs;
+
+    if (out == NULL) {
+        return 0;
+    }
+
+    memset(&hs, 0, sizeof(hs));
+    ps5_heap_stats(&hs);
+    out->mapped_bytes = (uint64_t)hs.mapped_bytes;
+    out->peak_bytes = (uint64_t)hs.peak_bytes;
+    out->in_use_bytes = (uint64_t)hs.in_use_bytes;
+    out->libc_fallbacks = (uint64_t)hs.libc_fallbacks;
+    out->arenas = (uint32_t)hs.arenas;
+    out->segments = (uint32_t)hs.segments;
+    return 1;
+}
+
+#if __has_include("platform/platform.h")
+
+#include "platform/platform.h"
+
+#include <dlfcn.h>
+#include <errno.h>
+#include <pthread.h>
+#include <ps5platform/context.h>
+#include <ps5platform/libc.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <ucontext.h>
+#include <unistd.h>
+
+/* ---- Sparse 2-level page-state table covering [0, 2^39) without a 128 MiB flat array ----
+ *
+ * Address decomposition below DKB_PS5_GUEST_VA_LIMIT (512 GiB = 2^39):
+ *   bits [38:30] -> L1 index (512 entries, 1 GiB each; 4 KiB static table)
+ *   bits [29:21] -> L2 index (512 entries per L1, 2 MiB block each; allocated on demand)
+ *   bits [20:12] -> subpage index inside 2 MiB block (512 x 4 KiB logical pages)
+ *   bits [20:16] -> direct memory unit index inside 2 MiB block (32 x 64 KiB physical units)
+ */
+
+#define DKB_PG_4K 0x1000ULL
+#define DKB_PG_16K ((uint64_t)DKB_PS5_PAGE_SIZE)
+#define DKB_UNIT_64K ((uint64_t)DKB_PS5_DIRECT_UNIT)
+#define DKB_BLOCK_2M (2ULL << 20)
+#define DKB_L1_SLOTS 512u
+#define DKB_L2_SLOTS 512u
+#define DKB_SUBPAGES_PER_BLOCK 512u
+#define DKB_UNITS_PER_BLOCK 32u
+
+#define DKB_ST_RESERVED 0u
+#define DKB_ST_NONE 1u
+#define DKB_ST_READ 2u
+#define DKB_ST_RW 3u
+
+#define DKB_HW_PROT_GPU (PS5_KERNEL_PROT_GPU_READ | PS5_KERNEL_PROT_GPU_WRITE)
+#define DKB_HW_PROT_RW (PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE | DKB_HW_PROT_GPU)
+#define DKB_HW_PROT_RO (PS5_KERNEL_PROT_CPU_READ | DKB_HW_PROT_GPU)
+
+typedef struct DkbPageBlock {
+    uint8_t state[DKB_SUBPAGES_PER_BLOCK];
+    int64_t dmem_off[DKB_UNITS_PER_BLOCK];
+} DkbPageBlock;
+
+typedef struct DkbL2Table {
+    DkbPageBlock *blocks[DKB_L2_SLOTS];
+} DkbL2Table;
+
+typedef struct DkbReservedRange {
+    uint64_t base;
+    uint64_t size;
+    int watch;
+} DkbReservedRange;
+
+#define DKB_MAX_RANGES 128
+
+static DkbL2Table *g_pt_l1[DKB_L1_SLOTS];
+static DkbReservedRange g_ranges[DKB_MAX_RANGES];
+static volatile int g_range_count = 0;
+static pthread_mutex_t g_vm_mu = PTHREAD_MUTEX_INITIALIZER;
+static volatile int g_demand_commit = 1;
+
+static int (*volatile g_fault_hook)(uint64_t addr) = NULL;
+static void (*volatile g_crash_hook)(const PlatCrash *c) = NULL;
+static volatile int g_sig_installed = 0;
+
+void dkb_ps5_set_demand_commit(int enabled) {
+    __atomic_store_n(&g_demand_commit, enabled ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+int dkb_ps5_get_demand_commit(void) {
+    return __atomic_load_n(&g_demand_commit, __ATOMIC_ACQUIRE);
+}
+
+static inline uint64_t align_down_u64(uint64_t v, uint64_t a) {
+    return v & ~(a - 1ULL);
+}
+
+static inline uint64_t align_up_u64(uint64_t v, uint64_t a) {
+    return (v + a - 1ULL) & ~(a - 1ULL);
+}
+
+static int64_t dmem_pool_limit(void) {
+    static int64_t cached = 0;
+    int64_t v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (v <= 0) {
+        v = sceKernelGetDirectMemorySize();
+        if (v > 0) {
+            __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
+        }
+    }
+    return v;
+}
+
+static DkbReservedRange *find_range_locked(uint64_t addr) {
+    int n = __atomic_load_n(&g_range_count, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < n; ++i) {
+        if (addr >= g_ranges[i].base && addr < g_ranges[i].base + g_ranges[i].size) {
+            return &g_ranges[i];
+        }
+    }
+    return NULL;
+}
+
+static int range_overlaps_locked(uint64_t base, uint64_t size) {
+    uint64_t end = base + size;
+    int n = __atomic_load_n(&g_range_count, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < n; ++i) {
+        uint64_t r0 = g_ranges[i].base;
+        uint64_t r1 = r0 + g_ranges[i].size;
+        if (base < r1 && end > r0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static DkbPageBlock *pt_get_block_locked(uint64_t addr, int create) {
+    if (addr >= DKB_PS5_GUEST_VA_LIMIT) {
+        return NULL;
+    }
+    uint32_t l1 = (uint32_t)((addr >> 30) & (DKB_L1_SLOTS - 1u));
+    uint32_t l2 = (uint32_t)((addr >> 21) & (DKB_L2_SLOTS - 1u));
+    DkbL2Table *t2 = g_pt_l1[l1];
+    if (!t2) {
+        if (!create) {
+            return NULL;
+        }
+        t2 = (DkbL2Table *)calloc(1, sizeof(*t2));
+        if (!t2) {
+            return NULL;
+        }
+        g_pt_l1[l1] = t2;
+    }
+    DkbPageBlock *blk = t2->blocks[l2];
+    if (!blk && create) {
+        blk = (DkbPageBlock *)calloc(1, sizeof(*blk));
+        if (!blk) {
+            return NULL;
+        }
+        for (uint32_t u = 0; u < DKB_UNITS_PER_BLOCK; ++u) {
+            blk->dmem_off[u] = -1;
+        }
+        t2->blocks[l2] = blk;
+    }
+    return blk;
+}
+
+static int hw_prot_for_16k_locked(const DkbPageBlock *blk, uint32_t hp_in_block) {
+    uint32_t base_sub = hp_in_block << 2;
+    uint8_t mx = DKB_ST_RESERVED;
+    for (uint32_t k = 0; k < 4u; ++k) {
+        uint8_t s = blk->state[base_sub + k];
+        if (s > mx) {
+            mx = s;
+        }
+    }
+    if (mx >= DKB_ST_RW) {
+        return DKB_HW_PROT_RW;
+    }
+    if (mx == DKB_ST_READ) {
+        return DKB_HW_PROT_RO;
+    }
+    return 0;
+}
+
+static void sync_hw_prot_locked(uint64_t lo, uint64_t hi) {
+    uint64_t cur = align_down_u64(lo, DKB_PG_16K);
+    uint64_t end = align_up_u64(hi, DKB_PG_16K);
+    while (cur < end) {
+        DkbPageBlock *blk = pt_get_block_locked(cur, 0);
+        uint32_t unit_idx = (uint32_t)((cur >> 16) & (DKB_UNITS_PER_BLOCK - 1u));
+        if (!blk || blk->dmem_off[unit_idx] < 0) {
+            cur = align_down_u64(cur, DKB_UNIT_64K) + DKB_UNIT_64K;
+            continue;
+        }
+        uint32_t hp = (uint32_t)((cur >> 14) & 127u);
+        int prot = hw_prot_for_16k_locked(blk, hp);
+        uint64_t run_end = cur + DKB_PG_16K;
+        while (run_end < end) {
+            DkbPageBlock *nblk = pt_get_block_locked(run_end, 0);
+            uint32_t nunit = (uint32_t)((run_end >> 16) & (DKB_UNITS_PER_BLOCK - 1u));
+            if (!nblk || nblk->dmem_off[nunit] < 0) {
+                break;
+            }
+            uint32_t nhp = (uint32_t)((run_end >> 14) & 127u);
+            if (hw_prot_for_16k_locked(nblk, nhp) != prot) {
+                break;
+            }
+            run_end += DKB_PG_16K;
+        }
+        (void)sceKernelMprotect((void *)(uintptr_t)cur, (size_t)(run_end - cur), prot);
+        cur = run_end;
+    }
+}
+
+static int ensure_unit_backed_locked(uint64_t unit_addr, DkbPageBlock *blk) {
+    uint32_t unit_idx = (uint32_t)((unit_addr >> 16) & (DKB_UNITS_PER_BLOCK - 1u));
+    if (blk->dmem_off[unit_idx] >= 0) {
+        return 1;
+    }
+    int64_t limit = dmem_pool_limit();
+    if (limit <= 0) {
+        return 0;
+    }
+    int64_t phys = 0;
+    int32_t rc = sceKernelAllocateDirectMemory(
+        0, limit, (size_t)DKB_UNIT_64K, (size_t)DKB_UNIT_64K,
+        PS5_KERNEL_DIRECT_TYPE_CPU, &phys
+    );
+    if (rc != 0) {
+        return 0;
+    }
+    void *va = (void *)(uintptr_t)unit_addr;
+    rc = sceKernelMapDirectMemory(
+        &va, (size_t)DKB_UNIT_64K, DKB_HW_PROT_RW, PS5_KERNEL_MAP_FIXED,
+        phys, (size_t)DKB_UNIT_64K
+    );
+    if (rc != 0 || (uint64_t)(uintptr_t)va != unit_addr) {
+        (void)sceKernelReleaseDirectMemory(phys, (size_t)DKB_UNIT_64K);
+        return 0;
+    }
+    memset(va, 0, (size_t)DKB_UNIT_64K);
+    blk->dmem_off[unit_idx] = phys;
+    return 1;
+}
+
+static int commit_range_locked(uint64_t addr, uint64_t n) {
+    if (n == 0) {
+        return 1;
+    }
+    if (addr + n < addr || addr + n > DKB_PS5_GUEST_VA_LIMIT) {
+        return 0;
+    }
+    DkbReservedRange *r = find_range_locked(addr);
+    if (!r || addr + n > r->base + r->size) {
+        return 0;
+    }
+
+    uint64_t p_lo = align_down_u64(addr, DKB_PG_4K);
+    uint64_t p_hi = align_up_u64(addr + n, DKB_PG_4K);
+
+    uint64_t u_cur = align_down_u64(p_lo, DKB_UNIT_64K);
+    uint64_t u_end = align_up_u64(p_hi, DKB_UNIT_64K);
+    for (uint64_t u = u_cur; u < u_end; u += DKB_UNIT_64K) {
+        DkbPageBlock *blk = pt_get_block_locked(u, 1);
+        if (!blk || !ensure_unit_backed_locked(u, blk)) {
+            return 0;
+        }
+    }
+
+    for (uint64_t p = p_lo; p < p_hi; p += DKB_PG_4K) {
+        DkbPageBlock *blk = pt_get_block_locked(p, 0);
+        if (blk) {
+            uint32_t sub = (uint32_t)((p >> 12) & (DKB_SUBPAGES_PER_BLOCK - 1u));
+            blk->state[sub] = DKB_ST_RW;
+        }
+    }
+
+    sync_hw_prot_locked(u_cur, u_end);
+    return 1;
+}
+
+static void setup_alt_sigstack(void) {
+    stack_t cur;
+    if (sigaltstack(NULL, &cur) == 0 && !(cur.ss_flags & SS_DISABLE)) {
+        return;
+    }
+    const size_t sz = 64u << 10;
+    void *sp = calloc(1, sz);
+    if (!sp) {
+        return;
+    }
+    stack_t ss;
+    memset(&ss, 0, sizeof(ss));
+    ss.ss_sp = sp;
+    ss.ss_size = sz;
+    ss.ss_flags = 0;
+    (void)sigaltstack(&ss, NULL);
+}
+
+static void ps5_fault_signal_handler(int sig, siginfo_t *si, void *uctx) {
+    const ucontext_t *uc = (const ucontext_t *)uctx;
+    uint64_t fault_addr = (uint64_t)(uintptr_t)(si ? si->si_addr : NULL);
+    uint64_t mc_err = uc ? (uint64_t)uc->uc_mcontext.mc_err : 0ULL;
+    uintptr_t rip = uc ? (uintptr_t)uc->uc_mcontext.mc_rip : 0u;
+
+    if (sig == SIGSEGV && fault_addr != 0) {
+        int (*fhook)(uint64_t) = __atomic_load_n(&g_fault_hook, __ATOMIC_ACQUIRE);
+        if (fhook && (mc_err & 2ULL) != 0ULL && fhook(fault_addr)) {
+            return;
+        }
+
+        if (__atomic_load_n(&g_demand_commit, __ATOMIC_ACQUIRE) &&
+            fault_addr < DKB_PS5_GUEST_VA_LIMIT) {
+            if (pthread_mutex_trylock(&g_vm_mu) == 0) {
+                int handled = 0;
+                DkbReservedRange *r = find_range_locked(fault_addr);
+                if (r != NULL) {
+                    DkbPageBlock *blk = pt_get_block_locked(fault_addr, 0);
+                    uint32_t sub = (uint32_t)((fault_addr >> 12) & (DKB_SUBPAGES_PER_BLOCK - 1u));
+                    uint8_t st = blk ? blk->state[sub] : DKB_ST_RESERVED;
+                    if (st == DKB_ST_RESERVED) {
+                        uint64_t u_addr = align_down_u64(fault_addr, DKB_UNIT_64K);
+                        uint64_t u_size = DKB_UNIT_64K;
+                        if (u_addr < r->base) {
+                            u_addr = r->base;
+                        }
+                        if (u_addr + u_size > r->base + r->size) {
+                            u_size = r->base + r->size - u_addr;
+                        }
+                        if (u_size > 0 && commit_range_locked(u_addr, u_size)) {
+                            handled = 1;
+                        }
+                    }
+                }
+                pthread_mutex_unlock(&g_vm_mu);
+                if (handled) {
+                    return;
+                }
+            }
+        }
+    }
+
+    void (*chook)(const PlatCrash *) = __atomic_load_n(&g_crash_hook, __ATOMIC_ACQUIRE);
+    if (chook) {
+        Dl_info at;
+        Dl_info self;
+        memset(&at, 0, sizeof(at));
+        memset(&self, 0, sizeof(self));
+        int known = ps5_dladdr((const void *)rip, &at) && at.dli_fbase != NULL;
+        (void)ps5_dladdr((const void *)&plat_crash_hook, &self);
+
+        PlatCrash c;
+        memset(&c, 0, sizeof(c));
+        c.what = (sig == SIGSEGV) ? "access violation"
+               : (sig == SIGBUS)  ? "bus error"
+               : (sig == SIGILL)  ? "illegal instruction"
+                                  : "arithmetic exception";
+        c.code = (uint32_t)sig;
+        c.rip = rip;
+        c.offset = known ? (rip - (uintptr_t)at.dli_fbase) : rip;
+        c.access = -1;
+        if (sig == SIGSEGV || sig == SIGBUS) {
+            c.access = (mc_err & 16ULL) ? 8 : ((mc_err & 2ULL) ? 1 : 0);
+            c.addr = fault_addr;
+        }
+        if (known && self.dli_fbase != NULL && at.dli_fbase != self.dli_fbase) {
+            c.module = at.dli_fname ? at.dli_fname : "unknown module";
+        }
+        chook(&c);
+    }
+
+    char msg[192];
+    snprintf(
+        msg, sizeof(msg),
+        "[dkb-ps5] FATAL signal=%d addr=0x%llx rip=0x%llx err=0x%llx\n",
+        sig, (unsigned long long)fault_addr, (unsigned long long)rip, (unsigned long long)mc_err
+    );
+    (void)sceKernelDebugOutText(0, msg);
+    _exit(128 + sig);
+}
+
+static void install_fault_handlers(void) {
+    int expected = 0;
+    if (!__atomic_compare_exchange_n(&g_sig_installed, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    setup_alt_sigstack();
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = ps5_fault_signal_handler;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
+    sigemptyset(&sa.sa_mask);
+    (void)sigaction(SIGSEGV, &sa, NULL);
+    (void)sigaction(SIGBUS, &sa, NULL);
+    (void)sigaction(SIGILL, &sa, NULL);
+    (void)sigaction(SIGFPE, &sa, NULL);
+}
+
+int plat_mem_reserve(uint64_t addr, uint64_t n, int watch) {
+    if (n == 0 || addr + n < addr || addr + n > DKB_PS5_GUEST_VA_LIMIT) {
+        return 0;
+    }
+    uint64_t aligned_addr = align_down_u64(addr, DKB_UNIT_64K);
+    uint64_t aligned_end = align_up_u64(addr + n, DKB_UNIT_64K);
+    if (aligned_end <= aligned_addr || aligned_end > DKB_PS5_GUEST_VA_LIMIT) {
+        return 0;
+    }
+    uint64_t aligned_size = aligned_end - aligned_addr;
+
+    pthread_mutex_lock(&g_vm_mu);
+    int cur_n = __atomic_load_n(&g_range_count, __ATOMIC_RELAXED);
+    if (cur_n >= DKB_MAX_RANGES || range_overlaps_locked(aligned_addr, aligned_size)) {
+        pthread_mutex_unlock(&g_vm_mu);
+        return 0;
+    }
+
+    void *va = (void *)(uintptr_t)aligned_addr;
+    int32_t rc = sceKernelReserveVirtualRange(&va, (size_t)aligned_size, 0, (size_t)DKB_UNIT_64K);
+    if (rc != 0 || (uint64_t)(uintptr_t)va != aligned_addr) {
+        if (rc == 0 && va != NULL) {
+            (void)sceKernelMunmap(va, (size_t)aligned_size);
+        }
+        pthread_mutex_unlock(&g_vm_mu);
+        return 0;
+    }
+
+    g_ranges[cur_n].base = aligned_addr;
+    g_ranges[cur_n].size = aligned_size;
+    g_ranges[cur_n].watch = watch ? 1 : 0;
+    __atomic_store_n(&g_range_count, cur_n + 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_vm_mu);
+
+    install_fault_handlers();
+    return 1;
+}
+
+int plat_mem_reserve_in(uint64_t lo, uint64_t hi, uint64_t n, uint64_t align, int watch, uint64_t *at) {
+    if (!n || !at || hi <= lo || n > hi - lo) {
+        return 0;
+    }
+    if (hi > DKB_PS5_GUEST_VA_LIMIT) {
+        hi = DKB_PS5_GUEST_VA_LIMIT;
+        if (hi <= lo || n > hi - lo) {
+            return 0;
+        }
+    }
+    if (align == 0) {
+        align = DKB_UNIT_64K;
+    }
+    if ((align & (align - 1ULL)) != 0ULL) {
+        return 0;
+    }
+    if (align < DKB_UNIT_64K) {
+        align = DKB_UNIT_64K;
+    }
+
+    uint64_t start = align_up_u64(lo, align);
+    if (start < lo) {
+        return 0;
+    }
+
+    for (uint64_t a = start; a <= hi - n;) {
+        /* Skip already-reserved ranges quickly without kernel round trips. */
+        uint64_t skip_to = 0;
+        pthread_mutex_lock(&g_vm_mu);
+        int cnt = __atomic_load_n(&g_range_count, __ATOMIC_ACQUIRE);
+        uint64_t cand_end = align_up_u64(a + n, DKB_UNIT_64K);
+        for (int i = 0; i < cnt; ++i) {
+            uint64_t r0 = g_ranges[i].base;
+            uint64_t r1 = r0 + g_ranges[i].size;
+            if (a < r1 && cand_end > r0 && r1 > skip_to) {
+                skip_to = r1;
+            }
+        }
+        pthread_mutex_unlock(&g_vm_mu);
+
+        if (skip_to > a) {
+            uint64_t next = align_up_u64(skip_to, align);
+            if (next <= a) {
+                break;
+            }
+            a = next;
+            continue;
+        }
+
+        if (plat_mem_reserve(a, n, watch)) {
+            *at = a;
+            return 1;
+        }
+        if (hi - n - a < align) {
+            break;
+        }
+        a += align;
+    }
+    return 0;
+}
+
+void *plat_mem_alloc(size_t n) {
+    if (n == 0) {
+        return NULL;
+    }
+    int64_t limit = dmem_pool_limit();
+    if (limit <= 0) {
+        return calloc(1, n);
+    }
+    size_t aligned = (size_t)align_up_u64((uint64_t)n, DKB_UNIT_64K);
+    if (aligned < n) {
+        return NULL;
+    }
+    int64_t phys = 0;
+    if (sceKernelAllocateDirectMemory(0, limit, aligned, (size_t)DKB_UNIT_64K,
+                                      PS5_KERNEL_DIRECT_TYPE_CPU, &phys) != 0) {
+        return calloc(1, n);
+    }
+    void *va = NULL;
+    if (sceKernelMapDirectMemory(&va, aligned, DKB_HW_PROT_RW, 0, phys, (size_t)DKB_UNIT_64K) != 0 || !va) {
+        (void)sceKernelReleaseDirectMemory(phys, aligned);
+        return calloc(1, n);
+    }
+    memset(va, 0, aligned);
+    return va;
+}
+
+int plat_mem_commit(uint64_t addr, size_t n) {
+    pthread_mutex_lock(&g_vm_mu);
+    int ok = commit_range_locked(addr, (uint64_t)n);
+    pthread_mutex_unlock(&g_vm_mu);
+    return ok;
+}
+
+static int unit_64k_all_reserved_locked(const DkbPageBlock *blk, uint32_t unit_idx) {
+    uint32_t base_sub = unit_idx << 4;
+    for (uint32_t k = 0; k < 16u; ++k) {
+        if (blk->state[base_sub + k] != DKB_ST_RESERVED) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int plat_mem_decommit(uint64_t addr, uint64_t n) {
+    if (n == 0) {
+        return 1;
+    }
+    if (addr + n < addr || addr + n > DKB_PS5_GUEST_VA_LIMIT) {
+        return 0;
+    }
+    pthread_mutex_lock(&g_vm_mu);
+    DkbReservedRange *r = find_range_locked(addr);
+    if (!r || addr + n > r->base + r->size) {
+        pthread_mutex_unlock(&g_vm_mu);
+        return 0;
+    }
+
+    uint64_t p_lo = align_down_u64(addr, DKB_PG_4K);
+    uint64_t p_hi = align_up_u64(addr + n, DKB_PG_4K);
+
+    for (uint64_t p = p_lo; p < p_hi; p += DKB_PG_4K) {
+        DkbPageBlock *blk = pt_get_block_locked(p, 0);
+        if (blk) {
+            uint32_t sub = (uint32_t)((p >> 12) & (DKB_SUBPAGES_PER_BLOCK - 1u));
+            blk->state[sub] = DKB_ST_RESERVED;
+        }
+    }
+
+    uint64_t u_lo = align_down_u64(p_lo, DKB_UNIT_64K);
+    uint64_t u_hi = align_up_u64(p_hi, DKB_UNIT_64K);
+    for (uint64_t u = u_lo; u < u_hi; u += DKB_UNIT_64K) {
+        DkbPageBlock *blk = pt_get_block_locked(u, 0);
+        if (!blk) {
+            continue;
+        }
+        uint32_t unit_idx = (uint32_t)((u >> 16) & (DKB_UNITS_PER_BLOCK - 1u));
+        int64_t phys = blk->dmem_off[unit_idx];
+        if (phys < 0) {
+            continue;
+        }
+        if (unit_64k_all_reserved_locked(blk, unit_idx)) {
+            void *va = (void *)(uintptr_t)u;
+            (void)sceKernelMunmap(va, (size_t)DKB_UNIT_64K);
+            (void)sceKernelReleaseDirectMemory(phys, (size_t)DKB_UNIT_64K);
+            blk->dmem_off[unit_idx] = -1;
+            /* Re-reserve the 64 KiB hole so the virtual range stays claimed. */
+            void *re_va = (void *)(uintptr_t)u;
+            int32_t rrc = sceKernelReserveVirtualRange(&re_va, (size_t)DKB_UNIT_64K, 0, (size_t)DKB_UNIT_64K);
+            if (rrc == 0 && (uint64_t)(uintptr_t)re_va != u && re_va != NULL) {
+                (void)sceKernelMunmap(re_va, (size_t)DKB_UNIT_64K);
+            }
+        } else {
+            /* Adjacent live 4 KiB pages exist in this 64 KiB unit: zero only the decommitted subpages. */
+            uint64_t z0 = (u > p_lo) ? u : p_lo;
+            uint64_t z1 = (u + DKB_UNIT_64K < p_hi) ? (u + DKB_UNIT_64K) : p_hi;
+            if (z0 < z1) {
+                uint64_t hw0 = align_down_u64(z0, DKB_PG_16K);
+                uint64_t hw1 = align_up_u64(z1, DKB_PG_16K);
+                (void)sceKernelMprotect((void *)(uintptr_t)hw0, (size_t)(hw1 - hw0), DKB_HW_PROT_RW);
+                memset((void *)(uintptr_t)z0, 0, (size_t)(z1 - z0));
+                sync_hw_prot_locked(z0, z1);
+            }
+        }
+    }
+
+    pthread_mutex_unlock(&g_vm_mu);
+    return 1;
+}
+
+int plat_mem_protect(uint64_t addr, uint64_t n, int prot) {
+    if (n == 0) {
+        return 1;
+    }
+    uint8_t st = DKB_ST_NONE;
+    if (prot == PLAT_PROT_READ) {
+        st = DKB_ST_READ;
+    } else if (prot == PLAT_PROT_RW) {
+        st = DKB_ST_RW;
+    }
+
+    pthread_mutex_lock(&g_vm_mu);
+    DkbReservedRange *r = find_range_locked(addr);
+    if (!r || addr + n < addr || addr + n > r->base + r->size) {
+        pthread_mutex_unlock(&g_vm_mu);
+        /* Outside our reserved guest ranges (e.g. plat_mem_alloc): apply hardware mprotect directly. */
+        uint64_t hw0 = align_down_u64(addr, DKB_PG_16K);
+        uint64_t hw1 = align_up_u64(addr + n, DKB_PG_16K);
+        int hw_p = (prot == PLAT_PROT_RW) ? DKB_HW_PROT_RW
+                 : (prot == PLAT_PROT_READ) ? DKB_HW_PROT_RO : 0;
+        return (sceKernelMprotect((void *)(uintptr_t)hw0, (size_t)(hw1 - hw0), hw_p) == 0) ? 1 : 0;
+    }
+
+    uint64_t p_lo = align_down_u64(addr, DKB_PG_4K);
+    uint64_t p_hi = align_up_u64(addr + n, DKB_PG_4K);
+    int backed_new_unit = 0;
+
+    for (uint64_t p = p_lo; p < p_hi; p += DKB_PG_4K) {
+        DkbPageBlock *blk = pt_get_block_locked(p, st >= DKB_ST_READ ? 1 : 0);
+        if (!blk) {
+            if (st >= DKB_ST_READ) {
+                pthread_mutex_unlock(&g_vm_mu);
+                return 0;
+            }
+            continue;
+        }
+        uint32_t sub = (uint32_t)((p >> 12) & (DKB_SUBPAGES_PER_BLOCK - 1u));
+        if (blk->state[sub] == DKB_ST_RESERVED) {
+            if (st < DKB_ST_READ) {
+                continue;
+            }
+            uint64_t u_addr = align_down_u64(p, DKB_UNIT_64K);
+            uint32_t unit_idx = (uint32_t)((u_addr >> 16) & (DKB_UNITS_PER_BLOCK - 1u));
+            int was_unbacked = (blk->dmem_off[unit_idx] < 0);
+            if (!ensure_unit_backed_locked(u_addr, blk)) {
+                pthread_mutex_unlock(&g_vm_mu);
+                return 0;
+            }
+            if (was_unbacked) {
+                backed_new_unit = 1;
+            }
+        }
+        blk->state[sub] = st;
+    }
+
+    if (backed_new_unit) {
+        sync_hw_prot_locked(align_down_u64(p_lo, DKB_UNIT_64K), align_up_u64(p_hi, DKB_UNIT_64K));
+    } else {
+        sync_hw_prot_locked(p_lo, p_hi);
+    }
+    pthread_mutex_unlock(&g_vm_mu);
+    return 1;
+}
+
+static int decode_state(uint8_t st) {
+    if (st == DKB_ST_RESERVED) {
+        return PLAT_MEM_RESERVED;
+    }
+    if (st == DKB_ST_NONE) {
+        return PLAT_PROT_NONE;
+    }
+    if (st == DKB_ST_READ) {
+        return PLAT_PROT_READ;
+    }
+    return PLAT_PROT_RW;
+}
+
+int plat_mem_state(uint64_t addr, uint64_t limit, uint64_t *end) {
+    if (addr >= limit || addr >= DKB_PS5_GUEST_VA_LIMIT) {
+        if (end) {
+            *end = limit;
+        }
+        return PLAT_MEM_FREE;
+    }
+    uint64_t lim = (limit < DKB_PS5_GUEST_VA_LIMIT) ? limit : DKB_PS5_GUEST_VA_LIMIT;
+
+    pthread_mutex_lock(&g_vm_mu);
+    DkbReservedRange *r = find_range_locked(addr);
+    if (!r) {
+        uint64_t next_start = lim;
+        int cnt = __atomic_load_n(&g_range_count, __ATOMIC_ACQUIRE);
+        for (int i = 0; i < cnt; ++i) {
+            if (g_ranges[i].base > addr && g_ranges[i].base < next_start) {
+                next_start = g_ranges[i].base;
+            }
+        }
+        pthread_mutex_unlock(&g_vm_mu);
+        if (end) {
+            *end = next_start;
+        }
+        return PLAT_MEM_FREE;
+    }
+
+    uint64_t r_end = r->base + r->size;
+    if (r_end < lim) {
+        lim = r_end;
+    }
+
+    uint64_t cur = align_down_u64(addr, DKB_PG_4K);
+    DkbPageBlock *blk0 = pt_get_block_locked(cur, 0);
+    uint8_t s0 = blk0 ? blk0->state[(cur >> 12) & (DKB_SUBPAGES_PER_BLOCK - 1u)] : DKB_ST_RESERVED;
+
+    while (cur < lim) {
+        DkbPageBlock *blk = pt_get_block_locked(cur, 0);
+        if (!blk) {
+            if (s0 != DKB_ST_RESERVED) {
+                break;
+            }
+            uint64_t next_blk = align_down_u64(cur, DKB_BLOCK_2M) + DKB_BLOCK_2M;
+            cur = (next_blk < lim) ? next_blk : lim;
+            continue;
+        }
+        uint32_t sub = (uint32_t)((cur >> 12) & (DKB_SUBPAGES_PER_BLOCK - 1u));
+        if (blk->state[sub] != s0) {
+            break;
+        }
+        cur += DKB_PG_4K;
+    }
+
+    pthread_mutex_unlock(&g_vm_mu);
+    if (end) {
+        *end = (cur < lim) ? cur : lim;
+    }
+    return decode_state(s0);
+}
+
+/* Untracked write-watch mode (safe for 16 KiB PS5 hardware page granularity). */
+uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int reset) {
+    (void)addr;
+    (void)pages;
+    (void)reset;
+    if (!max || !n) {
+        return 0;
+    }
+    return UINT64_MAX;
+}
+
+void plat_mem_prewrite(uint64_t addr, uint64_t n) {
+    (void)addr;
+    (void)n;
+}
+
+/* DKB_WB_LAZY=0 on PS5: sealing is unsupported so access hook and seal both return 0. */
+int plat_mem_seal(uint64_t addr, uint64_t n, int on) {
+    (void)addr;
+    (void)n;
+    (void)on;
+    return 0;
+}
+
+int plat_mem_access_hook(int (*fn)(uint64_t addr)) {
+    (void)fn;
+    return 0;
+}
+
+void plat_mem_fault_hook(int (*fn)(uint64_t addr)) {
+    __atomic_store_n(&g_fault_hook, fn, __ATOMIC_RELEASE);
+    install_fault_handlers();
+}
+
+/* Windows-only lazy heap and read/write probe hooks: clean no-op stubs on PS5. */
+void plat_mem_lazy_commit_hook(void (*fn)(uint64_t addr, uint64_t size, int post)) { (void)fn; }
+void plat_mem_lazy(uint64_t base, uint64_t size) { (void)base; (void)size; }
+void plat_mem_lazy_chunk(uint64_t bytes) { (void)bytes; }
+uint64_t plat_mem_lazy_run(uint64_t a, uint64_t e, int *known) {
+    (void)a;
+    if (known) {
+        *known = 0;
+    }
+    return e;
+}
+void plat_mem_lazy_mark(uint64_t a, uint64_t e) { (void)a; (void)e; }
+uint64_t plat_mem_lazy_faults(void) { return 0; }
+void plat_mem_probe_hooks(int (*fault)(uint64_t addr, int write, uint64_t rip),
+                          int (*marked)(uint64_t addr, uint64_t n),
+                          void (*release)(uint64_t addr, uint64_t n, uintptr_t caller)) {
+    (void)fault;
+    (void)marked;
+    (void)release;
+}
+void plat_mem_fault_ret_hook(void (*fn)(uint64_t *rip)) { (void)fn; }
+uint32_t plat_mem_lazy_failure(uint64_t *addr) {
+    if (addr) {
+        *addr = 0;
+    }
+    return 0;
+}
+
+void plat_crash_hook(void (*fn)(const PlatCrash *c)) {
+    __atomic_store_n(&g_crash_hook, fn, __ATOMIC_RELEASE);
+    install_fault_handlers();
+}
+
+const char *plat_crash_dump(void) {
+    return NULL;
+}
+
+int plat_mem_readable(uint64_t addr, uint64_t n) {
+    uint64_t len = n ? n : 1ULL;
+    if (addr + len < addr) {
+        return 0;
+    }
+    uint64_t cur = addr;
+    uint64_t lim = addr + len;
+
+    while (cur < lim) {
+        uint64_t end = lim;
+        int st = plat_mem_state(cur, lim, &end);
+        if (st == PLAT_PROT_READ || st == PLAT_PROT_RW) {
+            if (end <= cur) {
+                break;
+            }
+            cur = end;
+            continue;
+        }
+        if (st == PLAT_MEM_FREE) {
+            /* Host allocation / static data outside reserved guest ranges: query kernel protection. */
+            void *q_start = NULL;
+            void *q_end = NULL;
+            uint32_t q_prot = 0;
+            if (sceKernelQueryMemoryProtection((void *)(uintptr_t)cur, &q_start, &q_end, &q_prot) != 0) {
+                return 0;
+            }
+            if ((q_prot & PS5_KERNEL_PROT_CPU_READ) == 0u) {
+                return 0;
+            }
+            uint64_t next = (uint64_t)(uintptr_t)q_end;
+            if (next <= cur) {
+                next = cur + DKB_PG_16K;
+            }
+            cur = (next < lim) ? next : lim;
+            continue;
+        }
+        return 0;
+    }
+    return 1;
+}
+
+int plat_mem_read(uint64_t addr, void *out, size_t n) {
+    if (n == 0) {
+        return 1;
+    }
+    if (!out || !plat_mem_readable(addr, (uint64_t)n)) {
+        return 0;
+    }
+    memcpy(out, (const void *)(uintptr_t)addr, n);
+    return 1;
+}
+
+void *plat_aligned_alloc(size_t size, size_t align) {
+    void *p = NULL;
+    if (align < sizeof(void *)) {
+        align = sizeof(void *);
+    }
+    return (posix_memalign(&p, align, size) == 0) ? p : NULL;
+}
+
+void plat_aligned_free(void *p) {
+    free(p);
+}
+
+void plat_mem_info(float *used_mb, float *total_mb, float *proc_mb) {
+    DkbPs5Arena arena;
+    if (dkb_mem_query_arena(&arena) && arena.dmem_total_bytes > 0) {
+        uint64_t used_b = (arena.dmem_total_bytes >= arena.dmem_free_bytes)
+                            ? (arena.dmem_total_bytes - arena.dmem_free_bytes)
+                            : 0ULL;
+        float tot = (float)((double)arena.dmem_total_bytes / (1024.0 * 1024.0));
+        float used = (float)((double)used_b / (1024.0 * 1024.0));
+        if (used_mb) *used_mb = used;
+        if (total_mb) *total_mb = tot;
+        if (proc_mb) *proc_mb = used;
+    } else {
+        if (used_mb) *used_mb = -1.0f;
+        if (total_mb) *total_mb = (float)DKB_PS5_DMEM_TOTAL_MB;
+        if (proc_mb) *proc_mb = -1.0f;
+    }
+}
+
+int plat_mem_avail(uint64_t *avail, uint64_t *swap_free, uint64_t *total, int *has_swap) {
+    DkbPs5Arena arena;
+    if (!dkb_mem_query_arena(&arena)) {
+        return 0;
+    }
+    const uint64_t floor_bytes = (uint64_t)DKB_PS5_MEM_FLOOR_MB * 1024ULL * 1024ULL;
+    const uint64_t usable_free = (arena.dmem_free_bytes > floor_bytes)
+                                   ? (arena.dmem_free_bytes - floor_bytes)
+                                   : 0ULL;
+    if (avail) *avail = usable_free;
+    if (swap_free) *swap_free = 0ULL;
+    if (total) *total = arena.dmem_total_bytes;
+    if (has_swap) *has_swap = DKB_PS5_HAS_SWAP;
+    return 1;
+}
+
+int plat_mem_trim(void) {
+    struct ps5_heap_stats before;
+    struct ps5_heap_stats after;
+    memset(&before, 0, sizeof(before));
+    memset(&after, 0, sizeof(after));
+    ps5_heap_stats(&before);
+    ps5_heap_trim();
+    ps5_heap_stats(&after);
+    return (after.mapped_bytes < before.mapped_bytes) ? 1 : 0;
+}
+
+void plat_commit_info(double *proc_mb, double *used_mb, double *limit_mb) {
+    DkbPs5Arena arena;
+    if (dkb_mem_query_arena(&arena) && arena.dmem_total_bytes > 0) {
+        uint64_t used_b = (arena.dmem_total_bytes >= arena.dmem_free_bytes)
+                            ? (arena.dmem_total_bytes - arena.dmem_free_bytes)
+                            : 0ULL;
+        double tot = (double)arena.dmem_total_bytes / (1024.0 * 1024.0);
+        double used = (double)used_b / (1024.0 * 1024.0);
+        if (proc_mb) *proc_mb = used;
+        if (used_mb) *used_mb = used;
+        if (limit_mb) *limit_mb = tot;
+    } else {
+        if (proc_mb) *proc_mb = -1.0;
+        if (used_mb) *used_mb = -1.0;
+        if (limit_mb) *limit_mb = -1.0;
+    }
+}
+
+void plat_process_memory(uint64_t *resident, uint64_t *private_bytes) {
+    DkbPs5Arena arena;
+    uint64_t used = 0;
+    if (dkb_mem_query_arena(&arena) && arena.dmem_total_bytes >= arena.dmem_free_bytes) {
+        used = arena.dmem_total_bytes - arena.dmem_free_bytes;
+    }
+    if (resident) *resident = used;
+    if (private_bytes) *private_bytes = used;
+}
+
+void plat_mem_walk(void (*fn)(uint64_t base, uint64_t size, int kind, void *arg), void *arg) {
+    (void)fn;
+    (void)arg;
+}
+
+uint64_t plat_mem_resident(uint64_t base, uint64_t size) {
+    (void)base;
+    (void)size;
+    return 0;
+}
+
+void plat_vm_stats(PlatVmStat out[PLAT_VM_N]) {
+    if (out) {
+        memset(out, 0, PLAT_VM_N * sizeof(*out));
+    }
+}
+
+#endif /* __has_include("platform/platform.h") */

@@ -6,15 +6,19 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 PS5_DIR = PROJECT_ROOT / "ps5"
+PS5_INCLUDE_DIR = PS5_DIR / "include"
 SDK_DIR = PROJECT_ROOT / "third_party" / "ps5-sdk"
 KIT_DIR = SDK_DIR / "kit"
 CLANG = SDK_DIR / "tools" / "bin" / "clang"
+STAGED_HEADERS_DIR = PROJECT_ROOT / "build" / "ps5-headers"
+UPSTREAM_RUNTIME_DIR = PROJECT_ROOT.parent / "dkb-pc-recomp" / "runtime"
 
 EXPECTED_PS5_FILES: tuple[str, ...] = (
     "ps5-dkb.ld",
     "dkb_plat_ps5.h",
     "dkb_radv_fixes.h",
     "dkb_mem_ps5.c",
+    "dkb_platform_ps5.c",
     "dkb_display_ps5.c",
     "dkb_input_ps5.c",
     "dkb_audio_ps5.c",
@@ -60,6 +64,17 @@ def test_cross_compile_all_ps5_c_modules_with_werror(tmp_path: Path) -> None:
     c_files = sorted(PS5_DIR.glob("*.c"))
     assert len(c_files) >= 4, f"Expected at least 4 C files under {PS5_DIR}, found {len(c_files)}"
 
+    extra_inc: list[str] = [f"-I{PS5_DIR}", f"-I{PS5_INCLUDE_DIR}"]
+    if UPSTREAM_RUNTIME_DIR.is_dir():
+        extra_inc.extend(
+            [
+                f"-I{UPSTREAM_RUNTIME_DIR}",
+                f"-I{UPSTREAM_RUNTIME_DIR / 'platform'}",
+            ]
+        )
+    if STAGED_HEADERS_DIR.is_dir():
+        extra_inc.extend(["-isystem", str(STAGED_HEADERS_DIR)])
+
     for src in c_files:
         obj = tmp_path / f"{src.stem}.o"
         cmd = [
@@ -71,7 +86,7 @@ def test_cross_compile_all_ps5_c_modules_with_werror(tmp_path: Path) -> None:
             "-Wall",
             "-Wextra",
             "-Werror",
-            f"-I{PS5_DIR}",
+            *extra_inc,
             "-c",
             str(src),
             "-o",
