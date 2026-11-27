@@ -36,16 +36,26 @@
 
 ## Inicio Rápido — Fase 0 / Phase 0 Quickstart
 
-### 1. Verificar higiene de nombres y repositorio / Run hygiene & repository tests
-
-```bash
-pytest tests/test_naming_hygiene.py -v
-```
-
-### 2. Preparar SDK y compilar el smoke test de Fase 0 / Prepare SDK & build Phase 0 smoke binary
-
-- **ES:** Colocar el SDK PS5 local en `third_party/ps5-sdk/` (excluido del control de versiones) y seguir el contrato de compilación `x86_64-sie-ps5` para generar el `eboot.bin` de diagnóstico (`ps5/smoke/dkb_ps5_smoke.c`, `PPSA99200`) y capturar las capacidades `vk_caps` + `VK_EXT_external_memory_host` en `/data/dkb-ps5/logs/dkb.log`.
-- **EN:** Place the local PS5 SDK under `third_party/ps5-sdk/` (gitignored) and follow the `x86_64-sie-ps5` toolchain contract to build the diagnostic `eboot.bin` (`ps5/smoke/dkb_ps5_smoke.c`, `PPSA99200`) and capture `vk_caps` + `VK_EXT_external_memory_host` telemetry in `/data/dkb-ps5/logs/dkb.log`.
+1. **Verificar higiene de nombres y repositorio / Run naming & repository hygiene guard:**
+   ```bash
+   pytest tests/test_naming_hygiene.py -v
+   ```
+2. **Enlazar o copiar el SDK local en `third_party/ps5-sdk/` / Set up local PS5 SDK (`third_party/ps5-sdk/`):**
+   ```bash
+   python3 scripts/setup_ps5_sdk.py --sdk-src /path/to/ps5-sdk
+   ```
+3. **Auditar símbolos upstream de `dkb-pc-recomp` / Audit upstream `dkb-pc-recomp` symbols:**
+   ```bash
+   python3 scripts/audit_dkb_port.py
+   ```
+4. **Compilar el smoke binary `eboot.bin` (`smoke/dkb_ps5_smoke.c`, `PPSA99200`) / Build Phase 0 smoke binary:**
+   ```bash
+   python3 scripts/build_smoke_ps5.py
+   ```
+5. **Desplegar por FTP en PS5 para capturar `vk_caps` y `VK_EXT_external_memory_host` en `/data/dkb-ps5/logs/dkb.log` / Deploy via FTP to PS5:**
+   ```bash
+   python3 scripts/deploy_ftp.py --host <PS5_IP> --port 2121
+   ```
 
 ---
 
