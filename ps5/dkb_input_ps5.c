@@ -11,13 +11,17 @@
  */
 #include "dkb_plat_ps5.h"
 
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 /* ---- PS5 libSceUserService & libScePad ABI declarations (in exported.txt) ---- */
 
@@ -87,6 +91,11 @@ extern int32_t scePadSetVibrationMode(int32_t handle, int32_t mode);
 extern int32_t scePadSetMotionSensorState(int32_t handle, bool enable);
 
 extern void rt_log(const char *fmt, ...) __attribute__((weak, format(printf, 1, 2)));
+static void pad_log_line(const char *msg) {
+    if (rt_log != NULL && msg != NULL) {
+        rt_log("%s", msg);
+    }
+}
 
 enum {
     DKB_PAD_MAX_PLAYERS = 2,
@@ -124,6 +133,103 @@ typedef struct DkbPadSlot {
 static pthread_mutex_t g_pad_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic int g_pad_initialized = 0;
 static DkbPadSlot g_slots[DKB_PAD_MAX_PLAYERS];
+
+/* Optional live test input injection via /data/dkb-ps5/cmd_input.txt (no-op when absent). */
+static uint32_t g_inject_buttons = 0u;
+static int16_t g_inject_axes[6] = {0, 0, 0, 0, 0, 0};
+static int g_inject_axes_active = 0;
+static uint64_t g_inject_until_ns = 0u;
+static uint64_t g_inject_keepalive_ns = 0u;
+static uint64_t g_inject_last_check_ns = 0u;
+
+static uint32_t pad_parse_btn_token(const char *tok) {
+    if (!tok || !*tok) return 0u;
+    if (strcmp(tok, "CROSS") == 0 || strcmp(tok, "X") == 0) return DKB_PS5_BTN_CROSS;
+    if (strcmp(tok, "CIRCLE") == 0 || strcmp(tok, "O") == 0) return DKB_PS5_BTN_CIRCLE;
+    if (strcmp(tok, "SQUARE") == 0) return DKB_PS5_BTN_SQUARE;
+    if (strcmp(tok, "TRIANGLE") == 0) return DKB_PS5_BTN_TRIANGLE;
+    if (strcmp(tok, "UP") == 0) return DKB_PS5_BTN_UP;
+    if (strcmp(tok, "DOWN") == 0) return DKB_PS5_BTN_DOWN;
+    if (strcmp(tok, "LEFT") == 0) return DKB_PS5_BTN_LEFT;
+    if (strcmp(tok, "RIGHT") == 0) return DKB_PS5_BTN_RIGHT;
+    if (strcmp(tok, "OPTIONS") == 0 || strcmp(tok, "START") == 0) return DKB_PS5_BTN_OPTIONS;
+    if (strcmp(tok, "CREATE") == 0 || strcmp(tok, "SELECT") == 0) return DKB_PS5_BTN_CREATE;
+    if (strcmp(tok, "TOUCHPAD") == 0) return DKB_PS5_BTN_TOUCHPAD;
+    if (strcmp(tok, "L1") == 0) return DKB_PS5_BTN_L1;
+    if (strcmp(tok, "R1") == 0) return DKB_PS5_BTN_R1;
+    if (strcmp(tok, "L2") == 0) return DKB_PS5_BTN_L2;
+    if (strcmp(tok, "R2") == 0) return DKB_PS5_BTN_R2;
+    if (strcmp(tok, "L3") == 0) return DKB_PS5_BTN_L3;
+    if (strcmp(tok, "R3") == 0) return DKB_PS5_BTN_R3;
+    return (uint32_t)strtoul(tok, NULL, 0);
+}
+
+static void pad_poll_cmd_input_locked(uint64_t now_ns) {
+    if (g_inject_until_ns != 0u && now_ns >= g_inject_until_ns) {
+        g_inject_buttons = 0u;
+        memset(g_inject_axes, 0, sizeof(g_inject_axes));
+        g_inject_axes_active = 0;
+        g_inject_until_ns = 0u;
+    }
+    if (now_ns < g_inject_last_check_ns + 150000000ULL) {
+        return;
+    }
+    g_inject_last_check_ns = now_ns;
+    int fd = open(DKB_PS5_DATA_ROOT "/cmd_input.txt", O_RDONLY);
+    if (fd < 0) {
+        return;
+    }
+    char buf[128];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1u);
+    (void)close(fd);
+    (void)unlink(DKB_PS5_DATA_ROOT "/cmd_input.txt");
+    if (n <= 0) {
+        return;
+    }
+    buf[n] = '\0';
+    char tok[64] = {0};
+    int a1 = 0, a2 = 0;
+    unsigned hold_ms = 250u;
+    if (sscanf(buf, "%63s %d %d %u", tok, &a1, &a2, &hold_ms) >= 3 &&
+        (strcmp(tok, "STICK_L") == 0 || strcmp(tok, "STICK_R") == 0)) {
+        if (hold_ms < 30u) hold_ms = 30u;
+        if (hold_ms > 10000u) hold_ms = 10000u;
+        memset(g_inject_axes, 0, sizeof(g_inject_axes));
+        if (strcmp(tok, "STICK_L") == 0) {
+            g_inject_axes[0] = (int16_t)a1;
+            g_inject_axes[1] = (int16_t)a2;
+        } else {
+            g_inject_axes[2] = (int16_t)a1;
+            g_inject_axes[3] = (int16_t)a2;
+        }
+        g_inject_buttons = 0u;
+        g_inject_axes_active = 1;
+        g_inject_until_ns = now_ns + (uint64_t)hold_ms * 1000000ULL;
+        g_inject_keepalive_ns = g_inject_until_ns + 15000000000ULL;
+        char msg[160];
+        (void)snprintf(msg, sizeof(msg), "ps5-pad: injected %s (%d,%d) for %ums",
+                       tok, a1, a2, hold_ms);
+        pad_log_line(msg);
+        return;
+    }
+    hold_ms = 250u;
+    if (sscanf(buf, "%63s %u", tok, &hold_ms) >= 1) {
+        uint32_t mask = pad_parse_btn_token(tok);
+        if (hold_ms < 30u) hold_ms = 30u;
+        if (hold_ms > 5000u) hold_ms = 5000u;
+        if (mask != 0u) {
+            memset(g_inject_axes, 0, sizeof(g_inject_axes));
+            g_inject_axes_active = 0;
+            g_inject_buttons = mask;
+            g_inject_until_ns = now_ns + (uint64_t)hold_ms * 1000000ULL;
+            g_inject_keepalive_ns = g_inject_until_ns + 15000000000ULL;
+            char msg[128];
+            (void)snprintf(msg, sizeof(msg), "ps5-pad: injected %s (0x%x) for %ums",
+                           tok, mask, hold_ms);
+            pad_log_line(msg);
+        }
+    }
+}
 
 static uint64_t pad_now_ns(void) {
     struct timespec ts;
@@ -297,6 +403,7 @@ int dkb_pad_poll(void) {
     const uint64_t now_ns = pad_now_ns();
     int connected_count = 0;
     pthread_mutex_lock(&g_pad_lock);
+    pad_poll_cmd_input_locked(now_ns);
     for (int s = 0; s < DKB_PAD_MAX_PLAYERS; ++s) {
         if (g_slots[s].handle < 0) {
             continue;
@@ -339,8 +446,10 @@ int dkb_pad_slot_connected(int slot) {
     if (slot < 0 || slot >= DKB_PAD_MAX_PLAYERS) {
         return 0;
     }
+    const uint64_t now_ns = pad_now_ns();
     pthread_mutex_lock(&g_pad_lock);
-    const int conn = (g_slots[slot].handle >= 0 && g_slots[slot].connected) ? 1 : 0;
+    const int inj = (slot == 0 && (g_inject_until_ns != 0u || now_ns < g_inject_keepalive_ns)) ? 1 : 0;
+    const int conn = (g_slots[slot].handle >= 0 && (g_slots[slot].connected || inj)) ? 1 : 0;
     pthread_mutex_unlock(&g_pad_lock);
     return conn;
 }
@@ -350,9 +459,12 @@ uint32_t dkb_pad_buttons(int slot) {
         return 0u;
     }
     pthread_mutex_lock(&g_pad_lock);
-    const uint32_t buttons = (g_slots[slot].handle >= 0 && g_slots[slot].connected)
-                                 ? g_slots[slot].state.buttons
-                                 : 0u;
+    uint32_t buttons = (g_slots[slot].handle >= 0 && g_slots[slot].connected)
+                           ? g_slots[slot].state.buttons
+                           : 0u;
+    if (slot == 0 && g_inject_buttons != 0u) {
+        buttons |= g_inject_buttons;
+    }
     pthread_mutex_unlock(&g_pad_lock);
     return buttons;
 }
@@ -381,7 +493,9 @@ int16_t dkb_pad_axis(int slot, int axis) {
     }
     pthread_mutex_lock(&g_pad_lock);
     int16_t out = 0;
-    if (g_slots[slot].handle >= 0 && g_slots[slot].connected) {
+    if (slot == 0 && g_inject_axes_active && axis >= 0 && axis < 6) {
+        out = g_inject_axes[axis];
+    } else if (g_slots[slot].handle >= 0 && g_slots[slot].connected) {
         const DkbPs5PadData *d = &g_slots[slot].state;
         switch (axis) {
         case 0: out = u8_stick_to_s16(d->lx); break;

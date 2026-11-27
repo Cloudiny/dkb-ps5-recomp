@@ -38,6 +38,7 @@ _Static_assert(sizeof(wchar_t) == 2, "PS5 x86_64-sie-ps5 ABI requires 16-bit wch
 #define DKB_PS5_SAVES_ROOT "/data/dkb-ps5/saves"
 #define DKB_PS5_LOGS_DIR "/data/dkb-ps5/logs"
 #define DKB_PS5_LOG_PATH "/data/dkb-ps5/logs/dkb.log"
+#define DKB_PS5_KLOG_PATH "/data/dkb-ps5/logs/dkb_ps5.log"
 #define DKB_PS5_TMP_DIR "/data/dkb-ps5/tmp"
 
 typedef struct DkbPs5Arena {
@@ -68,9 +69,11 @@ void dkb_ps5_set_async_preempt(int enabled);
 int dkb_ps5_get_async_preempt(void);
 void dkb_ps5_set_demand_commit(int enabled);
 int dkb_ps5_get_demand_commit(void);
+int dkb_ps5_mem_back_range(uint64_t addr, uint64_t n, int require_rw);
 size_t dkb_ps5_stack_cap_for_name(const char *name, size_t requested);
 int dkb_ps5_user_save_dir(char *out, size_t cap);
 void dkb_ps5_klog(const char *msg);
+void dkb_ps5_klog_signal_safe(const char *msg);
 
 int dkb_display_probe_init(void);
 int dkb_input_probe_init(void);

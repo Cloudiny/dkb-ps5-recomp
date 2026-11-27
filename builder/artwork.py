@@ -7,7 +7,23 @@ from __future__ import annotations
 import math
 import struct
 import zlib
+from dataclasses import dataclass
 from pathlib import Path
+
+
+@dataclass
+class ArtworkOptions:
+    """User-supplied custom cover/logo composition options (never bundled in repo/AppImage)."""
+
+    cover_image: Path | None = None
+    logo_image: Path | None = None
+    fit_mode: str = "cover"          # "cover" (fill/crop) or "contain" (blurred backdrop + fit)
+    cover_zoom: float = 1.0          # 1.0 .. 2.5
+    cover_offset_x: float = 0.0      # -0.5 .. +0.5
+    cover_offset_y: float = 0.0      # -0.5 .. +0.5
+    logo_scale: float = 0.86         # 0.25 .. 1.0 (fraction of icon0 width; 0.52x on 16:9 pic0)
+    logo_offset_x: float = 0.0       # -0.5 .. +0.5
+    logo_offset_y: float = 0.30      # -0.5 .. +0.5 (default lower-third on icon0)
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
@@ -205,8 +221,188 @@ def _render_with_pillow(width: int, height: int, variant: str) -> bytes:
     return buf.getvalue()
 
 
-def generate_dkb_artwork(out_dir: Path, *, use_pillow: bool = True) -> dict[str, Path]:
+def _fit_cover_image(
+    cover_rgba,
+    target_w: int,
+    target_h: int,
+    *,
+    fit_mode: str = "cover",
+    zoom: float = 1.0,
+    offset_x: float = 0.0,
+    offset_y: float = 0.0,
+):
+    """Resize and frame a user-supplied cover image onto a (target_w, target_h) RGBA canvas."""
+    from PIL import Image, ImageFilter
+
+    zoom = max(1.0, min(2.5, float(zoom)))
+    offset_x = max(-0.5, min(0.5, float(offset_x)))
+    offset_y = max(-0.5, min(0.5, float(offset_y)))
+
+    src_w, src_h = cover_rgba.size
+    if fit_mode == "contain":
+        # Blurred full-bleed backdrop + sharp centered image.
+        scale_bg = max(target_w / max(1, src_w), target_h / max(1, src_h))
+        bg = cover_rgba.resize(
+            (max(1, int(round(src_w * scale_bg))), max(1, int(round(src_h * scale_bg)))),
+            Image.Resampling.LANCZOS,
+        )
+        bx0 = (bg.width - target_w) // 2
+        by0 = (bg.height - target_h) // 2
+        canvas = bg.crop((bx0, by0, bx0 + target_w, by0 + target_h)).filter(ImageFilter.GaussianBlur(radius=24))
+        fg_scale = min(target_w / max(1, src_w), target_h / max(1, src_h)) * zoom
+        fg_w = max(1, int(round(src_w * fg_scale)))
+        fg_h = max(1, int(round(src_h * fg_scale)))
+        fg = cover_rgba.resize((fg_w, fg_h), Image.Resampling.LANCZOS)
+        px = (target_w - fg_w) // 2 + int(round(offset_x * target_w))
+        py = (target_h - fg_h) // 2 + int(round(offset_y * target_h))
+        canvas.alpha_composite(fg, (px, py))
+        return canvas
+
+    # Default "cover" mode: full-bleed center crop with zoom & pan offsets.
+    scale = max(target_w / max(1, src_w), target_h / max(1, src_h)) * zoom
+    rw = max(target_w, int(round(src_w * scale)))
+    rh = max(target_h, int(round(src_h * scale)))
+    resized = cover_rgba.resize((rw, rh), Image.Resampling.LANCZOS)
+    max_dx = rw - target_w
+    max_dy = rh - target_h
+    cx = int(round((0.5 - offset_x) * max_dx))
+    cy = int(round((0.5 - offset_y) * max_dy))
+    cx = max(0, min(max_dx, cx))
+    cy = max(0, min(max_dy, cy))
+    return resized.crop((cx, cy, cx + target_w, cy + target_h))
+
+
+def _overlay_logo(
+    canvas,
+    logo_rgba,
+    *,
+    scale_frac: float,
+    offset_x: float,
+    offset_y: float,
+    add_bottom_vignette: bool = True,
+) -> None:
+    """Composite a transparent user-supplied logo with soft drop shadow onto *canvas*."""
+    from PIL import Image, ImageDraw, ImageFilter
+
+    w, h = canvas.size
+    if add_bottom_vignette:
+        vig = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        vdraw = ImageDraw.Draw(vig)
+        y_start = int(h * 0.56)
+        span = max(1, h - y_start)
+        for y in range(y_start, h):
+            alpha = int(165 * ((y - y_start) / span) ** 1.4)
+            vdraw.line([(0, y), (w, y)], fill=(0, 0, 0, alpha))
+        canvas.alpha_composite(vig)
+
+    scale_frac = max(0.20, min(1.0, float(scale_frac)))
+    lw, lh = logo_rgba.size
+    max_w = int(round(w * scale_frac))
+    max_h = int(round(h * 0.48))
+    ratio = min(max_w / max(1, lw), max_h / max(1, lh))
+    nw = max(1, int(round(lw * ratio)))
+    nh = max(1, int(round(lh * ratio)))
+    logo_resized = logo_rgba.resize((nw, nh), Image.Resampling.LANCZOS)
+
+    cx = int(round(w * (0.5 + max(-0.5, min(0.5, float(offset_x))))))
+    cy = int(round(h * (0.5 + max(-0.5, min(0.5, float(offset_y))))))
+    px = max(8, min(w - nw - 8, cx - nw // 2))
+    py = max(8, min(h - nh - 8, cy - nh // 2))
+
+    # Subtle drop shadow behind the logo for high contrast on bright covers.
+    alpha_mask = logo_resized.getchannel("A")
+    shadow = Image.new("RGBA", (nw, nh), (0, 0, 0, 180))
+    shadow.putalpha(alpha_mask)
+    pad = max(6, nw // 40)
+    sh_layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    sh_layer.paste(shadow, (px, min(h - nh, py + pad // 2)))
+    sh_layer = sh_layer.filter(ImageFilter.GaussianBlur(radius=max(3, pad // 2)))
+    canvas.alpha_composite(sh_layer)
+    canvas.alpha_composite(logo_resized, (px, py))
+
+
+def compose_custom_artwork(out_dir: Path, options: ArtworkOptions) -> dict[str, Path]:
+    """Compose PS5 ``icon0.png`` (512x512), ``pic0.png`` (1920x1080), and ``pic1.png`` (1920x1080)
+    from user-supplied cover and/or logo files."""
+    import io
+    from PIL import Image
+
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    cover_im = (
+        Image.open(options.cover_image).convert("RGBA")
+        if options.cover_image is not None and Path(options.cover_image).is_file()
+        else None
+    )
+    logo_im = (
+        Image.open(options.logo_image).convert("RGBA")
+        if options.logo_image is not None and Path(options.logo_image).is_file()
+        else None
+    )
+    if cover_im is None and logo_im is None:
+        return generate_dkb_artwork(out_path)
+
+    written: dict[str, Path] = {}
+    for filename, (width, height) in ARTWORK_SPECS.items():
+        if cover_im is not None:
+            # On square icon0.png, frame slightly tighter around center focal subject.
+            eff_zoom = options.cover_zoom * (1.06 if filename == "icon0.png" else 1.0)
+            canvas = _fit_cover_image(
+                cover_im,
+                width,
+                height,
+                fit_mode=options.fit_mode,
+                zoom=eff_zoom,
+                offset_x=options.cover_offset_x,
+                offset_y=options.cover_offset_y,
+            )
+        else:
+            canvas = Image.open(io.BytesIO(_render_with_pillow(width, height, filename))).convert("RGBA")
+
+        if logo_im is not None:
+            if filename == "icon0.png":
+                _overlay_logo(
+                    canvas,
+                    logo_im,
+                    scale_frac=options.logo_scale,
+                    offset_x=options.logo_offset_x,
+                    offset_y=options.logo_offset_y,
+                    add_bottom_vignette=True,
+                )
+            elif filename == "pic0.png":
+                # 16:9 hero banner: place logo cleanly in lower-left / adjusted offset.
+                pic_ox = options.logo_offset_x if options.logo_offset_x != 0.0 else -0.26
+                pic_oy = options.logo_offset_y if options.logo_offset_y != 0.30 else 0.28
+                _overlay_logo(
+                    canvas,
+                    logo_im,
+                    scale_frac=max(0.24, min(0.65, options.logo_scale * 0.50)),
+                    offset_x=pic_ox,
+                    offset_y=pic_oy,
+                    add_bottom_vignette=True,
+                )
+            # pic1.png stays clean full-bleed cover background without overlapping text.
+
+        buf = io.BytesIO()
+        canvas.save(buf, format="PNG", optimize=True)
+        target = out_path / filename
+        target.write_bytes(buf.getvalue())
+        written[filename] = target
+
+    return written
+
+
+def generate_dkb_artwork(
+    out_dir: Path,
+    *,
+    use_pillow: bool = True,
+    options: ArtworkOptions | None = None,
+) -> dict[str, Path]:
     """Generate ``icon0.png`` (512x512), ``pic0.png`` (1920x1080), and ``pic1.png`` (1920x1080)."""
+    if options is not None and (options.cover_image is not None or options.logo_image is not None):
+        return compose_custom_artwork(out_dir, options)
+
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 

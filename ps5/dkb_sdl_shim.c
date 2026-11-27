@@ -406,7 +406,7 @@ SDL_JoystickID * SDLCALL SDL_GetGamepads(int *count) {
     }
     int n = 0;
     for (int s = 0; s < DKB_SDL_PAD_SLOTS; ++s) {
-        if (dkb_pad_slot_open(s)) {
+        if (dkb_pad_slot_connected(s)) {
             ids[n++] = (SDL_JoystickID)(s + 1);
         }
     }

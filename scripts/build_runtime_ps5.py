@@ -146,6 +146,28 @@ def is_skipped_upstream(src: Path, mode: str) -> tuple[bool, str]:
     return False, ""
 
 
+def stage_ps5_branded_source(src: Path, rel: str, stage_dir: Path) -> Path:
+    """Return a PS5-branded staged copy of menu.cpp / ui_text.c without modifying upstream."""
+    if rel not in ("ui/menu.cpp", "ui_text.c"):
+        return src
+    text = src.read_text(encoding="utf-8")
+    if rel == "ui/menu.cpp":
+        font_abs = (UPSTREAM_RUNTIME / "ui/fonts/Roboto-Medium.ttf").as_posix()
+        text = text.replace('#embed "fonts/Roboto-Medium.ttf"', f'#embed "{font_abs}"')
+        text = text.replace(
+            '"DONKEY KONG BANANZA  \\xC2\\xB7  PC RECOMP"',
+            '"DONKEY KONG BANANZA  \\xC2\\xB7  PS5 RECOMP"',
+        )
+    elif rel == "ui_text.c":
+        text = text.replace('"DKB Recomp %s, game %s"', '"DKB PS5 Recomp %s, game %s"')
+        text = text.replace('"DKB Recomp %s, игра %s"', '"DKB PS5 Recomp %s, игра %s"')
+        text = text.replace("for a class of PC.", "for PlayStation 5.")
+    out = stage_dir / rel
+    out.parent.mkdir(parents=True, exist_ok=True)
+    write_if_changed(out, text)
+    return out
+
+
 def collect_sources(mode: str) -> tuple[list[tuple[Path, str]], list[dict[str, str]]]:
     """Return ([(src_path, rel_label)], skipped_records) for *mode*."""
     if not UPSTREAM_RUNTIME.is_dir():
@@ -153,6 +175,7 @@ def collect_sources(mode: str) -> tuple[list[tuple[Path, str]], list[dict[str, s
 
     sources: list[tuple[Path, str]] = []
     skipped: list[dict[str, str]] = []
+    stage_dir = PROJECT_ROOT / "build" / mode / "ps5_ui"
 
     patterns = ["*.c", "*.cpp", "platform/*.c"]
     if mode == "vulkan":
@@ -174,7 +197,8 @@ def collect_sources(mode: str) -> tuple[list[tuple[Path, str]], list[dict[str, s
         if skip:
             skipped.append({"path": f"upstream/{rel}", "reason": reason})
             continue
-        sources.append((src, f"upstream/{rel}"))
+        effective_src = stage_ps5_branded_source(src, rel, stage_dir) if mode == "vulkan" else src
+        sources.append((effective_src, f"upstream/{rel}"))
 
     ps5_sources = [
         PS5_DIR / "dkb_platform_ps5.c",
