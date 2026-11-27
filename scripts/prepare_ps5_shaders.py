@@ -208,12 +208,13 @@ def verify_xlate_binary(
 
     expected_id = _resolve_base_id(base_xlate_id, defined_float_minmax=defined_float_minmax)
     id_file = exe.with_suffix(".id")
-    if id_file.is_file():
-        recorded_id = id_file.read_text(encoding="ascii").strip().lower()
-        if recorded_id != expected_id:
-            raise ValueError(
-                f"Translator identity mismatch in {id_file}: expected {expected_id}, got {recorded_id}"
-            )
+    if not id_file.is_file():
+        raise FileNotFoundError(f"Missing translator identity file: {id_file}")
+    recorded_id = id_file.read_text(encoding="ascii").strip().lower()
+    if recorded_id != expected_id:
+        raise ValueError(
+            f"Translator identity mismatch in {id_file}: expected {expected_id}, got {recorded_id}"
+        )
 
     probe_res = subprocess.run(
         [str(exe), "--probe-nvn2-c0"],
@@ -243,7 +244,7 @@ def verify_xlate_binary(
     return {
         "binary": str(exe),
         "size_bytes": exe.stat().st_size,
-        "id_file": str(id_file) if id_file.is_file() else None,
+        "id_file": str(id_file),
         "xlate_id": expected_id,
         "probe_nvn2_c0": probe_res.stdout.strip(),
         "probe_returncode": probe_res.returncode,
@@ -403,7 +404,8 @@ def run_prepare_shaders(
     """Invoke upstream dkb-pc-recomp/tools/prepare_shaders.py with PS5 caps environment."""
     env = dict(os.environ)
     env.update(ps5_host_caps_env(caps))
-    cmd = [sys.executable, str(UPSTREAM_TOOLS / "prepare_shaders.py"), str(build_dir.resolve())]
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    cmd = [sys.executable, "-B", str(UPSTREAM_TOOLS / "prepare_shaders.py"), str(build_dir.resolve())]
     if romfs is not None:
         cmd.extend(["--romfs", str(romfs.resolve())])
     if exefs is not None:
@@ -551,7 +553,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if write_manifest:
             did_action = True
-            cache_out = args.out_dir if (args.out_dir is not None and not args.build_xlate) else DEFAULT_SHADER_CACHE_DIR
+            cache_out = args.out_dir if args.out_dir is not None else DEFAULT_SHADER_CACHE_DIR
             manifest = write_ps5_shader_id_and_manifest(
                 out_dir=cache_out,
                 caps=caps,

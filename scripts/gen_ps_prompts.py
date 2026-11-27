@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
 import tempfile
@@ -15,7 +16,16 @@ from pathlib import Path
 from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-UPSTREAM_ROOT = PROJECT_ROOT.parent / "dkb-pc-recomp"
+
+
+def _resolve_upstream_root() -> Path:
+    env_upstream = os.environ.get("DKB_UPSTREAM_SRC", "").strip()
+    if env_upstream:
+        return Path(env_upstream).expanduser().resolve()
+    return PROJECT_ROOT.parent / "dkb-pc-recomp"
+
+
+UPSTREAM_ROOT = _resolve_upstream_root()
 UPSTREAM_TOOLS = UPSTREAM_ROOT / "tools"
 UPSTREAM_PS_PROMPTS = UPSTREAM_TOOLS / "dkb_ps_prompts.py"
 
@@ -35,7 +45,12 @@ def default_out_dir_for_layout(layout: str = "western", build_root: Path | None 
     """Return upstream-compatible RomFS overlay directory for *layout* (romfs.c:500-525)."""
     if layout not in LAYOUT_DIR_NAME:
         raise ValueError(f"Unsupported --layout {layout!r}; expected one of {tuple(LAYOUT_DIR_NAME)}")
-    root = build_root if build_root is not None else (PROJECT_ROOT / "build")
+    if build_root is not None:
+        root = build_root
+    elif os.environ.get("DKB_APPIMAGE_ROOT", "").strip():
+        root = Path.cwd() / "build"
+    else:
+        root = PROJECT_ROOT / "build"
     return root / LAYOUT_DIR_NAME[layout]
 
 

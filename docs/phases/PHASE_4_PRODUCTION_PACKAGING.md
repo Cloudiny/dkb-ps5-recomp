@@ -50,32 +50,37 @@ Generados mediante `scripts/gen_ps_prompts.py` desde los archivos de fuentes ori
 2. **Metadatos y lanzador XDG:**
    - `PS5DkbBuilder.png` (`512x512`, generado proceduralmente por `builder.artwork.generate_dkb_artwork`) + `.DirIcon`.
    - `PS5DkbBuilder.desktop` (`Type=Application`, `Name=PS5DkbBuilder`, `Exec=AppRun`, `Icon=PS5DkbBuilder`).
-   - `AppRun`: exporta `PYTHONPATH`, `PYTHONSAFEPATH=1`, `DKB_APPIMAGE_ROOT` y `DKB_PS5_SDK_SRC` (si el SDK está incluido), ejecutando `python3 -m builder.cli "$@"` cuando recibe argumentos o `python3 -m builder.gui` sin argumentos.
+   - `AppRun`: exporta `PYTHONPATH`, `PYTHONSAFEPATH=1`, `PYTHONDONTWRITEBYTECODE=1`, `DKB_APPIMAGE_ROOT` y `DKB_PS5_SDK_SRC` (si el SDK está incluido), ejecutando `python3 -m builder.gui "$@"` sin argumentos o con `--gui`, y `python3 -m builder.cli "$@"` para los demás subcomandos.
+   - **Dependencia de entorno anfitrión (`~7 MiB`):** el AppImage compacto no empaqueta un intérprete CPython propio; utiliza el `python3` del sistema anfitrión (solo biblioteca estándar para toda la CLI, y `PyQt6` del sistema cuando se abre la interfaz gráfica).
 3. **Barrera doble de higiene (`0` archivos del juego):**
-   - Pre-empaquetado: `assert_appdir_clean(appdir)` aborta inmediatamente si detecta `.xci`, `.nsp`, `.nup`, `.keys`, `prod.keys`, `title.keys`, `romfs`, `exefs`, `eboot.bin`, `romfs-index.bin`, `aoc-index.bin`, `*.bfarc.zs`, `__pycache__`, `*.pyc` o tokens heredados.
-   - Post-empaquetado: `list_appimage_squashfs()` ejecuta `unsquashfs -o <offset> -l` sobre el binario final confirmando `0` archivos prohibidos dentro del SquashFS.
+   - Pre-empaquetado: `assert_appdir_clean(appdir)` aborta inmediatamente si detecta `.xci`, `.nsp`, `.nup`, `.keys`, `prod.keys`, `title.keys`, `romfs`, `exefs`, `eboot.bin`, `romfs-index.bin`, `aoc-index.bin`, `*.bfarc.zs`, `__pycache__`, `*.pyc`, `*.pyo` o tokens heredados.
+   - Post-empaquetado: `list_appimage_squashfs()` ejecuta `unsquashfs -o <offset> -l` sobre el binario final confirmando `0` archivos prohibidos, `__pycache__`, `*.pyc` ni `*.pyo` dentro del SquashFS.
 
 ---
 
 ## 5. Guía de Instalación en PS5 Fat/Slim mediante `PS5DkbBuilder` AppImage
 
-1. **Verificación previa en Linux:**
+1. **Verificación previa y GUI en Linux:**
    ```bash
    ./out/PS5DkbBuilder-v0.1.0-linux-x64.AppImage --appimage-extract-and-run --check
    ./out/PS5DkbBuilder-v0.1.0-linux-x64.AppImage --appimage-extract-and-run --show-layout
+   ./out/PS5DkbBuilder-v0.1.0-linux-x64.AppImage --appimage-extract-and-run --gui --lang es
    ```
-   *(Si FUSE está habilitado en el sistema, se puede omitir `--appimage-extract-and-run`, o abrir la GUI PyQt6 lanzando el AppImage sin argumentos.)*
+   *(Si FUSE está habilitado en el sistema, se puede omitir `--appimage-extract-and-run`; sin argumentos ni `--gui`, el AppImage abre la GUI PyQt6 del sistema.)*
 2. **Compilación local del paquete PS5 (`PPSA99200`) desde un volcado externo de solo lectura:**
+   En modo AppImage, las rutas mutables por defecto (`--title-dir`, `--prompts-dir`, `--shaders-dir`) se anclan al directorio de trabajo actual (`$PWD`) en lugar del montaje de solo lectura, y `--build` requiere indicar el SDK y el repositorio base si no están embebidos ni en el directorio actual:
    ```bash
-   ./out/PS5DkbBuilder-v0.1.0-linux-x64.AppImage --build \
-     --game-dir /ruta/a/tu-volcado-legitimo \
-     --res 1920x1080 --hz 60 --frame-gen off --include-prompts
+   DKB_PS5_SDK_SRC=/ruta/a/ps5-sdk DKB_UPSTREAM_SRC=/ruta/a/dkb-pc-recomp \
+     ./out/PS5DkbBuilder-v0.1.0-linux-x64.AppImage --build \
+       --game-dir /ruta/a/tu-volcado-legitimo \
+       --res 1920x1080 --hz 60 --frame-gen off --include-prompts
    ```
 3. **Simulación segura (`--dry-run`) y despliegue FTP a PS5 Fat/Slim (`ftpsrv` puerto `2121`):**
    ```bash
    ./out/PS5DkbBuilder-v0.1.0-linux-x64.AppImage --deploy-ftp <PS5_IP> --port 2121 --dry-run
    ./out/PS5DkbBuilder-v0.1.0-linux-x64.AppImage --deploy-ftp <PS5_IP> --port 2121 --include-prompts --include-shaders
    ```
+   *(También acepta `--title-dir <ruta>`, `--prompts-dir <ruta>` y `--shaders-dir <ruta>` para sobrescribir las rutas por defecto bajo `$PWD`.)*
    - El desplegador crea y escribe únicamente bajo `/data/homebrew/PPSA99200/` y `/data/dkb-ps5/`.
    - `/data/dkb-ps5/saves/` permanece protegido contra escritura y borrado.
    - `sce_sys/param.json` (`titleId: "PPSA99200"`, `attribute3: 0x140040`) se sube estrictamente al final para evitar registros incompletos en la consola.
@@ -92,9 +97,9 @@ Generados mediante `scripts/gen_ps_prompts.py` desde los archivos de fuentes ori
 | **Manifiesto de shaders PS5 (`build/shader-cache/ps5_shader_manifest.json`)** | `effective_ps5_xlate_id` = `86ba76ef1050f7548de26c7d98245dd11aca9d2b98ce505a5585d81a62c6d68d`, `defined_float_minmax = false`, `verified = true` |
 | **Prompts PlayStation** | `build/romfs-patches-ps/` (`5` archivos `.bfarc.zs` + `manifest.tsv`) y `build/romfs-patches-ps-nintendo/` (`5` archivos `.bfarc.zs` + `manifest.tsv`) |
 | **Runtime estático y FSELF** | `build/libdkbrt_ps5.a` = `10,346,760 bytes` (`9.87 MiB`); `out/PPSA99200-vulkan/eboot.bin` = `235,116,701 bytes` (`224.22 MiB`) |
-| **AppImage `out/PS5DkbBuilder-v0.1.0-linux-x64.AppImage`** | **`7,330,296 bytes` (`6.99 MiB`)** · SHA-256: `95850395d3ec5e92ef0f4352b220f0f73d8fcf0782f0a9f6ee9f3837f6c65da7` (`.sha256` verificada) |
-| **Higiene SquashFS (`unsquashfs -o 944632 -l`)** | **`137` entradas** en `squashfs-root/`, **`0` archivos del juego/claves/dumps**, `0` `__pycache__`/`*.pyc`, `0` tokens heredados |
-| **Ejecución en vivo del AppImage** | `--appimage-extract-and-run --check` (`exit 0`) y `--appimage-extract-and-run --show-layout` (`exit 0`, salida con `PPSA99200` y `/data/dkb-ps5/`) |
+| **AppImage `out/PS5DkbBuilder-v0.1.0-linux-x64.AppImage`** | **`7,334,392 bytes` (`6.99 MiB`)** · SHA-256: `3f1b82dcb780665a34e20a62ea04830dd05532a49b46a4956dcf63a70ddd7556` (`.sha256` verificada) |
+| **Higiene SquashFS (`unsquashfs -o 944632 -l`)** | **`137` entradas** en `squashfs-root/`, **`0` archivos del juego/claves/dumps**, `0` `__pycache__`/`*.pyc`/`*.pyo`, `0` tokens heredados |
+| **Ejecución en vivo del AppImage** | `--appimage-extract-and-run --check` (`exit 0`), `--show-layout` (`exit 0`) y `--gui --help` (`exit 0`) |
 | **Upstream `dkb-pc-recomp`** | `0` modificaciones (`git status` limpio) |
 
 ---

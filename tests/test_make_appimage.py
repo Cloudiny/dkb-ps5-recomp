@@ -62,6 +62,7 @@ def test_stage_appdir_hygiene_and_desktop(tmp_path: Path) -> None:
     assert os.access(apprun, os.X_OK), "AppRun must be executable"
     apprun_text = apprun.read_text(encoding="utf-8")
     assert "DKB_APPIMAGE_ROOT" in apprun_text
+    assert "PYTHONDONTWRITEBYTECODE=1" in apprun_text
     assert "builder.cli" in apprun_text
     assert "builder.gui" in apprun_text
 
@@ -160,6 +161,135 @@ def test_apprun_cli_check_and_layout(tmp_path: Path) -> None:
     assert res_layout.returncode == 0, res_layout.stderr
     assert "PPSA99200" in res_layout.stdout
     assert "/data/dkb-ps5/" in res_layout.stdout
+
+    res_gui_help = subprocess.run(
+        [str(apprun), "--gui", "--help"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_gui_help.returncode == 0, res_gui_help.stderr
+    assert "GUI" in res_gui_help.stdout or "--lang" in res_gui_help.stdout
+
+    # AppDir must remain 100% free of __pycache__ / .pyc after running AppRun.
+    make_appimage.assert_appdir_clean(appdir)
+
+
+def test_appdir_and_squashfs_reject_bytecode_and_missing_bundle_sdk(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import make_appimage
+
+    appdir = make_appimage.stage_appdir(tmp_path / "AppDir", bundle_sdk=False)
+
+    for rel in (
+        "usr/share/dkb-ps5-recomp/builder/__pycache__/cli.cpython-314.pyc",
+        "usr/share/dkb-ps5-recomp/builder/stale.pyo",
+    ):
+        bad = appdir / rel
+        bad.parent.mkdir(parents=True, exist_ok=True)
+        bad.write_bytes(b"PYC")
+        with pytest.raises(RuntimeError):
+            make_appimage.assert_appdir_clean(appdir)
+        bad.unlink()
+        if bad.parent.name == "__pycache__":
+            bad.parent.rmdir()
+
+    for bad_entry in (
+        "usr/share/dkb-ps5-recomp/builder/__pycache__",
+        "usr/share/dkb-ps5-recomp/builder/cli.pyc",
+        "usr/share/dkb-ps5-recomp/builder/cli.pyo",
+    ):
+        monkeypatch.setattr(make_appimage, "list_appimage_squashfs", lambda _p, e=bad_entry: [e])
+        with pytest.raises(RuntimeError, match="SquashFS hygiene violation"):
+            make_appimage._assert_squashfs_clean(tmp_path / "dummy.AppImage")
+
+    fake_root = tmp_path / "fake_root"
+    for d in ("builder", "scripts", "ps5", "docs"):
+        (fake_root / d).mkdir(parents=True)
+    (fake_root / "docs" / "ps5_vk_caps.json").write_text("{}", encoding="utf-8")
+    (fake_root / "LICENSE").write_text("GPL-3.0-or-later\n", encoding="utf-8")
+    (fake_root / "README.md").write_text("README\n", encoding="utf-8")
+    monkeypatch.setattr(make_appimage, "PROJECT_ROOT", fake_root)
+    with pytest.raises(FileNotFoundError, match="third_party/ps5-sdk"):
+        make_appimage.stage_appdir(tmp_path / "AppDirMissingSdk", bundle_sdk=True)
+
+
+def test_builder_cli_appimage_mode_purity_cwd_anchoring_and_env_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from builder import cli as builder_cli
+
+    # format_check_report must be pure and rely on info["headers_bundled"], not HEADERS_DIR.exists().
+    monkeypatch.setattr(builder_cli, "HEADERS_DIR", tmp_path / "nonexistent-headers")
+    info_bundled_missing = {
+        "appimage_mode": True,
+        "sdk_dir": "/missing/sdk",
+        "sdk_ok": False,
+        "headers_bundled": True,
+        "headers_ok": False,
+        "upstream_root": "/missing/upstream",
+        "upstream_ok": False,
+        "caps_ok": True,
+        "caps_summary": "RADV NAVI21",
+        "runtime_ok": False,
+        "runtime_size": 0,
+        "xlate_ok": False,
+        "xlate_size": 0,
+        "eboot_ok": False,
+        "eboot_size": 0,
+        "dotnet_ok": False,
+        "dotnet_version": "",
+        "pyqt6_ok": False,
+    }
+    _, rc_bad = builder_cli.format_check_report(info_bundled_missing, lang="en")
+    assert rc_bad == 1
+
+    info_not_bundled = dict(info_bundled_missing, headers_bundled=False)
+    _, rc_ok = builder_cli.format_check_report(info_not_bundled, lang="en")
+    assert rc_ok == 0
+
+    # AppImage mode anchors default --title-dir, --prompts-dir, --shaders-dir to Path.cwd().
+    monkeypatch.setenv("DKB_APPIMAGE_ROOT", str(tmp_path / "readonly-share"))
+    monkeypatch.chdir(tmp_path)
+    assert builder_cli.default_title_dir() == tmp_path / "out" / "PPSA99200-vulkan"
+    assert builder_cli.default_cli_prompts_dir("western") == tmp_path / "build" / "romfs-patches-ps"
+    assert builder_cli.default_cli_prompts_dir("nintendo") == tmp_path / "build" / "romfs-patches-ps-nintendo"
+    assert builder_cli.default_shaders_dir() == tmp_path / "build" / "shader-cache"
+
+    # --dry-run in AppImage mode reads staged artifacts from Path.cwd().
+    cwd_title = tmp_path / "out" / "PPSA99200-vulkan"
+    (cwd_title / "sce_module").mkdir(parents=True)
+    (cwd_title / "sce_sys").mkdir(parents=True)
+    (cwd_title / "eboot.bin").write_bytes(b"EBOOT")
+    (cwd_title / "sce_module" / "libc.prx").write_bytes(b"LIBC")
+    (cwd_title / "sce_sys" / "param.json").write_text('{"titleId":"PPSA99200"}', encoding="utf-8")
+    (tmp_path / "build" / "romfs-patches-ps" / "Font").mkdir(parents=True)
+    (tmp_path / "build" / "romfs-patches-ps" / "manifest.tsv").write_text("hdr\n", encoding="utf-8")
+    (tmp_path / "build" / "shader-cache").mkdir(parents=True)
+    (tmp_path / "build" / "shader-cache" / "dkb_xlate.id").write_text("a" * 64 + "\n", encoding="utf-8")
+
+    rc_dry = builder_cli.main(["--dry-run", "--include-shaders", "--include-prompts"])
+    assert rc_dry == 0
+    dry_out = capsys.readouterr().out
+    assert "dry_run=True" in dry_out
+
+    # --build in AppImage mode without valid SDK / upstream prints clear localized guidance.
+    monkeypatch.setattr(builder_cli, "SDK_DIR", tmp_path / "missing-sdk")
+    monkeypatch.setattr(builder_cli, "UPSTREAM_ROOT", tmp_path / "missing-upstream")
+    monkeypatch.delenv("DKB_PS5_SDK_SRC", raising=False)
+    monkeypatch.delenv("DKB_UPSTREAM_SRC", raising=False)
+    game_dir = tmp_path / "game"
+    game_dir.mkdir()
+    rc_build_es = builder_cli.main(["--lang", "es", "--build", "--game-dir", str(game_dir)])
+    assert rc_build_es == 2
+    err_es = capsys.readouterr().err
+    assert "DKB_PS5_SDK_SRC" in err_es
+    assert "DKB_UPSTREAM_SRC" in err_es
 
 
 def test_built_appimage_self_check_and_squashfs_hygiene() -> None:
