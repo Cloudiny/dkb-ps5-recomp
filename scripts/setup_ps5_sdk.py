@@ -95,6 +95,62 @@ def verify_ps5_sdk(sdk_root: Path) -> dict[str, str]:
     return tool_outputs
 
 
+def _remove_dest(dest: Path) -> None:
+    if dest.is_symlink() or dest.is_file():
+        dest.unlink(missing_ok=True)
+    elif dest.is_dir():
+        shutil.rmtree(dest)
+
+
+def _stage_and_verify(
+    src: Path,
+    dest: Path = DEFAULT_DEST,
+    mode: str = "symlink",
+    force: bool = False,
+) -> tuple[Path, dict[str, str]]:
+    """Stage the PS5 SDK at *dest* via symlink or copy and return *(dest, tool_outputs)*."""
+    if mode not in ("symlink", "copy"):
+        raise ValueError(f"Unsupported staging mode: {mode!r} (expected 'symlink' or 'copy')")
+
+    if not src.is_dir():
+        raise FileNotFoundError(f"PS5 SDK source directory not found: {src}")
+
+    src_info = verify_ps5_sdk(src)
+
+    already_exists = dest.exists() or dest.is_symlink()
+    if already_exists:
+        if force:
+            _remove_dest(dest)
+        elif src.resolve() == dest.resolve() and not dest.is_symlink():
+            return dest, src_info
+        elif mode == "symlink" and dest.is_symlink() and dest.resolve() == src.resolve():
+            return dest, src_info
+        elif mode == "copy" and not dest.is_symlink() and (dest / "kit" / "kit.json").is_file():
+            return dest, verify_ps5_sdk(dest)
+        else:
+            raise FileExistsError(
+                f"PS5 SDK destination already exists at {dest}; pass --force to replace"
+            )
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    created = False
+    try:
+        if mode == "symlink":
+            dest.symlink_to(src.resolve(), target_is_directory=True)
+            created = True
+            info = verify_ps5_sdk(dest)
+        else:
+            shutil.copytree(src, dest, symlinks=True)
+            created = True
+            info = verify_ps5_sdk(dest)
+    except Exception:
+        if created:
+            _remove_dest(dest)
+        raise
+
+    return dest, info
+
+
 def stage_ps5_sdk(
     src: Path,
     dest: Path = DEFAULT_DEST,
@@ -102,35 +158,8 @@ def stage_ps5_sdk(
     force: bool = False,
 ) -> Path:
     """Stage the PS5 SDK at *dest* via symlink or copy, then verify its contents."""
-    if mode not in ("symlink", "copy"):
-        raise ValueError(f"Unsupported staging mode: {mode!r} (expected 'symlink' or 'copy')")
-
-    if not src.is_dir():
-        raise FileNotFoundError(f"PS5 SDK source directory not found: {src}")
-
-    already_exists = dest.exists() or dest.is_symlink()
-    if already_exists:
-        if force:
-            if dest.is_symlink() or dest.is_file():
-                dest.unlink()
-            else:
-                shutil.rmtree(dest)
-        elif dest.resolve() == src.resolve():
-            verify_ps5_sdk(dest)
-            return dest
-        else:
-            raise FileExistsError(
-                f"PS5 SDK destination already exists at {dest}; pass --force to replace"
-            )
-
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if mode == "symlink":
-        dest.symlink_to(src.resolve(), target_is_directory=True)
-    else:
-        shutil.copytree(src, dest, symlinks=True)
-
-    verify_ps5_sdk(dest)
-    return dest
+    staged, _ = _stage_and_verify(src, dest=dest, mode=mode, force=force)
+    return staged
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -168,8 +197,7 @@ def main(argv: list[str] | None = None) -> int:
 
     src = resolve_sdk_source(args.sdk_src, args.dest)
     mode = "copy" if args.copy else "symlink"
-    staged = stage_ps5_sdk(src, dest=args.dest, mode=mode, force=args.force)
-    info = verify_ps5_sdk(staged)
+    staged, info = _stage_and_verify(src, dest=args.dest, mode=mode, force=args.force)
 
     for tool_name, output in info.items():
         lines = [ln.strip() for ln in output.splitlines() if ln.strip()]
