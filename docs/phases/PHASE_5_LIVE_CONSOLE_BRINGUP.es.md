@@ -2,7 +2,7 @@
 
 # Fase 5 — Bring-Up en Consola PS5 Real, UMA Zero-Copy, 0 Misses Offline y Arte Personalizable en PS5DkbBuilder
 
-**Estado:** Gameplay 3D a 1080p verificado (`54.4–57.9 FPS`, 0 shader misses offline, 0 crashes en >9,500 cuadros) · Título y DK Artist a 1440p verificados (`59.9 FPS`) · Panic de Ingot Isle en 1440p pendiente de lectura de log post-panic  
+**Estado:** Gameplay 3D a 1080p verificado (`54.4–57.9 FPS`, 0 shader misses offline) · **Gameplay 3D a 1440p (`2560x1440`) verificado (`50.5–56.0 FPS`, `GPU busy 5.38 ms`, `0.00 ms` esperas de shaders/pipelines, 0 shader misses offline)**  
 **Hardware Objetivo:** PlayStation 5 Fat/Slim (`RADV NAVI21`, Vulkan 1.4, `12,016 MiB` DMEM / `696 MiB` FMEM)  
 **Title ID:** `PPSA99200` (Nintendo Switch 2 v3.2.0 / `dkb458752`)
 
@@ -54,4 +54,4 @@
 | `1920x1080 @ 60Hz` (FSR 3.1 `1280x720→1920x1080`) | Ingot Isle 3D + Vóxeles + VP9 | `54.4–57.9` | `49.4` | `6,031 MiB` | `87–107 MiB` | `0` | Verificado (>9,500 cuadros, 0 crashes) |
 | `2560x1440 @ 60Hz` (FSR 3.1 `1707x960→2560x1440`) | Pantalla de Título | `60.0` | `58.0` | `9,299 MiB` | `183 MiB` | `0` | Verificado (`floor_ok=1`) |
 | `2560x1440 @ 60Hz` (FSR 3.1 `1707x960→2560x1440`) | DK Artist 3D (Esculpido Vóxel) | `59.9` | `57.1` | `7,809 MiB` | `107 MiB` | `2` (modo nuevo) | Verificado (11,619 cuadros, 0 crashes) |
-| `2560x1440 @ 60Hz` (FSR 3.1 `1707x960→2560x1440`) | Ingot Isle 3D (`Continuar`) | — | — | — | — | — | **Problema conocido:** kernel panic 2/2 al entrar; log pre-panic pendiente de lectura |
+| `2560x1440 @ 60Hz` (FSR 3.1 `1707x960→2560x1440`) | Ingot Isle 3D + Destrucción Vóxel | `50.5–56.0` | `36.4` (incl. carga) | `5,726 MiB` | `105 MiB` | `0` | Verificado (8,963+ cuadros, `GPU busy 5.38 ms`, `0.00 ms` esperas, 0 crashes) |
