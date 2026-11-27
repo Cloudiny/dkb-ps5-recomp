@@ -80,7 +80,27 @@ Fase 0 se considera superada únicamente cuando se cumplen **todas** las condici
 
 ---
 
-## 5. Checkpoint y Protocolo de Rollback
+## 5. Resultados Empíricos Verificados en Consola Real (PS5 Fat/Slim)
+
+- **Fecha de verificación:** `2026-11-27` · **Estado:** **`PHASE 0 SMOKE PASS`** (log `/data/dkb-ps5/logs/dkb.log`, `1,971` bytes)
+- **Firmware PS5:** `13.590.001` (`0x13590001`) · **ABI:** `sizeof(wchar_t) == 2` (UTF-16)
+- **Memoria real (`attribute3 = 0x140040`, `swap = 0`):**
+  - Direct Memory: `12,016 MiB` total · `12,010 MiB` libres en `1` bloque contiguo (`largest = 12,010 MiB`, `floor_220MiB = OK`)
+  - Flexible Memory: `696 MiB` libres
+- **GPU & Driver:** `PlayStation 5 GPU (RADV NAVI21)` (`vendor = 0x1002`, `Vulkan 1.4.354`, `221` extensiones de dispositivo, `VK_KHR_display count = 1`)
+- **Tupla `vk_caps` congelada** (guardada en [docs/ps5_vk_caps.json](../ps5_vk_caps.json) para `dkb_xlate.id` en Fase 2):
+  ```json
+  {"float64": 1, "sbuf_align": 0, "subgroup": [64, 32, 32, 64], "gather_bits": 8}
+  ```
+- **Extensiones verificadas en hardware:**
+  - Obligatorias (`4/4`): `VK_KHR_swapchain`, `VK_KHR_push_descriptor`, `VK_EXT_depth_clip_control`, `VK_EXT_external_memory_host` — todas **`OK`**
+  - Diagnóstico y escalado (`7/7`): `VK_EXT_mesh_shader`, `VK_AMD_buffer_marker`, `VK_EXT_descriptor_buffer`, `VK_EXT_memory_budget`, `VK_KHR_compute_shader_derivatives`, `VK_EXT_hdr_metadata`, `VK_EXT_graphics_pipeline_library` *(desactivada por `gpl = 0`)* — todas **`OK`**
+- **Decisión binaria cerrada (`VK_EXT_external_memory_host`):**
+  - **`UMA_ZERO_COPY_OK`** (`ptr = 0x201608000`, `align = 16384`, `mtype = 5`, `typeBits = 0x20`) — importación zero-copy directa sobre DMEM confirmada (`shadow_on = 0`), ahorrando `~1.5–2.0 GiB` de DMEM en PS5 Fat/Slim.
+
+---
+
+## 6. Checkpoint y Protocolo de Rollback
 
 - **Etiqueta git:** `phase-0-verified`
-- **Alcance del rollback:** En este punto no existe ningún cambio sobre el código del runtime de `dkb-pc-recomp`. Cualquier fallo en fases posteriores puede regresar a `phase-0-verified` conservando intactos el toolchain, `ps5/ps5-dkb.ld`, `param.json` y el binario de diagnóstico `smoke/dkb_ps5_smoke.c` para aislar regresiones de hardware/SDK.
+- **Alcance del rollback:** En este punto no existe ningún cambio sobre el código del runtime de `dkb-pc-recomp`. Cualquier fallo en fases posteriores puede regresar a `phase-0-verified` conservando intactos el toolchain, `ps5/ps5-dkb.ld`, `param.json`, la tupla congelada `docs/ps5_vk_caps.json` y el binario de diagnóstico `smoke/dkb_ps5_smoke.c` para aislar regresiones de hardware/SDK.
