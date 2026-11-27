@@ -34,27 +34,48 @@
 
 ---
 
-## Inicio Rápido — Fase 0 / Phase 0 Quickstart
+## Estado por Fases / Phase Status
 
-1. **Verificar higiene de nombres y repositorio / Run naming & repository hygiene guard:**
+| Fase / Phase | Alcance / Scope | Estado / Status | Artefactos Verificados / Verified Artifacts |
+|---|---|---|---|
+| **Fase 0 / Phase 0** | Toolchain PS5 + `smoke/dkb_ps5_smoke.c` | `phase-0-verified` | `docs/ps5_vk_caps.json` (`UMA_ZERO_COPY_OK`, `shadow_on = 0`) |
+| **Fase 1 / Phase 1** | Plataforma PS5 + memoria DMEM/FMEM + arranque headless | `phase-1-verified` | `build/libdkbrt_headless_ps5.a`, `out/PPSA99200-headless/eboot.bin` |
+| **Fase 2 / Phase 2** | Shaders RADV `NAVI21`, `VK_KHR_display`, `dkb.ini`, ASTC→BC1/BC3, FSR 3.1 | `phase-2-verified` | `effective_ps5_xlate_id`, `dkb_vk_dispatch.c`, `dkb_display_ps5.c` |
+| **Fase 3 / Phase 3** | DualSense 1P/2P + SixAxis, Audio `240↔256`, VP9, FG/FSR4, `PS5DkbBuilder` | `phase-3-verified` | `127` TUs (`build/libdkbrt_ps5.a` `9.87 MiB`), `out/PPSA99200-vulkan/eboot.bin` (`224.22 MiB`, `integrity: valid`, `0` unresolved `U`), `builder/` |
+
+---
+
+## `PS5DkbBuilder` — Uso Rápido / Quickstart (Fases 0–3)
+
+1. **Verificar higiene de nombres y suite completa / Run naming hygiene & full test suite:**
    ```bash
-   pytest tests/test_naming_hygiene.py -v
+   pytest -v
    ```
-2. **Enlazar o copiar el SDK local en `third_party/ps5-sdk/` / Set up local PS5 SDK (`third_party/ps5-sdk/`):**
+2. **Verificar entorno, SDK y artefactos con `PS5DkbBuilder` / Check readiness:**
+   ```bash
+   python3 -m builder.cli --check --lang en
+   python3 -m builder.cli --check --lang es
+   python3 -m builder.cli --show-layout
+   ```
+3. **Compilar paquete completo PS5 + `dkb.ini` + arte + prompts / Build full PS5 package:**
+   ```bash
+   python3 -m builder.cli --build --game-dir /path/to/dkb-dump --res 1920x1080 --hz 60 --frame-gen off --include-prompts
+   ```
+4. **Desplegar por FTP seguro (sin tocar `/data/dkb-ps5/saves/`, `param.json` al final) / Safe FTP deploy:**
+   ```bash
+   python3 -m builder.cli --deploy-ftp <PS5_IP> --port 2121 --dry-run
+   python3 -m builder.cli --deploy-ftp <PS5_IP> --port 2121 --include-prompts
+   ```
+5. **Interfaz gráfica bilingüe ES/EN (PyQt6) / Launch bilingual ES/EN GUI:**
+   ```bash
+   python3 -m builder.gui --lang es
+   ```
+6. **Herramientas base de Fase 0 / Phase 0 setup & smoke tools:**
    ```bash
    python3 scripts/setup_ps5_sdk.py --sdk-src /path/to/ps5-sdk
-   ```
-3. **Auditar símbolos upstream de `dkb-pc-recomp` / Audit upstream `dkb-pc-recomp` symbols:**
-   ```bash
    python3 scripts/audit_dkb_port.py
-   ```
-4. **Compilar el smoke binary `eboot.bin` (`smoke/dkb_ps5_smoke.c`, `PPSA99200`) / Build Phase 0 smoke binary:**
-   ```bash
    python3 scripts/build_smoke_ps5.py
-   ```
-5. **Desplegar por FTP en PS5 para capturar `vk_caps` y `VK_EXT_external_memory_host` en `/data/dkb-ps5/logs/dkb.log` / Deploy via FTP to PS5:**
-   ```bash
-   python3 scripts/deploy_ftp.py --host <PS5_IP> --port 2121
+   python3 scripts/deploy_ftp.py --host <PS5_IP> --port 2121 --dry-run
    ```
 
 ---

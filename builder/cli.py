@@ -1,0 +1,365 @@
+# dkb-ps5-recomp — Bilingual ES/EN CLI for PS5DkbBuilder.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Command-line interface for PS5DkbBuilder (check, layout, build, and safe FTP deploy)."""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+from builder import PROJECT_ROOT, REMOTE_DATA_ROOT, REMOTE_TITLE_ROOT, TITLE_ID, __version__
+from builder.artwork import generate_dkb_artwork
+from builder.ftp_deploy import (
+    DEFAULT_PROMPTS_DIR,
+    DEFAULT_SHADER_CACHE_DIR,
+    DEFAULT_TITLE_DIR,
+    deploy_full_title,
+)
+
+UPSTREAM_ROOT = PROJECT_ROOT.parent / "dkb-pc-recomp"
+SDK_DIR = PROJECT_ROOT / "third_party" / "ps5-sdk"
+HEADERS_DIR = PROJECT_ROOT / "build" / "ps5-headers"
+CAPS_PATH = PROJECT_ROOT / "docs" / "ps5_vk_caps.json"
+RUNTIME_ARCHIVE = PROJECT_ROOT / "build" / "libdkbrt_ps5.a"
+VULKAN_EBOOT = PROJECT_ROOT / "out" / f"{TITLE_ID}-vulkan" / "eboot.bin"
+
+MESSAGES: dict[str, dict[str, str]] = {
+    "en": {
+        "check_header": f"PS5DkbBuilder v{__version__} ({TITLE_ID}) — Readiness Check",
+        "sdk": "PS5 SDK (third_party/ps5-sdk)",
+        "headers": "Isolated PS5 headers (build/ps5-headers)",
+        "upstream": "Upstream dkb-pc-recomp",
+        "caps": "Locked Vulkan caps (docs/ps5_vk_caps.json)",
+        "runtime": "Static PS5 runtime (build/libdkbrt_ps5.a)",
+        "eboot": "Signed FSELF (out/PPSA99200-vulkan/eboot.bin)",
+        "dotnet": ".NET SDK (shader translator)",
+        "pyqt6": "PyQt6 (desktop GUI)",
+        "ready": "READY",
+        "missing": "MISSING",
+        "built": "BUILT",
+        "not_built": "NOT BUILT",
+        "available": "AVAILABLE",
+        "layout_header": f"PS5 Target Layout ({TITLE_ID}):",
+        "need_game_dir": "ERROR: --game-dir (or DKB_GAME_DIR env var) is required for --build.",
+        "build_done": "Build + artwork + dkb.ini completed:",
+        "deploy_done": "Deploy summary",
+        "no_action": "Specify --check, --show-layout, --build, or --deploy-ftp <IP>. Use --help for options.",
+    },
+    "es": {
+        "check_header": f"PS5DkbBuilder v{__version__} ({TITLE_ID}) — Verificación de Entorno",
+        "sdk": "SDK de PS5 (third_party/ps5-sdk)",
+        "headers": "Cabeceras PS5 aisladas (build/ps5-headers)",
+        "upstream": "Repositorio base dkb-pc-recomp",
+        "caps": "Capacidades Vulkan bloqueadas (docs/ps5_vk_caps.json)",
+        "runtime": "Runtime estático PS5 (build/libdkbrt_ps5.a)",
+        "eboot": "FSELF firmado (out/PPSA99200-vulkan/eboot.bin)",
+        "dotnet": ".NET SDK (traductor de shaders)",
+        "pyqt6": "PyQt6 (interfaz gráfica)",
+        "ready": "LISTO",
+        "missing": "FALTANTE",
+        "built": "COMPILADO",
+        "not_built": "NO COMPILADO",
+        "available": "DISPONIBLE",
+        "layout_header": f"Estructura de Rutas en PS5 ({TITLE_ID}):",
+        "need_game_dir": "ERROR: --game-dir (o la variable DKB_GAME_DIR) es obligatorio para --build.",
+        "build_done": "Compilación + arte + dkb.ini completados:",
+        "deploy_done": "Resumen de despliegue",
+        "no_action": "Indica --check, --show-layout, --build o --deploy-ftp <IP>. Usa --help para ver opciones.",
+    },
+}
+
+
+def collect_readiness() -> dict[str, Any]:
+    """Probe local PS5 toolchain, isolated headers, upstream repo, and built artifacts."""
+    kit_json = SDK_DIR / "kit" / "kit.json"
+    clang_bin = SDK_DIR / "tools" / "bin" / "clang"
+    lld_bin = SDK_DIR / "tools" / "bin" / "ld.lld"
+    native_tool = SDK_DIR / "tools" / "bin" / "ps5-native-tool"
+    sdk_ok = all(p.is_file() for p in (kit_json, clang_bin, lld_bin, native_tool))
+
+    vma_hdr = HEADERS_DIR / "vma" / "vk_mem_alloc.h"
+    zstd_hdr = HEADERS_DIR / "zstd.h"
+    headers_ok = vma_hdr.is_file() and zstd_hdr.is_file()
+
+    upstream_rt = UPSTREAM_ROOT / "runtime"
+    upstream_prompts = UPSTREAM_ROOT / "tools" / "dkb_ps_prompts.py"
+    upstream_ok = upstream_rt.is_dir() and upstream_prompts.is_file()
+
+    caps_ok = CAPS_PATH.is_file()
+    caps_summary = ""
+    if caps_ok:
+        try:
+            caps = json.loads(CAPS_PATH.read_text(encoding="utf-8"))
+            caps_summary = (
+                f"{caps.get('gpu', 'RADV NAVI21')} | Vulkan {caps.get('vulkan_api', '?')} | "
+                f"ext_mem_host={caps.get('ext_mem_host', {}).get('status', '?')}"
+            )
+        except (OSError, ValueError):
+            caps_ok = False
+
+    runtime_ok = RUNTIME_ARCHIVE.is_file()
+    runtime_size = RUNTIME_ARCHIVE.stat().st_size if runtime_ok else 0
+
+    eboot_ok = VULKAN_EBOOT.is_file()
+    eboot_size = VULKAN_EBOOT.stat().st_size if eboot_ok else 0
+
+    dotnet_bin = shutil.which("dotnet")
+    dotnet_version = ""
+    if dotnet_bin:
+        proc = subprocess.run([dotnet_bin, "--version"], capture_output=True, text=True, check=False)
+        if proc.returncode == 0:
+            dotnet_version = proc.stdout.strip()
+
+    pyqt6_ok = importlib.util.find_spec("PyQt6") is not None
+
+    return {
+        "sdk_ok": sdk_ok,
+        "headers_ok": headers_ok,
+        "upstream_ok": upstream_ok,
+        "caps_ok": caps_ok,
+        "caps_summary": caps_summary,
+        "runtime_ok": runtime_ok,
+        "runtime_size": runtime_size,
+        "eboot_ok": eboot_ok,
+        "eboot_size": eboot_size,
+        "dotnet_ok": bool(dotnet_version),
+        "dotnet_version": dotnet_version,
+        "pyqt6_ok": pyqt6_ok,
+    }
+
+
+def format_check_report(info: dict[str, Any], lang: str = "en") -> tuple[str, int]:
+    """Format bilingual readiness report and return ``(text, exit_code)``."""
+    t = MESSAGES.get(lang, MESSAGES["en"])
+    lines = [t["check_header"], "=" * len(t["check_header"])]
+
+    def _row(label: str, ok: bool, ok_txt: str, fail_txt: str, detail: str = "") -> None:
+        tag = f"[{ok_txt}]" if ok else f"[{fail_txt}]"
+        suffix = f" — {detail}" if detail else ""
+        lines.append(f"  {tag:<14} {label}{suffix}")
+
+    _row(t["sdk"], info["sdk_ok"], t["ready"], t["missing"], str(SDK_DIR))
+    _row(t["headers"], info["headers_ok"], t["ready"], t["missing"], str(HEADERS_DIR))
+    _row(t["upstream"], info["upstream_ok"], t["ready"], t["missing"], str(UPSTREAM_ROOT))
+    _row(t["caps"], info["caps_ok"], t["ready"], t["missing"], info["caps_summary"])
+    _row(
+        t["runtime"],
+        info["runtime_ok"],
+        t["built"],
+        t["not_built"],
+        f"{info['runtime_size']:,} B ({info['runtime_size'] / (1024 * 1024):.2f} MiB)"
+        if info["runtime_ok"]
+        else str(RUNTIME_ARCHIVE),
+    )
+    _row(
+        t["eboot"],
+        info["eboot_ok"],
+        t["built"],
+        t["not_built"],
+        f"{info['eboot_size']:,} B ({info['eboot_size'] / (1024 * 1024):.2f} MiB)"
+        if info["eboot_ok"]
+        else str(VULKAN_EBOOT),
+    )
+    _row(
+        t["dotnet"],
+        info["dotnet_ok"],
+        t["available"],
+        t["missing"],
+        info["dotnet_version"] or "dotnet",
+    )
+    _row(t["pyqt6"], info["pyqt6_ok"], t["available"], t["missing"])
+
+    core_ok = info["sdk_ok"] and info["headers_ok"] and info["upstream_ok"] and info["caps_ok"]
+    return "\n".join(lines), (0 if core_ok else 1)
+
+
+def format_layout(lang: str = "en") -> str:
+    """Render exact PS5 installation tree under /data/homebrew/PPSA99200/ and /data/dkb-ps5/."""
+    t = MESSAGES.get(lang, MESSAGES["en"])
+    return "\n".join(
+        [
+            t["layout_header"],
+            f"{REMOTE_TITLE_ROOT}/",
+            "├── eboot.bin",
+            "├── sce_module/libc.prx",
+            "├── sce_sys/icon0.png              (512x512)",
+            "├── sce_sys/pic0.png               (1920x1080)",
+            "├── sce_sys/pic1.png               (1920x1080)",
+            "└── sce_sys/param.json             (uploaded strictly LAST)",
+            "",
+            f"{REMOTE_DATA_ROOT}/",
+            "├── dkb.ini",
+            "├── romfs-index.bin",
+            "├── aoc-0/aoc-index.bin",
+            "├── romfs-patches-playstation/",
+            "│   └── Font/*.Nin_Ounce_NVN2.bfarc.zs",
+            "├── shader-cache/",
+            "│   ├── shader-cache.pack",
+            "│   └── dkb_xlate.id",
+            "├── mesa-cache/",
+            "├── logs/",
+            "├── saves/                         (PROTECTED: never overwritten/deleted)",
+            "└── game/                          (external read-only user dump)",
+        ]
+    )
+
+
+def run_build_pipeline(
+    *,
+    game_dir: Path,
+    title_dir: Path,
+    res: str = "1920x1080",
+    hz: int = 60,
+    frame_gen: str = "off",
+    include_prompts: bool = False,
+    prompts_layout: str = "western",
+    prompts_dir: Path = DEFAULT_PROMPTS_DIR,
+    jobs: int | None = None,
+) -> Path:
+    """Invoke build_dkb_ps5.py --mode vulkan, gen_ps5_dkb_ini.py, artwork, and optional prompts."""
+    build_cmd = [
+        sys.executable,
+        str(PROJECT_ROOT / "scripts" / "build_dkb_ps5.py"),
+        "--game-dir",
+        str(game_dir),
+        "--mode",
+        "vulkan",
+        "--out-dir",
+        str(title_dir),
+    ]
+    if jobs:
+        build_cmd.extend(["--jobs", str(jobs)])
+    subprocess.run(build_cmd, cwd=PROJECT_ROOT, check=True)
+
+    ini_out = title_dir / "dkb.ini"
+    ini_cmd = [
+        sys.executable,
+        str(PROJECT_ROOT / "scripts" / "gen_ps5_dkb_ini.py"),
+        "--res",
+        res,
+        "--hz",
+        str(hz),
+        "--frame-gen",
+        frame_gen,
+        "--out",
+        str(ini_out),
+    ]
+    subprocess.run(ini_cmd, cwd=PROJECT_ROOT, check=True)
+
+    generate_dkb_artwork(title_dir / "sce_sys")
+
+    if include_prompts:
+        prompts_cmd = [
+            sys.executable,
+            str(PROJECT_ROOT / "scripts" / "gen_ps_prompts.py"),
+            "--romfs-dir",
+            str(game_dir),
+            "--out-dir",
+            str(prompts_dir),
+            "--layout",
+            prompts_layout,
+        ]
+        subprocess.run(prompts_cmd, cwd=PROJECT_ROOT, check=True)
+
+    return title_dir / "eboot.bin"
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python3 -m builder.cli",
+        description="PS5DkbBuilder — Bilingual ES/EN CLI for Donkey Kong Bananza PS5 (PPSA99200).",
+    )
+    parser.add_argument("--lang", choices=("en", "es"), default="en", help="UI language (en|es).")
+    parser.add_argument("--check", action="store_true", help="Verify SDK, headers, upstream, caps, and artifacts.")
+    parser.add_argument("--show-layout", action="store_true", help="Print /data/homebrew/PPSA99200/ and /data/dkb-ps5/ tree.")
+    parser.add_argument("--build", action="store_true", help="Run full PS5 Vulkan build, dkb.ini, and artwork.")
+    parser.add_argument("--deploy-ftp", metavar="IP", default=None, help="Deploy bundle to PS5 IP over passive FTP.")
+    parser.add_argument("--port", type=int, default=2121, help="PS5 ftpsrv port (default: 2121).")
+    parser.add_argument("--dry-run", action="store_true", help="Plan FTP deploy without opening any connection.")
+    parser.add_argument("--force", action="store_true", help="Re-upload files even if remote SIZE matches.")
+    parser.add_argument("--include-shaders", action="store_true", help="Include build/shader-cache/ in FTP deploy.")
+    parser.add_argument(
+        "--include-prompts",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Include PlayStation button prompt overlays (default: enabled on deploy).",
+    )
+    parser.add_argument("--prompts-layout", choices=("western", "nintendo"), default="western")
+    parser.add_argument("--game-dir", type=Path, default=None, help="External read-only game dump directory.")
+    parser.add_argument("--title-dir", type=Path, default=DEFAULT_TITLE_DIR, help="Staged PPSA99200 directory.")
+    parser.add_argument("--res", choices=("1920x1080", "2560x1440"), default="1920x1080")
+    parser.add_argument("--hz", type=int, choices=(60, 120), default=60)
+    parser.add_argument("--frame-gen", choices=("off", "fsr3"), default="off")
+    parser.add_argument("--jobs", type=int, default=None, help="Parallel compile jobs for --build.")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    t = MESSAGES[args.lang]
+
+    ran_action = False
+    if args.check:
+        ran_action = True
+        report, rc = format_check_report(collect_readiness(), lang=args.lang)
+        print(report)
+        if rc != 0 and not (args.show_layout or args.build or args.deploy_ftp is not None):
+            return rc
+
+    if args.show_layout:
+        ran_action = True
+        print(format_layout(lang=args.lang))
+
+    if args.build:
+        ran_action = True
+        game_dir = args.game_dir or (Path(os.environ["DKB_GAME_DIR"]) if os.environ.get("DKB_GAME_DIR") else None)
+        if game_dir is None:
+            print(t["need_game_dir"], file=sys.stderr)
+            return 2
+        eboot = run_build_pipeline(
+            game_dir=game_dir,
+            title_dir=args.title_dir,
+            res=args.res,
+            hz=args.hz,
+            frame_gen=args.frame_gen,
+            include_prompts=args.include_prompts,
+            prompts_layout=args.prompts_layout,
+            jobs=args.jobs,
+        )
+        print(f"{t['build_done']} {eboot}")
+
+    if args.deploy_ftp is not None or args.dry_run:
+        ran_action = True
+        result = deploy_full_title(
+            host=args.deploy_ftp or "",
+            port=args.port,
+            title_dir=args.title_dir,
+            prompts_dir=DEFAULT_PROMPTS_DIR,
+            shader_cache_dir=DEFAULT_SHADER_CACHE_DIR,
+            include_shaders=args.include_shaders,
+            include_prompts=args.include_prompts,
+            force=args.force,
+            dry_run=args.dry_run,
+            progress_cb=print,
+        )
+        print(
+            f"{t['deploy_done']}: dry_run={result.dry_run}, "
+            f"uploaded={len(result.uploaded)}, skipped={len(result.skipped)}"
+        )
+
+    if not ran_action:
+        print(t["no_action"], file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

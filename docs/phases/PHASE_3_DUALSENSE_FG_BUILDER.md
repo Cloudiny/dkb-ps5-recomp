@@ -90,3 +90,20 @@ Fase 3 se considera completada cuando:
   - Desactivar FG avanzado / FSR 4.1.2 Lite → `frame_gen = off`, `upscaler = fsr3`.
 - **Rollback en compilación:** `DKB_PS5_ENABLE_FSR4_LITE=0`, `DKB_PS5_ENABLE_NEURAL_FG=0`.
 - **Rollback de fase:** volver a `phase-2-verified` restablece la línea base jugable anterior manteniendo intactos shaders, memoria y plataforma.
+
+---
+
+## 8. Resultados Empíricos de Compilación, Periféricos y `PS5DkbBuilder` (Fase 3)
+
+| Artefacto / Verificación | Resultado Empírico |
+| --- | --- |
+| **Runtime Vulkan/RADV + Periféricos (`scripts/build_runtime_ps5.py --mode vulkan`)** | **127 TUs** compiladas (`build/vulkan/runtime_manifest.json`: `127 compiled`, `34 skipped`, `0 failed`), incluyendo `ps5/dkb_input_ps5.c`, `ps5/dkb_audio_ps5.c`, `ps5/dkb_video_ps5.c`, `ps5/dkb_sdl_shim.c` y `ps5/dkb_fg_bridge.c`, **0 fugas `/usr/include/`** |
+| **Archivo estático `build/libdkbrt_ps5.a`** | **10,344,444 bytes (9.87 MiB)**, **0 símbolos `U` sin resolver** fuera de `exported.txt`, símbolos fuertes (`SDL_*`, `vpx_codec_*`, `dkb_pad_poll`) enlazados en `link_check.elf` |
+| **FSELF completo Fase 3 (`out/PPSA99200-vulkan/eboot.bin`)** | **235,113,949 bytes (224.22 MiB)** · SHA-256 `407f2306326051082d94a8ba7b9920359a0f9ff282f62ff802d1942cff04a611` · `ps5-native-tool self --inspect`: `segments: 12`, `digest: 6ef24d0b5ffcdd9f83d0f2e63f4b56078408df364ab76fb51af8ee19452818ff`, **`integrity: valid`**, **0 símbolos `U` sin resolver** |
+| **DualSense 1P/2P + SixAxis (`ps5/dkb_input_ps5.c`)** | `_Static_assert` verificado sobre `DkbPs5PadData` (`sizeof == 120`, `orientation @ 0x0C`, `acceleration @ 0x1C`, `angular_velocity @ 0x28`, `touch_data @ 0x34`, `connected @ 0x4C`, `timestamp_us @ 0x50`) + mapeo completo en `ps5/dkb_sdl_shim.c` |
+| **Audio `libSceAudioOut` anillo `240↔256` (`ps5/dkb_audio_ps5.c`)** | Prueba host bit-exacta aprobada (`push=240 iters=50 total=12000 grains=46 rem=224` y `push=480 iters=50 total=24000 grains=93 rem=192` + clamping PCM F32→S16) |
+| **Vídeo VP9 (`ps5/dkb_video_ps5.c`)** | Decodificador estático enlazado contra `libavcodec.a` + `libdav1d.a` + `libavutil.a` (`third_party/ps5-sdk/kit/lib/`) |
+| **Puente FG/FSR4 + Watchdog (`ps5/dkb_fg_bridge.c`)** | Selección determinista (`DKB_PS5_FG_FSR3_HUDLESS`, `DKB_PS5_ENABLE_FSR4_LITE`, `DKB_PS5_ENABLE_NEURAL_FG`) y watchdog de cuelgues de frame (`dkb_watchdog_init` / `dkb_watchdog_step`) verificados en compilación PS5 y host |
+| **Prompts PlayStation (`scripts/gen_ps_prompts.py`)** | Generados **5 archivos de fuente** (`Font.Nin_Ounce_NVN2.bfarc.zs`, `Font_CNzh`, `Font_KRko`, `Font_THth`, `Font_TWzh`) + `manifest.tsv` en `build/romfs-patches-playstation/` |
+| **`PS5DkbBuilder` (`builder/`)** | Paquete completo bilingüe ES/EN (`builder/__init__.py`, `artwork.py` `512x512`/`1920x1080` procedural sin activos externos, `ftp_deploy.py` confinado a `/data/homebrew/PPSA99200` y `/data/dkb-ps5` con protección absoluta de `/data/dkb-ps5/saves/`, skip por `SIZE` y `param.json` al final, `cli.py` y `gui.py` PyQt6 offscreen) |
+| **Suite de pruebas (`pytest -v`)** | **89 passed, 0 failed, 0 skipped** (incluyendo higiene de nombres sin tokens heredados y 0 modificaciones en `dkb-pc-recomp`) |

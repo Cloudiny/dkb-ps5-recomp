@@ -44,12 +44,12 @@ flowchart TD
 
 ### Índice de Fases y Documentación Viva
 
-| Fase | Alcance principal | Documento | Checkpoint de Rollback |
-|---|---|---|---|
-| **Fase 0** | Toolchain `x86_64-sie-ps5`, `ps5-dkb.ld`, `param.json` y `smoke/dkb_ps5_smoke.c` (`vk_caps` + `VK_EXT_external_memory_host`) | [PHASE_0_TOOLCHAIN_SMOKE.md](phases/PHASE_0_TOOLCHAIN_SMOKE.md) | `phase-0-verified` |
-| **Fase 1** | `dkb_platform_ps5.c`, `dkb_mem_ps5.c` (DMEM/FMEM, tabla 2 niveles, `--wrap=malloc`, `16 KiB`) y arranque headless `nnMain` | [PHASE_1_PLATFORM_HEADLESS.md](phases/PHASE_1_PLATFORM_HEADLESS.md) | `phase-1-verified` |
-| **Fase 2** | `dkb_vk_dispatch.c`, `dkb_display_ps5.c`, `shader-cache.pack`, `dkb_radv_fixes.h`, `vk_astc_bc1.c`, `vk_fsr3*`, `DKB_SKIP_SHADER` + `vk_crumbs.c` | [PHASE_2_SHADERS_RADV_FRAME.md](phases/PHASE_2_SHADERS_RADV_FRAME.md) | `phase-2-verified` |
-| **Fase 3** | `dkb_input_ps5.c`, `dkb_audio_ps5.c`, `dkb_video_ps5.c`, `dkb_fg_bridge.c` (FG neural 2x/3x + FSR 4.1.2 Lite) y `PS5DkbBuilder` | [PHASE_3_DUALSENSE_FG_BUILDER.md](phases/PHASE_3_DUALSENSE_FG_BUILDER.md) | `phase-3-verified` |
+| Fase | Alcance principal | Estado | Documento | Checkpoint de Rollback |
+|---|---|---|---|---|
+| **Fase 0** | Toolchain `x86_64-sie-ps5`, `ps5-dkb.ld`, `param.json` y `smoke/dkb_ps5_smoke.c` (`vk_caps` + `VK_EXT_external_memory_host`) | `phase-0-verified` | [PHASE_0_TOOLCHAIN_SMOKE.md](phases/PHASE_0_TOOLCHAIN_SMOKE.md) | `phase-0-verified` |
+| **Fase 1** | `dkb_platform_ps5.c`, `dkb_mem_ps5.c` (DMEM/FMEM, tabla 2 niveles, `--wrap=malloc`, `16 KiB`) y arranque headless `nnMain` | `phase-1-verified` | [PHASE_1_PLATFORM_HEADLESS.md](phases/PHASE_1_PLATFORM_HEADLESS.md) | `phase-1-verified` |
+| **Fase 2** | `dkb_vk_dispatch.c`, `dkb_display_ps5.c`, `shader-cache.pack`, `dkb_radv_fixes.h`, `vk_astc_bc1.c`, `vk_fsr3*`, `DKB_SKIP_SHADER` + `vk_crumbs.c` | `phase-2-verified` | [PHASE_2_SHADERS_RADV_FRAME.md](phases/PHASE_2_SHADERS_RADV_FRAME.md) | `phase-2-verified` |
+| **Fase 3** | `dkb_input_ps5.c`, `dkb_audio_ps5.c`, `dkb_video_ps5.c`, `dkb_fg_bridge.c` (FG neural 2x/3x + FSR 4.1.2 Lite) y `PS5DkbBuilder` (`builder/`) | `phase-3-verified` | [PHASE_3_DUALSENSE_FG_BUILDER.md](phases/PHASE_3_DUALSENSE_FG_BUILDER.md) | `phase-3-verified` |
 
 ---
 
@@ -77,13 +77,21 @@ Configurado en `sce_sys/param.json` con `titleId: "PPSA99200"` y `attribute3: 0x
 ```text
 /data/homebrew/PPSA99200/              # Aplicación instalable (solo lectura lógica)
 ├── eboot.bin                          # ELF/FSELF nativo x86_64-sie-ps5
+├── sce_module/
+│   └── libc.prx
 └── sce_sys/
-    ├── param.json                     # titleId: "PPSA99200", attribute3: 0x140040
-    └── icon0.png
+    ├── icon0.png                      # 512x512 (procedural sin activos externos)
+    ├── pic0.png                       # 1920x1080
+    ├── pic1.png                       # 1920x1080
+    └── param.json                     # titleId: "PPSA99200", attribute3: 0x140040 (subido al final)
 
 /data/dkb-ps5/                         # Estado persistente y caché
 ├── dkb.ini                            # Perfil seguro por defecto
-├── saves/                             # Save-data HOS (fs_host.c)
+├── romfs-index.bin                    # Índice RomFS fusionado (base + update)
+├── aoc-0/
+│   └── aoc-index.bin                  # Índice DLC
+├── romfs-patches-playstation/         # Prompts PlayStation (Font*.Nin_Ounce_NVN2.bfarc.zs)
+├── saves/                             # Save-data HOS (fs_host.c) — PROTEGIDO en FTP
 ├── shader-cache/
 │   ├── shader-cache.pack              # Magia "TKSPACK1"
 │   └── dkb_xlate.id                   # SHA-256 hex (64 caracteres)
@@ -91,6 +99,14 @@ Configurado en `sce_sys/param.json` con `titleId: "PPSA99200"` y `attribute3: 0x
 ├── logs/
 │   └── dkb.log                        # Telemetría y breadcrumbs GPU
 └── game/                              # Dump externo de solo lectura (base + updates/458752 + dlc/040074a01bf13001)
+```
+
+Comandos `PS5DkbBuilder` (`builder/`):
+
+```bash
+python3 -m builder.cli --check
+python3 -m builder.cli --show-layout
+python3 -m builder.cli --deploy-ftp <PS5_IP> --port 2121 --dry-run
 ```
 
 ---
