@@ -1,3 +1,5 @@
+> 🌐 **Language / Idioma:** **English** | [Español](PS5_AUTONOMOUS_PORTING_GOLDEN_RULE.es.md)
+
 # Golden Rule: Switch 1 & Switch 2 → PS5 Autonomous Porting Playbook
 
 **Scope:** Standard engineering and real-console verification protocol for all native PlayStation 5 (Fat / Slim / Pro) static recompilation ports of Nintendo Switch 1 and Switch 2 titles.
