@@ -106,7 +106,11 @@ WEAK void menu_toggle(void) {}
 WEAK void menu_perf_cycle(void) {}
 #endif
 
-/* ---- Window keyboard / mouse (input_wsys.h) ---- */
+/* ---- Switch 2 BLE transport (switch2.h) ---- */
+WEAK void switch2_start(void) {}
+
+#if !defined(DKB_PS5_VULKAN)
+/* ---- Window keyboard / mouse (input_wsys.h) — overridden by dkb_sdl_shim.c in Vulkan mode ---- */
 WEAK int ikb_foreground(void) { return 1; }
 WEAK int ikb_down(int key) { (void)key; return 0; }
 WEAK int ikb_escape(void) { return 0; }
@@ -120,16 +124,13 @@ WEAK void ikb_menu_closed(void) {}
 WEAK uint32_t input_key_char(int key) { (void)key; return 0; }
 WEAK int input_flight_key(void) { return 0; }
 
-/* ---- Software keyboard front-end (swkbd.h) ---- */
+/* ---- Software keyboard front-end (swkbd.h) — overridden by dkb_sdl_shim.c in Vulkan mode ---- */
 WEAK int text_entry_run(const SwkbdRequest *req, uint16_t *out, size_t cap, size_t *n) {
     (void)req;
     if (out && cap > 0) out[0] = 0;
     if (n) *n = 0;
     return 0;
 }
-
-/* ---- Switch 2 BLE transport (switch2.h) ---- */
-WEAK void switch2_start(void) {}
 
 /* ---- SDL3 Phase 1 headless stubs ---- */
 WEAK bool SDLCALL SDL_Init(Uint32 flags) { (void)flags; return true; }
@@ -383,3 +384,4 @@ WEAK const char *vpx_codec_err_to_string(vpx_codec_err_t err) {
 WEAK const char *vpx_codec_version_str(void) {
     return "ps5-headless-stub";
 }
+#endif /* !defined(DKB_PS5_VULKAN) */

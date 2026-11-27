@@ -1,9 +1,449 @@
 /*
- * dkb-ps5-recomp — PS5 input subsystem probe stub (Phase 0).
+ * dkb-ps5-recomp — PS5 DualSense 1P/2P + SixAxis input backend (libScePad).
  * SPDX-License-Identifier: GPL-3.0-or-later
+ *
+ * Drives up to 2 DualSense controllers via libSceUserService + libScePad:
+ *   - Slot 0 (Player 1 / Donkey Kong): initial signed-in PS5 user
+ *   - Slot 1 (Player 2 / Pauline): second signed-in PS5 user for local co-op
+ * Exposes verified PS5 ScePadData SixAxis offsets (acceleration @ 0x1C,
+ * angularVelocity @ 0x28), Touchpad + Options menu combo, L3 + R3 overlay
+ * combo, analog sticks/triggers, and two-motor rumble.
  */
 #include "dkb_plat_ps5.h"
 
+#include <pthread.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+/* ---- PS5 libSceUserService & libScePad ABI declarations (in exported.txt) ---- */
+
+typedef struct DkbPs5UserIdList {
+    int32_t user_id[4];
+} DkbPs5UserIdList;
+
+typedef struct DkbPs5PadVec3 {
+    float x;
+    float y;
+    float z;
+} DkbPs5PadVec3;
+
+typedef struct DkbPs5PadQuat {
+    float x;
+    float y;
+    float z;
+    float w;
+} DkbPs5PadQuat;
+
+/* Verified PS5 libScePad ScePadData binary layout (120 bytes):
+ *   orientation @ 0x0C, acceleration @ 0x1C, angular_velocity @ 0x28,
+ *   touch_data @ 0x34, connected @ 0x4C, timestamp_us @ 0x50. */
+typedef struct DkbPs5PadData {
+    uint32_t buttons;
+    uint8_t lx;
+    uint8_t ly;
+    uint8_t rx;
+    uint8_t ry;
+    uint8_t l2;
+    uint8_t r2;
+    uint8_t pad0[2];
+    DkbPs5PadQuat orientation;
+    DkbPs5PadVec3 acceleration;
+    DkbPs5PadVec3 angular_velocity;
+    uint8_t touch_data[24];
+    int32_t connected;
+    uint64_t timestamp_us;
+    uint8_t extension[16];
+    uint8_t connected_count;
+    uint8_t reserved[15];
+} DkbPs5PadData;
+
+_Static_assert(offsetof(DkbPs5PadData, orientation) == 0x0C, "ScePadData.orientation @ 0x0C");
+_Static_assert(offsetof(DkbPs5PadData, acceleration) == 0x1C, "ScePadData.acceleration @ 0x1C");
+_Static_assert(offsetof(DkbPs5PadData, angular_velocity) == 0x28, "ScePadData.angularVelocity @ 0x28");
+_Static_assert(offsetof(DkbPs5PadData, touch_data) == 0x34, "ScePadData.touchData @ 0x34");
+_Static_assert(offsetof(DkbPs5PadData, connected) == 0x4C, "ScePadData.connected @ 0x4C");
+_Static_assert(offsetof(DkbPs5PadData, timestamp_us) == 0x50, "ScePadData.timestamp @ 0x50");
+_Static_assert(sizeof(DkbPs5PadData) == 120, "ScePadData size == 120 bytes");
+
+typedef struct DkbPs5PadVibration {
+    uint8_t large_motor;
+    uint8_t small_motor;
+} DkbPs5PadVibration;
+
+extern int32_t sceUserServiceInitialize(const void *params);
+extern int32_t sceUserServiceGetInitialUser(int32_t *user_id);
+extern int32_t sceUserServiceGetLoginUserIdList(DkbPs5UserIdList *list);
+extern int32_t scePadInit(void);
+extern int32_t scePadOpen(int32_t user_id, int32_t type, int32_t index, const void *param);
+extern int32_t scePadGetHandle(int32_t user_id, int32_t type, int32_t index);
+extern int32_t scePadClose(int32_t handle);
+extern int32_t scePadReadState(int32_t handle, void *data);
+extern int32_t scePadSetVibration(int32_t handle, const void *param);
+extern int32_t scePadSetVibrationMode(int32_t handle, int32_t mode);
+extern int32_t scePadSetMotionSensorState(int32_t handle, bool enable);
+
+extern void rt_log(const char *fmt, ...) __attribute__((weak, format(printf, 1, 2)));
+
+enum {
+    DKB_PAD_MAX_PLAYERS = 2,
+    DKB_PAD_VIBRATION_COMPATIBLE = 2,
+
+    DKB_PS5_BTN_CREATE   = 0x00000001u,
+    DKB_PS5_BTN_L3       = 0x00000002u,
+    DKB_PS5_BTN_R3       = 0x00000004u,
+    DKB_PS5_BTN_OPTIONS  = 0x00000008u,
+    DKB_PS5_BTN_UP       = 0x00000010u,
+    DKB_PS5_BTN_RIGHT    = 0x00000020u,
+    DKB_PS5_BTN_DOWN     = 0x00000040u,
+    DKB_PS5_BTN_LEFT     = 0x00000080u,
+    DKB_PS5_BTN_L2       = 0x00000100u,
+    DKB_PS5_BTN_R2       = 0x00000200u,
+    DKB_PS5_BTN_L1       = 0x00000400u,
+    DKB_PS5_BTN_R1       = 0x00000800u,
+    DKB_PS5_BTN_TRIANGLE = 0x00001000u,
+    DKB_PS5_BTN_CIRCLE   = 0x00002000u,
+    DKB_PS5_BTN_CROSS    = 0x00004000u,
+    DKB_PS5_BTN_SQUARE   = 0x00008000u,
+    DKB_PS5_BTN_TOUCHPAD = 0x00100000u
+};
+
+typedef struct DkbPadSlot {
+    int32_t user_id;
+    int32_t handle;
+    int connected;
+    int motion_enabled;
+    DkbPs5PadData state;
+} DkbPadSlot;
+
+static pthread_mutex_t g_pad_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_pad_initialized = 0;
+static DkbPadSlot g_slots[DKB_PAD_MAX_PLAYERS];
+
+static void pad_slot_reset(DkbPadSlot *slot) {
+    memset(slot, 0, sizeof(*slot));
+    slot->user_id = -1;
+    slot->handle = -1;
+    slot->state.lx = 128u;
+    slot->state.ly = 128u;
+    slot->state.rx = 128u;
+    slot->state.ry = 128u;
+}
+
+static int pad_open_slot_locked(int idx, int32_t uid) {
+    if (idx < 0 || idx >= DKB_PAD_MAX_PLAYERS || uid < 0) {
+        return 0;
+    }
+    DkbPadSlot *slot = &g_slots[idx];
+    pad_slot_reset(slot);
+
+    int32_t handle = scePadOpen(uid, 0, 0, NULL);
+    if (handle < 0) {
+        handle = scePadGetHandle(uid, 0, 0);
+    }
+    if (handle < 0) {
+        return 0;
+    }
+
+    slot->user_id = uid;
+    slot->handle = handle;
+    slot->connected = 1;
+    (void)scePadSetVibrationMode(handle, DKB_PAD_VIBRATION_COMPATIBLE);
+    if (scePadSetMotionSensorState(handle, true) == 0) {
+        slot->motion_enabled = 1;
+    }
+
+    DkbPs5PadData initial;
+    memset(&initial, 0, sizeof(initial));
+    if (scePadReadState(handle, &initial) == 0) {
+        slot->state = initial;
+        slot->connected = initial.connected != 0;
+    }
+
+    if (rt_log != NULL) {
+        rt_log("ps5-pad: opened DualSense slot %d (user=%d handle=%#x motion=%d)",
+               idx, (int)uid, (unsigned)handle, slot->motion_enabled);
+    }
+    return 1;
+}
+
+static void pad_close_slot_locked(int idx) {
+    if (idx < 0 || idx >= DKB_PAD_MAX_PLAYERS) {
+        return;
+    }
+    DkbPadSlot *slot = &g_slots[idx];
+    if (slot->handle >= 0) {
+        DkbPs5PadVibration zero = {0u, 0u};
+        (void)scePadSetVibration(slot->handle, &zero);
+        (void)scePadClose(slot->handle);
+    }
+    pad_slot_reset(slot);
+}
+
+static void pad_rescan_locked(void) {
+    DkbPs5UserIdList list;
+    list.user_id[0] = -1;
+    list.user_id[1] = -1;
+    list.user_id[2] = -1;
+    list.user_id[3] = -1;
+
+    if (sceUserServiceGetLoginUserIdList(&list) < 0) {
+        return;
+    }
+
+    /* Release secondary player slots whose users signed out. */
+    for (int s = 1; s < DKB_PAD_MAX_PLAYERS; ++s) {
+        if (g_slots[s].handle < 0) {
+            continue;
+        }
+        int present = 0;
+        for (int i = 0; i < 4; ++i) {
+            if (list.user_id[i] >= 0 && list.user_id[i] == g_slots[s].user_id) {
+                present = 1;
+                break;
+            }
+        }
+        if (!present) {
+            pad_close_slot_locked(s);
+        }
+    }
+
+    /* Assign newly logged-in users to free slots (Player 1 fallback + Player 2 Pauline co-op). */
+    for (int i = 0; i < 4; ++i) {
+        const int32_t uid = list.user_id[i];
+        if (uid < 0) {
+            continue;
+        }
+        int assigned = 0;
+        for (int s = 0; s < DKB_PAD_MAX_PLAYERS; ++s) {
+            if (g_slots[s].handle >= 0 && g_slots[s].user_id == uid) {
+                assigned = 1;
+                break;
+            }
+        }
+        if (assigned) {
+            continue;
+        }
+        for (int s = 0; s < DKB_PAD_MAX_PLAYERS; ++s) {
+            if (g_slots[s].handle < 0) {
+                (void)pad_open_slot_locked(s, uid);
+                break;
+            }
+        }
+    }
+}
+
 int dkb_input_probe_init(void) {
     return 1;
+}
+
+int dkb_pad_init(void) {
+    pthread_mutex_lock(&g_pad_lock);
+    if (!g_pad_initialized) {
+        for (int s = 0; s < DKB_PAD_MAX_PLAYERS; ++s) {
+            pad_slot_reset(&g_slots[s]);
+        }
+        (void)sceUserServiceInitialize(NULL);
+        (void)scePadInit();
+
+        int32_t initial_uid = -1;
+        if (sceUserServiceGetInitialUser(&initial_uid) >= 0 && initial_uid >= 0) {
+            (void)pad_open_slot_locked(0, initial_uid);
+        }
+        pad_rescan_locked();
+        g_pad_initialized = 1;
+    }
+    const int ok = (g_slots[0].handle >= 0 || g_slots[1].handle >= 0) ? 1 : 0;
+    pthread_mutex_unlock(&g_pad_lock);
+    return ok;
+}
+
+void dkb_pad_rescan(void) {
+    pthread_mutex_lock(&g_pad_lock);
+    if (!g_pad_initialized) {
+        pthread_mutex_unlock(&g_pad_lock);
+        (void)dkb_pad_init();
+        return;
+    }
+    if (g_slots[0].handle < 0) {
+        int32_t initial_uid = -1;
+        if (sceUserServiceGetInitialUser(&initial_uid) >= 0 && initial_uid >= 0) {
+            (void)pad_open_slot_locked(0, initial_uid);
+        }
+    }
+    pad_rescan_locked();
+    pthread_mutex_unlock(&g_pad_lock);
+}
+
+int dkb_pad_poll(void) {
+    if (!g_pad_initialized) {
+        (void)dkb_pad_init();
+    }
+
+    int connected_count = 0;
+    pthread_mutex_lock(&g_pad_lock);
+    for (int s = 0; s < DKB_PAD_MAX_PLAYERS; ++s) {
+        if (g_slots[s].handle < 0) {
+            continue;
+        }
+        DkbPs5PadData data;
+        memset(&data, 0, sizeof(data));
+        if (scePadReadState(g_slots[s].handle, &data) == 0) {
+            g_slots[s].state = data;
+            g_slots[s].connected = data.connected != 0;
+        } else {
+            g_slots[s].connected = 0;
+        }
+        if (g_slots[s].connected) {
+            connected_count++;
+        }
+    }
+    pthread_mutex_unlock(&g_pad_lock);
+    return connected_count;
+}
+
+int dkb_pad_slot_open(int slot) {
+    if (slot < 0 || slot >= DKB_PAD_MAX_PLAYERS) {
+        return 0;
+    }
+    pthread_mutex_lock(&g_pad_lock);
+    const int open = g_slots[slot].handle >= 0;
+    pthread_mutex_unlock(&g_pad_lock);
+    return open;
+}
+
+int dkb_pad_slot_connected(int slot) {
+    if (slot < 0 || slot >= DKB_PAD_MAX_PLAYERS) {
+        return 0;
+    }
+    pthread_mutex_lock(&g_pad_lock);
+    const int conn = (g_slots[slot].handle >= 0 && g_slots[slot].connected) ? 1 : 0;
+    pthread_mutex_unlock(&g_pad_lock);
+    return conn;
+}
+
+uint32_t dkb_pad_buttons(int slot) {
+    if (slot < 0 || slot >= DKB_PAD_MAX_PLAYERS) {
+        return 0u;
+    }
+    pthread_mutex_lock(&g_pad_lock);
+    const uint32_t buttons = (g_slots[slot].handle >= 0 && g_slots[slot].connected)
+                                 ? g_slots[slot].state.buttons
+                                 : 0u;
+    pthread_mutex_unlock(&g_pad_lock);
+    return buttons;
+}
+
+static int16_t u8_stick_to_s16(uint8_t v) {
+    int32_t scaled = ((int32_t)v - 128) * 256;
+    if (v == 255u) {
+        scaled = 32767;
+    }
+    if (scaled < -32768) {
+        scaled = -32768;
+    }
+    if (scaled > 32767) {
+        scaled = 32767;
+    }
+    return (int16_t)scaled;
+}
+
+static int16_t u8_trigger_to_s16(uint8_t v) {
+    return (int16_t)(((int32_t)v * 32767) / 255);
+}
+
+int16_t dkb_pad_axis(int slot, int axis) {
+    if (slot < 0 || slot >= DKB_PAD_MAX_PLAYERS) {
+        return 0;
+    }
+    pthread_mutex_lock(&g_pad_lock);
+    int16_t out = 0;
+    if (g_slots[slot].handle >= 0 && g_slots[slot].connected) {
+        const DkbPs5PadData *d = &g_slots[slot].state;
+        switch (axis) {
+        case 0: out = u8_stick_to_s16(d->lx); break;
+        case 1: out = u8_stick_to_s16(d->ly); break;
+        case 2: out = u8_stick_to_s16(d->rx); break;
+        case 3: out = u8_stick_to_s16(d->ry); break;
+        case 4: out = u8_trigger_to_s16(d->l2); break;
+        case 5: out = u8_trigger_to_s16(d->r2); break;
+        default: out = 0; break;
+        }
+    }
+    pthread_mutex_unlock(&g_pad_lock);
+    return out;
+}
+
+int dkb_pad_set_motion(int slot, int enable) {
+    if (slot < 0 || slot >= DKB_PAD_MAX_PLAYERS) {
+        return 0;
+    }
+    pthread_mutex_lock(&g_pad_lock);
+    int ok = 0;
+    if (g_slots[slot].handle >= 0) {
+        if (scePadSetMotionSensorState(g_slots[slot].handle, enable != 0) == 0) {
+            g_slots[slot].motion_enabled = enable != 0;
+            ok = 1;
+        }
+    }
+    pthread_mutex_unlock(&g_pad_lock);
+    return ok;
+}
+
+int dkb_pad_get_sensor(int slot, int is_gyro, float out[3]) {
+    if (slot < 0 || slot >= DKB_PAD_MAX_PLAYERS || out == NULL) {
+        return 0;
+    }
+    pthread_mutex_lock(&g_pad_lock);
+    int ok = 0;
+    if (g_slots[slot].handle >= 0 && g_slots[slot].connected) {
+        if (is_gyro) {
+            out[0] = g_slots[slot].state.angular_velocity.x;
+            out[1] = g_slots[slot].state.angular_velocity.y;
+            out[2] = g_slots[slot].state.angular_velocity.z;
+        } else {
+            out[0] = g_slots[slot].state.acceleration.x;
+            out[1] = g_slots[slot].state.acceleration.y;
+            out[2] = g_slots[slot].state.acceleration.z;
+        }
+        ok = 1;
+    }
+    pthread_mutex_unlock(&g_pad_lock);
+    return ok;
+}
+
+int dkb_pad_set_rumble(int slot, uint16_t low_freq, uint16_t high_freq) {
+    if (slot < 0 || slot >= DKB_PAD_MAX_PLAYERS) {
+        return 0;
+    }
+    pthread_mutex_lock(&g_pad_lock);
+    int ok = 0;
+    if (g_slots[slot].handle >= 0) {
+        DkbPs5PadVibration vib;
+        vib.large_motor = (uint8_t)(low_freq >> 8);
+        vib.small_motor = (uint8_t)(high_freq >> 8);
+        ok = (scePadSetVibration(g_slots[slot].handle, &vib) == 0) ? 1 : 0;
+    }
+    pthread_mutex_unlock(&g_pad_lock);
+    return ok;
+}
+
+int dkb_pad_menu_combo(int slot) {
+    const uint32_t b = dkb_pad_buttons(slot);
+    return ((b & DKB_PS5_BTN_TOUCHPAD) != 0u && (b & DKB_PS5_BTN_OPTIONS) != 0u) ? 1 : 0;
+}
+
+int dkb_pad_overlay_combo(int slot) {
+    const uint32_t b = dkb_pad_buttons(slot);
+    return ((b & DKB_PS5_BTN_L3) != 0u && (b & DKB_PS5_BTN_R3) != 0u) ? 1 : 0;
+}
+
+void dkb_pad_shutdown(void) {
+    pthread_mutex_lock(&g_pad_lock);
+    for (int s = 0; s < DKB_PAD_MAX_PLAYERS; ++s) {
+        pad_close_slot_locked(s);
+    }
+    g_pad_initialized = 0;
+    pthread_mutex_unlock(&g_pad_lock);
 }

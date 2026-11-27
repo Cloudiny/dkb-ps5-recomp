@@ -569,6 +569,17 @@ def link_and_package(
     opus_objs = sorted(str(p) for p in (KIT_DIR / "obj").glob("opus_*.o"))
     if not opus_objs:
         raise FileNotFoundError(f"Missing opus_*.o objects in {KIT_DIR / 'obj'}")
+    ffmpeg_libs = (
+        [
+            "--start-group",
+            str(KIT_DIR / "lib" / "libavcodec.a"),
+            str(KIT_DIR / "lib" / "libdav1d.a"),
+            str(KIT_DIR / "lib" / "libavutil.a"),
+            "--end-group",
+        ]
+        if mode == "vulkan"
+        else []
+    )
 
     mode_tag = "" if mode == "headless" else f"-{mode}"
     elf = build_dir / f"llvm-pie{mode_tag}.elf"
@@ -608,6 +619,7 @@ def link_and_package(
             "--no-whole-archive",
             *opus_objs,
             str(KIT_DIR / "lib" / "libzstd.a"),
+            *ffmpeg_libs,
         ]
         + stubs
         + [place(a) for a in lk["inputs"]]

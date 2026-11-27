@@ -184,7 +184,13 @@ def collect_sources(mode: str) -> tuple[list[tuple[Path, str]], list[dict[str, s
         PS5_DIR / "dkb_audio_ps5.c",
     ]
     if mode == "vulkan":
-        ps5_sources.append(PS5_DIR / "dkb_vk_dispatch.c")
+        ps5_sources.extend(
+            [
+                PS5_DIR / "dkb_vk_dispatch.c",
+                PS5_DIR / "dkb_video_ps5.c",
+                PS5_DIR / "dkb_sdl_shim.c",
+            ]
+        )
     ps5_sources.append(PS5_DIR / "dkb_headless_stubs.c")
 
     for src in ps5_sources:
@@ -484,6 +490,17 @@ const char rt_port_version[] = "0.1.0-ps5";
     sdk_lib = KIT_DIR / "sdk" / "target" / "lib"
     stubs = [str(KIT_DIR / "lib" / "stubs" / n) for n in ("libSceAgc.so", "libSceAgcDriver.so")]
     opus_objs = sorted(str(p) for p in (KIT_DIR / "obj").glob("opus_*.o"))
+    ffmpeg_libs = (
+        [
+            "--start-group",
+            str(KIT_DIR / "lib" / "libavcodec.a"),
+            str(KIT_DIR / "lib" / "libdav1d.a"),
+            str(KIT_DIR / "lib" / "libavutil.a"),
+            "--end-group",
+        ]
+        if mode == "vulkan"
+        else []
+    )
     elf = check_dir / "link_check.elf"
     link_map = check_dir / "link_check.map"
 
@@ -520,6 +537,7 @@ const char rt_port_version[] = "0.1.0-ps5";
             "--no-whole-archive",
             *opus_objs,
             str(KIT_DIR / "lib" / "libzstd.a"),
+            *ffmpeg_libs,
         ]
         + stubs
         + [place(a) for a in lk["inputs"]]
