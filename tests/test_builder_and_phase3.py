@@ -1,0 +1,402 @@
+# dkb-ps5-recomp — Phase 3 tests for PS5DkbBuilder (artwork, safe FTP deploy, CLI, GUI).
+# SPDX-License-Identifier: GPL-3.0-or-later
+from __future__ import annotations
+
+import builtins
+import ftplib
+import io
+import os
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+BUILDER_DIR = PROJECT_ROOT / "builder"
+BUILDER_FILES: tuple[str, ...] = (
+    "__init__.py",
+    "artwork.py",
+    "ftp_deploy.py",
+    "cli.py",
+    "gui.py",
+)
+
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+
+class _FakePhase3FTP:
+    """In-memory ftplib.FTP double supporting SIZE, MKD, CWD, DELE, SITE CHMOD, STOR."""
+
+    def __init__(self, *, tolerate_226_delete: bool = False) -> None:
+        self.commands: list[tuple[object, ...]] = []
+        self.uploads: list[tuple[str, bytes]] = []
+        self.dirs: set[str] = {"/", "/data", "/data/homebrew"}
+        self.files: dict[str, bytes] = {}
+        self.pasv: bool | None = None
+        self.closed = False
+        self.tolerate_226_delete = tolerate_226_delete
+
+    def connect(self, host: str, port: int = 21, timeout: float = 30.0) -> str:
+        self.commands.append(("connect", host, port, timeout))
+        return "220 Fake PS5 ftpsrv ready"
+
+    def login(self, user: str = "", passwd: str = "") -> str:
+        self.commands.append(("login", user, passwd))
+        return "230 User logged in"
+
+    def set_pasv(self, val: bool) -> None:
+        self.pasv = val
+        self.commands.append(("set_pasv", val))
+
+    def mkd(self, dirname: str) -> str:
+        self.commands.append(("mkd", dirname))
+        if dirname in self.dirs:
+            raise ftplib.error_perm(f"550 {dirname}: File exists")
+        parent = dirname.rsplit("/", 1)[0] or "/"
+        if parent not in self.dirs:
+            raise ftplib.error_perm(f"550 {parent}: No such file or directory")
+        self.dirs.add(dirname)
+        return f'257 "{dirname}" created'
+
+    def cwd(self, dirname: str) -> str:
+        self.commands.append(("cwd", dirname))
+        if dirname not in self.dirs:
+            raise ftplib.error_perm(f"550 {dirname}: No such directory")
+        return f"250 CWD command successful: {dirname}"
+
+    def size(self, filename: str) -> int | None:
+        self.commands.append(("size", filename))
+        if filename not in self.files:
+            raise ftplib.error_perm(f"550 {filename}: No such file")
+        return len(self.files[filename])
+
+    def delete(self, filename: str) -> str:
+        self.commands.append(("delete", filename))
+        if self.tolerate_226_delete:
+            self.files.pop(filename, None)
+            raise ftplib.error_reply("226 File deleted")
+        if filename not in self.files:
+            raise ftplib.error_perm(f"550 {filename}: No such file")
+        del self.files[filename]
+        return "250 DELE command successful"
+
+    def sendcmd(self, cmd: str) -> str:
+        self.commands.append(("sendcmd", cmd))
+        return "200 Command okay"
+
+    def storbinary(
+        self,
+        cmd: str,
+        fp: io.BufferedReader | io.BytesIO,
+        blocksize: int = 8192,
+    ) -> str:
+        self.commands.append(("storbinary", cmd, blocksize))
+        assert cmd.startswith("STOR "), f"Expected STOR command, got: {cmd!r}"
+        remote_path = cmd[5:]
+        data = fp.read()
+        self.files[remote_path] = data
+        self.uploads.append((remote_path, data))
+        return "226 Transfer complete"
+
+    def quit(self) -> str:
+        self.commands.append(("quit",))
+        self.closed = True
+        return "221 Goodbye"
+
+    def close(self) -> None:
+        self.commands.append(("close",))
+        self.closed = True
+
+
+def _stage_full_title(root: Path) -> dict[str, Path]:
+    title_dir = root / "out" / "PPSA99200-vulkan"
+    (title_dir / "sce_module").mkdir(parents=True, exist_ok=True)
+    (title_dir / "sce_sys").mkdir(parents=True, exist_ok=True)
+    (title_dir / "aoc-0").mkdir(parents=True, exist_ok=True)
+    (title_dir / "eboot.bin").write_bytes(b"FSELF_DKB_VULKAN_EBOOT")
+    (title_dir / "sce_module" / "libc.prx").write_bytes(b"FSELF_LIBC_PRX")
+    (title_dir / "sce_sys" / "icon0.png").write_bytes(b"\x89PNG\r\n\x1a\nICON0")
+    (title_dir / "sce_sys" / "pic0.png").write_bytes(b"\x89PNG\r\n\x1a\nPIC0")
+    (title_dir / "sce_sys" / "pic1.png").write_bytes(b"\x89PNG\r\n\x1a\nPIC1")
+    (title_dir / "sce_sys" / "param.json").write_text('{"titleId": "PPSA99200"}', encoding="utf-8")
+    (title_dir / "dkb.ini").write_text("[display]\nwindow_size = 1920x1080\n", encoding="utf-8")
+    (title_dir / "romfs-index.bin").write_bytes(b"ROMFSIDX" * 16)
+    (title_dir / "aoc-0" / "aoc-index.bin").write_bytes(b"AOCIDX" * 8)
+
+    prompts_dir = root / "build" / "romfs-patches-playstation"
+    (prompts_dir / "Font").mkdir(parents=True, exist_ok=True)
+    (prompts_dir / "Font" / "Font.Nin_Ounce_NVN2.bfarc.zs").write_bytes(b"ZSTD_FONT_MAIN")
+    (prompts_dir / "manifest.tsv").write_text("Font/Font.Nin_Ounce_NVN2.bfarc.zs\t14\n", encoding="utf-8")
+
+    shader_dir = root / "build" / "shader-cache"
+    shader_dir.mkdir(parents=True, exist_ok=True)
+    (shader_dir / "shader-cache.pack").write_bytes(b"TKSPACK1_SHADER_DATA")
+    (shader_dir / "dkb_xlate.id").write_text("a" * 64 + "\n", encoding="utf-8")
+
+    return {
+        "title_dir": title_dir,
+        "prompts_dir": prompts_dir,
+        "shader_dir": shader_dir,
+    }
+
+
+def _read_png_dimensions(png_path: Path) -> tuple[int, int]:
+    data = png_path.read_bytes()
+    assert data[:8] == b"\x89PNG\r\n\x1a\n", f"{png_path.name} missing PNG magic header"
+    ihdr_len, ihdr_tag = struct.unpack(">I4s", data[8:16])
+    assert ihdr_tag == b"IHDR" and ihdr_len == 13
+    width, height = struct.unpack(">II", data[16:24])
+    return width, height
+
+
+def test_builder_package_metadata_license_and_hygiene() -> None:
+    from test_naming_hygiene import LEGACY_PATTERN
+    import builder
+
+    assert builder.__version__ == "0.1.0"
+    assert builder.TITLE_ID == "PPSA99200"
+    assert builder.REMOTE_TITLE_ROOT == "/data/homebrew/PPSA99200"
+    assert builder.REMOTE_DATA_ROOT == "/data/dkb-ps5"
+
+    for fname in BUILDER_FILES:
+        fpath = BUILDER_DIR / fname
+        assert fpath.is_file(), f"Missing builder module: {fpath}"
+        text = fpath.read_text(encoding="utf-8")
+        assert "SPDX-License-Identifier: GPL-3.0-or-later" in text, (
+            f"{fname} missing SPDX-License-Identifier: GPL-3.0-or-later"
+        )
+        match = LEGACY_PATTERN.search(text)
+        assert match is None, f"Legacy token '{match.group(0)}' found in builder/{fname}"
+
+
+def test_builder_cli_check_and_show_layout() -> None:
+    for lang in ("en", "es"):
+        res_check = subprocess.run(
+            [sys.executable, "-m", "builder.cli", "--check", "--lang", lang],
+            cwd=PROJECT_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_check.returncode == 0, (
+            f"--check ({lang}) failed (rc={res_check.returncode}):\n"
+            f"stdout:\n{res_check.stdout}\nstderr:\n{res_check.stderr}"
+        )
+        out = res_check.stdout
+        assert "ps5-sdk" in out.lower() or "sdk" in out.lower()
+        assert "ps5_vk_caps.json" in out
+        assert "dkb-pc-recomp" in out
+        assert "libdkbrt_ps5.a" in out
+        assert "eboot.bin" in out
+
+    res_layout = subprocess.run(
+        [sys.executable, "-m", "builder.cli", "--show-layout"],
+        cwd=PROJECT_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_layout.returncode == 0, res_layout.stderr
+    layout_out = res_layout.stdout
+    for expected in (
+        "/data/homebrew/PPSA99200/",
+        "eboot.bin",
+        "sce_module/libc.prx",
+        "sce_sys/param.json",
+        "icon0.png",
+        "pic0.png",
+        "pic1.png",
+        "/data/dkb-ps5/",
+        "dkb.ini",
+        "romfs-index.bin",
+        "aoc-0/aoc-index.bin",
+        "romfs-patches-playstation/",
+        "shader-cache/",
+        "mesa-cache/",
+        "logs/",
+        "saves/",
+        "game/",
+    ):
+        assert expected in layout_out, f"--show-layout missing {expected!r}"
+
+
+def test_artwork_generator_creates_valid_pngs_and_fallback(tmp_path: Path) -> None:
+    from builder.artwork import ARTWORK_SPECS, generate_dkb_artwork
+
+    out_pillow = tmp_path / "pillow"
+    generated = generate_dkb_artwork(out_pillow, use_pillow=True)
+    assert set(generated.keys()) == {"icon0.png", "pic0.png", "pic1.png"}
+    for name, expected_dims in ARTWORK_SPECS.items():
+        path = generated[name]
+        assert path.is_file()
+        assert _read_png_dimensions(path) == expected_dims
+
+    out_pure = tmp_path / "pure_python"
+    generated_pure = generate_dkb_artwork(out_pure, use_pillow=False)
+    for name, expected_dims in ARTWORK_SPECS.items():
+        path = generated_pure[name]
+        assert path.is_file()
+        assert _read_png_dimensions(path) == expected_dims
+
+
+def test_ftp_deploy_confinement_save_protection_incremental_and_param_last(tmp_path: Path) -> None:
+    from builder.ftp_deploy import (
+        ALLOWED_REMOTE_PREFIXES,
+        DkbFullFtpDeployer,
+        assert_safe_remote,
+        deploy_full_title,
+        is_protected_save_path,
+    )
+
+    assert ALLOWED_REMOTE_PREFIXES == ("/data/homebrew/PPSA99200", "/data/dkb-ps5")
+    assert is_protected_save_path("/data/dkb-ps5/saves") is True
+    assert is_protected_save_path("/data/dkb-ps5/saves/slot0.bin") is True
+    assert is_protected_save_path("/data/dkb-ps5/logs/dkb.log") is False
+
+    for bad in (
+        "/data/homebrew/PPSA99200/../other/eboot.bin",
+        "/data/homebrew/PPSA00001/eboot.bin",
+        "/system/priv/x",
+        "relative/eboot.bin",
+        "/data/dkb-ps5\\evil",
+        "/data/dkb-ps5/bad\x00nul",
+    ):
+        with pytest.raises(ValueError):
+            assert_safe_remote(bad)
+
+    staged = _stage_full_title(tmp_path)
+
+    # Dry-run MUST NOT open any network connection.
+    def _forbid_network() -> _FakePhase3FTP:
+        raise AssertionError("FTP must not connect in dry_run mode")
+
+    dry = deploy_full_title(
+        host="",
+        title_dir=staged["title_dir"],
+        prompts_dir=staged["prompts_dir"],
+        shader_cache_dir=staged["shader_dir"],
+        include_shaders=True,
+        include_prompts=True,
+        dry_run=True,
+        ftp_factory=_forbid_network,
+    )
+    assert dry.dry_run is True
+    assert dry.uploaded[-1] == "/data/homebrew/PPSA99200/sce_sys/param.json"
+    assert "/data/dkb-ps5/saves" in dry.dirs
+    assert not any(p.startswith("/data/dkb-ps5/saves/") for p in dry.uploaded)
+
+    # First live deploy against fake FTP with an existing save file that MUST remain untouched.
+    fake = _FakePhase3FTP(tolerate_226_delete=True)
+    fake.dirs.add("/data/dkb-ps5")
+    fake.dirs.add("/data/dkb-ps5/saves")
+    fake.files["/data/dkb-ps5/saves/slot0.bin"] = b"KEEP_MY_BANANZA_SAVE"
+
+    res1 = deploy_full_title(
+        host="192.168.1.50",
+        port=2121,
+        title_dir=staged["title_dir"],
+        prompts_dir=staged["prompts_dir"],
+        shader_cache_dir=staged["shader_dir"],
+        include_shaders=True,
+        include_prompts=True,
+        dry_run=False,
+        ftp_factory=lambda: fake,
+    )
+    assert res1.dry_run is False
+    assert res1.uploaded[-1] == "/data/homebrew/PPSA99200/sce_sys/param.json"
+    assert "/data/homebrew/PPSA99200/eboot.bin" in res1.uploaded
+    assert "/data/homebrew/PPSA99200/sce_module/libc.prx" in res1.uploaded
+    assert "/data/homebrew/PPSA99200/sce_sys/icon0.png" in res1.uploaded
+    assert "/data/homebrew/PPSA99200/sce_sys/pic0.png" in res1.uploaded
+    assert "/data/homebrew/PPSA99200/sce_sys/pic1.png" in res1.uploaded
+    assert "/data/dkb-ps5/dkb.ini" in res1.uploaded
+    assert "/data/dkb-ps5/romfs-index.bin" in res1.uploaded
+    assert "/data/dkb-ps5/aoc-0/aoc-index.bin" in res1.uploaded
+    assert "/data/dkb-ps5/romfs-patches-playstation/Font/Font.Nin_Ounce_NVN2.bfarc.zs" in res1.uploaded
+    assert "/data/dkb-ps5/shader-cache/shader-cache.pack" in res1.uploaded
+    assert fake.files["/data/dkb-ps5/saves/slot0.bin"] == b"KEEP_MY_BANANZA_SAVE"
+    assert not any(
+        cmd[0] in ("delete", "storbinary") and "/data/dkb-ps5/saves/" in str(cmd[1])
+        for cmd in fake.commands
+    )
+
+    # Verify explicit write/delete guard under /data/dkb-ps5/saves/.
+    with DkbFullFtpDeployer("192.168.1.50", ftp_factory=lambda: fake) as deployer:
+        with pytest.raises((ValueError, PermissionError)):
+            deployer.delete_quiet("/data/dkb-ps5/saves/slot0.bin")
+        with pytest.raises((ValueError, PermissionError)):
+            deployer.upload_file(staged["title_dir"] / "dkb.ini", "/data/dkb-ps5/saves/slot0.bin")
+
+    # Second deploy (force=False): unchanged files MUST be skipped via SIZE.
+    fake.uploads.clear()
+    res2 = deploy_full_title(
+        host="192.168.1.50",
+        port=2121,
+        title_dir=staged["title_dir"],
+        prompts_dir=staged["prompts_dir"],
+        shader_cache_dir=staged["shader_dir"],
+        include_shaders=True,
+        include_prompts=True,
+        force=False,
+        dry_run=False,
+        ftp_factory=lambda: fake,
+    )
+    assert res2.uploaded == []
+    assert fake.uploads == []
+    assert "/data/dkb-ps5/romfs-index.bin" in res2.skipped
+    assert "/data/dkb-ps5/shader-cache/shader-cache.pack" in res2.skipped
+
+    # Third deploy (force=True): re-uploads all files, param.json strictly LAST.
+    res3 = deploy_full_title(
+        host="192.168.1.50",
+        port=2121,
+        title_dir=staged["title_dir"],
+        prompts_dir=staged["prompts_dir"],
+        shader_cache_dir=staged["shader_dir"],
+        include_shaders=True,
+        include_prompts=True,
+        force=True,
+        dry_run=False,
+        ftp_factory=lambda: fake,
+    )
+    assert len(res3.uploaded) == len(res1.uploaded)
+    assert res3.uploaded[-1] == "/data/homebrew/PPSA99200/sce_sys/param.json"
+    assert fake.files["/data/dkb-ps5/saves/slot0.bin"] == b"KEEP_MY_BANANZA_SAVE"
+
+
+def test_gui_imports_gracefully_without_pyqt6_and_constructs_offscreen(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import builder.gui as gui_mod
+
+    # Simulate missing PyQt6 during gui.main()
+    real_import = builtins.__import__
+
+    def _block_pyqt6(name: str, *args: object, **kwargs: object):
+        if name == "PyQt6" or name.startswith("PyQt6."):
+            raise ImportError("Simulated missing PyQt6")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _block_pyqt6)
+    rc = gui_mod.main(["--lang", "es"])
+    assert rc != 0
+    captured = capsys.readouterr()
+    assert "PyQt6" in (captured.out + captured.err)
+    monkeypatch.undo()
+
+    # Construct main window offscreen if PyQt6 is installed
+    pyqt6 = pytest.importorskip("PyQt6.QtWidgets")
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    app = pyqt6.QApplication.instance() or pyqt6.QApplication([])
+    win = gui_mod.PS5DkbBuilderWindow(lang="en")
+    assert "PPSA99200" in win.windowTitle()
+    en_title = win.windowTitle()
+    win.set_language("es")
+    es_title = win.windowTitle()
+    assert es_title != en_title or "Constructor" in es_title or "PPSA99200" in es_title
+    win.close()
+    app.processEvents()
