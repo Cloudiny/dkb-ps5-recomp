@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -30,6 +31,10 @@ SKIP_DIR_PARTS = frozenset(
         "third_party",
         "build",
         "out",
+        "dist",
+        "AppDir",
+        ".local",
+        ".superpowers",
         ".pytest_cache",
         "__pycache__",
         ".venv",
@@ -37,9 +42,22 @@ SKIP_DIR_PARTS = frozenset(
 )
 
 
-def _iter_repo_files(root: Path) -> list[Path]:
-    """Return non-ignored, non-skipped files under *root*."""
+def _iter_working_tree_files(root: Path) -> tuple[list[Path], list[Path]]:
+    """Walk *root* on disk (including .gitignore'd paths), pruning *SKIP_DIR_PARTS*."""
     files: list[Path] = []
+    empty_dirs: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIR_PARTS)
+        current = Path(dirpath)
+        if not dirnames and not filenames and current != root:
+            empty_dirs.append(current)
+        for filename in sorted(filenames):
+            files.append(current / filename)
+    return files, empty_dirs
+
+
+def _iter_repo_files(root: Path) -> list[Path]:
+    """Return tracked and unignored source files under *root*."""
     if (root / ".git").exists():
         res = subprocess.run(
             ["git", "-C", str(root), "ls-files", "-co", "--exclude-standard"],
@@ -49,8 +67,9 @@ def _iter_repo_files(root: Path) -> list[Path]:
         )
         candidates = [root / line for line in res.stdout.splitlines() if line]
     else:
-        candidates = list(root.rglob("*"))
+        candidates, _ = _iter_working_tree_files(root)
 
+    files: list[Path] = []
     for path in candidates:
         if not path.is_file():
             continue
@@ -66,7 +85,14 @@ def scan_repo_hygiene(root: Path) -> list[str]:
     """Scan *root* for forbidden game dumps, key files, and legacy tokens."""
     violations: list[str] = []
 
-    for path in _iter_repo_files(root):
+    disk_files, empty_dirs = _iter_working_tree_files(root)
+    for dpath in empty_dirs:
+        rel_dir = dpath.relative_to(root)
+        bad_dirs = [d for d in FORBIDDEN_DIRS if d in [p.lower() for p in rel_dir.parts]]
+        if bad_dirs:
+            violations.append(f"forbidden directory {bad_dirs[0]}: {rel_dir.as_posix()}/")
+
+    for path in disk_files:
         rel = path.relative_to(root)
         rel_str = rel.as_posix()
 
@@ -81,6 +107,16 @@ def scan_repo_hygiene(root: Path) -> list[str]:
 
         if path.suffix.lower() in FORBIDDEN_EXTENSIONS or name_lower in FORBIDDEN_KEY_FILENAMES:
             violations.append(f"forbidden file/extension: {rel_str}")
+
+    for path in _iter_repo_files(root):
+        rel = path.relative_to(root)
+        rel_str = rel.as_posix()
+        name_lower = rel.name.lower()
+        if (
+            name_lower in EXCLUDED_FILENAMES
+            or path.suffix.lower() in FORBIDDEN_EXTENSIONS
+            or name_lower in FORBIDDEN_KEY_FILENAMES
+        ):
             continue
 
         try:
@@ -88,11 +124,11 @@ def scan_repo_hygiene(root: Path) -> list[str]:
         except (UnicodeDecodeError, OSError):
             continue
 
-        match = LEGACY_PATTERN.search(content)
-        if match:
-            violations.append(f"legacy token '{match.group(0)}' in {rel_str}")
+        for lineno, line in enumerate(content.splitlines(), start=1):
+            for match in LEGACY_PATTERN.finditer(line):
+                violations.append(f"legacy token '{match.group(0)}' at {rel_str}:{lineno}")
 
-    return violations
+    return list(dict.fromkeys(violations))
 
 
 def test_detector_catches_forbidden_tokens_and_dumps(tmp_path: Path) -> None:
@@ -106,7 +142,7 @@ def test_detector_catches_forbidden_tokens_and_dumps(tmp_path: Path) -> None:
     assert scan_repo_hygiene(tmp_path) == []
 
     (tmp_path / "src" / "bad.c").write_text(
-        f"// invalid ref: {LEGACY_TOKENS[0]}\n",
+        f"// line 1 clean\n// invalid ref: {LEGACY_TOKENS[0]}\n",
         encoding="utf-8",
     )
     (tmp_path / "romfs").mkdir()
@@ -115,9 +151,38 @@ def test_detector_catches_forbidden_tokens_and_dumps(tmp_path: Path) -> None:
 
     violations = scan_repo_hygiene(tmp_path)
     joined = "\n".join(violations)
-    assert "src/bad.c" in joined
+    assert "src/bad.c:2" in joined
     assert "romfs/test.nsp" in joined
     assert "prod.keys" in joined
+
+
+def test_gitignored_dumps_and_keys_are_still_caught_while_skip_dirs_ignored(
+    tmp_path: Path,
+) -> None:
+    subprocess.run(["git", "-C", str(tmp_path), "init"], check=True, capture_output=True)
+    (tmp_path / ".gitignore").write_text(
+        "prod.keys\nromfs/\nthird_party/\nout/\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "clean.txt").write_text("dkb-ps5-recomp PPSA99200\n", encoding="utf-8")
+
+    # Ignored by .gitignore, yet MUST still be caught on disk:
+    (tmp_path / "prod.keys").write_text("key = 00\n", encoding="utf-8")
+    (tmp_path / "romfs").mkdir()
+    (tmp_path / "romfs" / "dump.xci").write_bytes(b"XCI")
+
+    # Inside SKIP_DIR_PARTS, MUST be skipped:
+    (tmp_path / "third_party" / "ps5-sdk").mkdir(parents=True)
+    (tmp_path / "third_party" / "ps5-sdk" / "vendor.keys").write_text("ok\n", encoding="utf-8")
+    (tmp_path / "out").mkdir()
+    (tmp_path / "out" / "ignored.nsp").write_bytes(b"OUT")
+
+    violations = scan_repo_hygiene(tmp_path)
+    joined = "\n".join(violations)
+    assert "prod.keys" in joined
+    assert "romfs/dump.xci" in joined
+    assert "third_party" not in joined
+    assert "out/ignored.nsp" not in joined
 
 
 def test_repo_has_zero_hygiene_violations() -> None:
