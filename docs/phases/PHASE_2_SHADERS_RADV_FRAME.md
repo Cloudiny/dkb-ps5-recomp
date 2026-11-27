@@ -80,3 +80,19 @@ Fase 2 se declara verificada cuando en PS5 Fat/Slim real:
 - **Etiqueta git:** `phase-2-verified`
 - **Aislamiento de fallos en Fase 2:** si aparece un cuelgue RADV, usar `vk_crumbs.c` + `DKB_SKIP_SHADER` para aislar el shader culpable sin deshacer `dkb_vk_dispatch.c`. Si falla el escalado, conmutar `upscaler` / `frame_gen = off` en `dkb.ini`.
 - **Rollback desde Fase 3:** ante cualquier regresión introducida en periféricos avanzados, FG neural o FSR 4.1.2 Lite en Fase 3, revertir a `phase-2-verified` restablece de inmediato el estado jugable base en PS5.
+
+---
+
+## 7. Resultados Empíricos de Compilación, Enlace y Shaders (Fase 2)
+
+| Artefacto / Verificación | Resultado Empírico |
+| --- | --- |
+| **Runtime Vulkan/RADV (`scripts/build_runtime_ps5.py --mode vulkan --link-check`)** | **124 TUs** compiladas (núcleo + todos los `vk_*.c` + `vk_vma.cpp` + `gfx_window.c` + `ui/*.cpp` + `imgui/*.cpp` + `imgui_impl_vulkan.cpp` + `ps5/dkb_vk_dispatch.c` + `ps5/dkb_display_ps5.c` + plataforma/memoria PS5), **0 fugas `/usr/include/`** en depfiles |
+| **Archivo estático `build/libdkbrt_ps5.a`** | **10,282,366 bytes (9.81 MiB)** (`--link-check`) / **9.82 MiB** (`dkb458752`), **0 símbolos `U` sin resolver** fuera de `exported.txt` |
+| **Ajustes de compilación PS5 sin tocar upstream** | `-Dvk_sync_finish=dkb_vk_sync_finish` (evita colisión con `vk_sync_finish` interno de Mesa RADV en `libvulkan_radeon.ps5.a`) y `-DIMGUI_DISABLE_DEFAULT_SHELL_FUNCTIONS=1` (elimina `fork()`/`execvp()` en Dear ImGui) |
+| **Capacidades hardware bloqueadas (`docs/ps5_vk_caps.json`)** | `float64 = 1`, `sbuf_align = 0`, `subgroup = [64, 32, 32, 64]`, `gather_bits = 8`, `ext_mem_host = UMA_ZERO_COPY_OK (shadow_on = 0)` |
+| **Identidad offline de shaders (`scripts/prepare_ps5_shaders.py --check-caps`)** | `base_xlate_id = f1ed00a965b0b03aaa2203f527a6fc8e4c1592e0ba18928bb19d10d93bcece4f` · `effective_ps5_xlate_id = 86ba76ef1050f7548de26c7d98245dd11aca9d2b98ce505a5585d81a62c6d68d` (contrato exacto `TKHO` + `TKHG` de `runtime/gfx_shader.c:353-380`) · `.NET SDK 10.0.114` detectado en host |
+| **FSELF completo Vulkan/RADV (`out/PPSA99200-vulkan/eboot.bin`)** | 275 objetos levantados (`dkb458752`: `main` + `sdk` + `modules.o`) + `libdkbrt_ps5.a` + `libvulkan_radeon.ps5.a` + `libzstd.a` + `opus_*.o` + `libps5platform.a` -> **0 símbolos `U` sin resolver** |
+| **Tamaño, firma e integridad de `out/PPSA99200-vulkan/eboot.bin`** | **231,151,314 bytes (220.44 MiB)** · SHA-256 `23f17519d6ac1ebcdb3b5e859745c1845f9aa9201402db837656209c05dd94e4` · `ps5-native-tool self --inspect`: `segments: 12`, `digest: 72ca15f9460fcbf89911756c546de9e671a8f709ae7504ce1e2e734cb5456b8b`, **`integrity: valid`** |
+| **Paquete `out/PPSA99200-vulkan/`** | `eboot.bin`, `dkb.ini` (`memory = import`, `gpl = 0`, `astc_bc = 1`, `astc_bc1 = 1`, `replay_threads = 0`, `feedback = restart`, `vk_subgroup_pin = 1`), `romfs-index.bin` (77,383 entradas, 6,696,727 B), `aoc-0/aoc-index.bin` (608,827 B), `sce_module/libc.prx`, `sce_sys/param.json` (`PPSA99200`, `attribute3 = 0x140040`, `flexibleMemorySize = 754974720`), `sce_sys/icon0.png` |
+| **Suite de pruebas (`pytest -v`)** | **76 passed, 0 failed, 0 skipped** (incluyendo higiene de nombres sin tokens heredados y 0 modificaciones en `dkb-pc-recomp`) |

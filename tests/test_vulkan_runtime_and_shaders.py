@@ -1,0 +1,307 @@
+# dkb-ps5-recomp — Phase 2 tests for Vulkan/RADV runtime archive, offline shader tooling, and FSELF.
+# SPDX-License-Identifier: GPL-3.0-or-later
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = PROJECT_ROOT / "scripts"
+BUILD_RUNTIME_SCRIPT = SCRIPTS_DIR / "build_runtime_ps5.py"
+PREPARE_SHADERS_SCRIPT = SCRIPTS_DIR / "prepare_ps5_shaders.py"
+CAPS_JSON = PROJECT_ROOT / "docs" / "ps5_vk_caps.json"
+VULKAN_ARCHIVE = PROJECT_ROOT / "build" / "libdkbrt_ps5.a"
+VULKAN_MANIFEST = PROJECT_ROOT / "build" / "vulkan" / "runtime_manifest.json"
+VULKAN_OBJ_DIR = PROJECT_ROOT / "build" / "vulkan" / "obj"
+VULKAN_LINK_ELF = PROJECT_ROOT / "build" / "vulkan" / "link_check" / "link_check.elf"
+
+SDK_DIR = PROJECT_ROOT / "third_party" / "ps5-sdk"
+KIT_DIR = SDK_DIR / "kit"
+TOOLS_DIR = SDK_DIR / "tools" / "bin"
+LLVM_NM = TOOLS_DIR / "llvm-nm"
+NATIVE_TOOL = TOOLS_DIR / "ps5-native-tool"
+
+OUT_VULKAN = PROJECT_ROOT / "out" / "PPSA99200-vulkan"
+BUILD_DKB = PROJECT_ROOT / "build" / "dkb458752"
+
+
+def _unresolved_u_imports(elf: Path) -> list[str]:
+    exported = set((KIT_DIR / "link" / "exported.txt").read_text(encoding="utf-8").split())
+    nm_res = subprocess.run(
+        [str(LLVM_NM), "-D", "--undefined-only", str(elf)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    unresolved: list[str] = []
+    for line in nm_res.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == "U":
+            sym = parts[1].split("@")[0]
+            if sym not in exported:
+                unresolved.append(sym)
+    return sorted(set(unresolved))
+
+
+def test_build_runtime_ps5_vulkan_compiles_and_link_checks_cleanly() -> None:
+    assert BUILD_RUNTIME_SCRIPT.is_file(), f"Missing runtime build script: {BUILD_RUNTIME_SCRIPT}"
+
+    res = subprocess.run(
+        [sys.executable, str(BUILD_RUNTIME_SCRIPT), "--mode", "vulkan", "--link-check"],
+        cwd=PROJECT_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, (
+        f"build_runtime_ps5.py --mode vulkan --link-check failed (rc={res.returncode}):\n"
+        f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+    )
+
+    assert VULKAN_ARCHIVE.is_file(), f"Missing Vulkan runtime archive: {VULKAN_ARCHIVE}"
+    archive_size = VULKAN_ARCHIVE.stat().st_size
+    assert archive_size > 1_000_000, f"Vulkan archive unexpectedly small ({archive_size} bytes)"
+
+    assert VULKAN_MANIFEST.is_file(), f"Missing Vulkan runtime manifest: {VULKAN_MANIFEST}"
+    manifest = json.loads(VULKAN_MANIFEST.read_text(encoding="utf-8"))
+    assert manifest["mode"] == "vulkan"
+    assert manifest["failed_count"] == 0, f"Unexpected compile failures: {manifest}"
+    assert manifest["archive"] == "build/libdkbrt_ps5.a"
+
+    compiled_names = {Path(p).name for p in manifest["compiled"]}
+    for required in (
+        "vk_backend.c",
+        "vk_caps.c",
+        "vk_crumbs.c",
+        "vk_device.c",
+        "vk_driver_env.c",
+        "vk_exec.c",
+        "vk_exec_draw.c",
+        "vk_fsr3.c",
+        "vk_fsr3fi.c",
+        "vk_framegen.c",
+        "vk_memory.c",
+        "vk_pipeline.c",
+        "vk_present.c",
+        "vk_texture.c",
+        "vk_astc_bc1.c",
+        "vk_vma.cpp",
+        "gfx_window.c",
+        "menu.cpp",
+        "option_rows.cpp",
+        "binds_page.cpp",
+        "perf_counter.cpp",
+        "imgui.cpp",
+        "imgui_draw.cpp",
+        "imgui_tables.cpp",
+        "imgui_widgets.cpp",
+        "imgui_impl_vulkan.cpp",
+        "dkb_vk_dispatch.c",
+        "dkb_display_ps5.c",
+        "dkb_platform_ps5.c",
+        "dkb_mem_ps5.c",
+    ):
+        assert required in compiled_names, f"Missing required Vulkan TU: {required}"
+
+    for forbidden in (
+        "gfx_window_sdl.c",
+        "gfx_window_win.c",
+        "menu_sdl.cpp",
+        "menu_win.cpp",
+        "linux.c",
+        "win32.c",
+        "vk_exec_probe.c",
+    ):
+        assert forbidden not in compiled_names, f"Forbidden Vulkan TU compiled: {forbidden}"
+
+    # Verify ZERO /usr/include/ leakage across every compiled depfile
+    depfiles = sorted(VULKAN_OBJ_DIR.glob("*.d"))
+    assert len(depfiles) == manifest["compiled_count"], (
+        f"Expected {manifest['compiled_count']} depfiles, found {len(depfiles)}"
+    )
+    leaks: list[str] = []
+    for dep in depfiles:
+        text = dep.read_text(encoding="utf-8", errors="replace").replace("\\\n", " ")
+        _, _, rhs = text.partition(":")
+        for tok in rhs.split():
+            if tok.startswith("/usr/include/"):
+                leaks.append(f"{dep.name}: {tok}")
+    assert leaks == [], f"Host /usr/include/ header leakage detected: {leaks[:10]}"
+
+    # Verify link-check ELF has 0 unresolved U imports outside exported.txt
+    assert VULKAN_LINK_ELF.is_file(), f"Missing link-check ELF: {VULKAN_LINK_ELF}"
+    assert _unresolved_u_imports(VULKAN_LINK_ELF) == []
+
+
+def _import_prepare_shaders():
+    assert PREPARE_SHADERS_SCRIPT.is_file(), f"Missing script: {PREPARE_SHADERS_SCRIPT}"
+    if str(SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(SCRIPTS_DIR))
+    import prepare_ps5_shaders  # noqa: PLC0415
+
+    return prepare_ps5_shaders
+
+
+def test_prepare_ps5_shaders_xlate_id_matches_gfx_shader_c_contract() -> None:
+    mod = _import_prepare_shaders()
+    caps = mod.load_ps5_caps(CAPS_JSON)
+    assert caps["vk_caps"] == {
+        "float64": 1,
+        "sbuf_align": 0,
+        "subgroup": [64, 32, 32, 64],
+        "gather_bits": 8,
+    }
+
+    # Exact reference calculation from dkb-pc-recomp/runtime/gfx_shader.c:353-380
+    base_hex = "a" * 64
+    base_bytes = bytes.fromhex(base_hex)
+    step1 = hashlib.sha256(base_bytes + b"TKHO f64=1 sbuf=0 sg=64,32,32 gather=8").digest()
+    expected_hex = hashlib.sha256(step1 + b"TKHG" + struct.pack("<I", 64)).hexdigest()
+
+    actual_hex = mod.compute_ps5_xlate_id(caps, base_xlate_id=base_hex)
+    assert re.fullmatch(r"[0-9a-f]{64}", actual_hex) is not None
+    assert actual_hex == expected_hex
+    # Deterministic across repeated calls
+    assert mod.compute_ps5_xlate_id(caps, base_xlate_id=base_hex) == expected_hex
+
+    # Default host caps (float64=1, sbuf=0, sg=[32,32,32,32], gather=0) preserve base xlate_id
+    default_caps = {
+        "vk_caps": {
+            "float64": 1,
+            "sbuf_align": 0,
+            "subgroup": [32, 32, 32, 32],
+            "gather_bits": 0,
+        }
+    }
+    assert mod.compute_ps5_xlate_id(default_caps, base_xlate_id=base_hex) == base_hex
+
+    # Using real upstream build_xlate identity produces a valid 64-char hex digest
+    real_effective = mod.compute_ps5_xlate_id(caps)
+    assert re.fullmatch(r"[0-9a-f]{64}", real_effective) is not None
+    assert real_effective != mod.base_xlate_identity()
+
+
+def test_prepare_ps5_shaders_pack_wrapper_produces_tkspack1(tmp_path: Path) -> None:
+    mod = _import_prepare_shaders()
+    caps = mod.load_ps5_caps(CAPS_JSON)
+
+    cache_dir = tmp_path / "shader-cache"
+    (cache_dir / "in").mkdir(parents=True)
+    key_hex = "11" * 32
+    iid_hex = "22" * 32
+    (cache_dir / f"{key_hex}.spv").write_bytes(struct.pack("<5I", 0x07230203, 0x00010500, 0, 1, 0))
+    (cache_dir / f"{key_hex}.res.json").write_text('{"stage":"vs"}', encoding="utf-8")
+    (cache_dir / f"{key_hex}.use").write_bytes(struct.pack("<5I", 0x4D554B54, 2, 0, 0, 0))
+    (cache_dir / "in" / f"{iid_hex}.in").write_bytes(b"TKSI" + b"\x00" * 32)
+
+    out_dir = tmp_path / "ps5-out"
+    result = mod.pack_ps5_shader_cache(
+        cache_dir=cache_dir,
+        out_dir=out_dir,
+        keep=True,
+        caps=caps,
+        base_xlate_id="b" * 64,
+    )
+
+    pack_path = out_dir / "shader-cache.pack"
+    id_path = out_dir / "dkb_xlate.id"
+    assert pack_path.is_file()
+    assert id_path.is_file()
+    assert result["packed_count"] == 4
+
+    raw = pack_path.read_bytes()
+    assert raw[:8] == b"TKSPACK1"
+    count, reserved = struct.unpack_from("<II", raw, 8)
+    assert count == 4
+    assert reserved == 0
+    assert id_path.read_text(encoding="ascii").strip() == "b" * 64
+
+
+def test_prepare_ps5_shaders_cli_check_caps_exits_zero() -> None:
+    assert PREPARE_SHADERS_SCRIPT.is_file()
+    res = subprocess.run(
+        [sys.executable, str(PREPARE_SHADERS_SCRIPT), "--check-caps", "--caps", str(CAPS_JSON)],
+        cwd=PROJECT_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, (
+        f"prepare_ps5_shaders.py --check-caps failed (rc={res.returncode}):\n"
+        f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+    )
+    payload = json.loads(res.stdout)
+    assert payload["title_id"] == "PPSA99200"
+    assert payload["vk_caps"] == {
+        "float64": 1,
+        "sbuf_align": 0,
+        "subgroup": [64, 32, 32, 64],
+        "gather_bits": 8,
+    }
+    assert re.fullmatch(r"[0-9a-f]{64}", payload["base_xlate_id"]) is not None
+    assert re.fullmatch(r"[0-9a-f]{64}", payload["effective_ps5_xlate_id"]) is not None
+    assert payload["host_env"]["DKB_GATHER_BIAS"] == "8"
+    assert payload["host_env"]["DKB_GPL"] == "0"
+
+
+def test_vulkan_fself_and_package_when_built() -> None:
+    eboot = OUT_VULKAN / "eboot.bin"
+    if not eboot.is_file():
+        pytest.skip(f"{eboot} not built yet (requires external game dump)")
+
+    assert eboot.stat().st_size > 1_000_000, f"Unexpectedly small eboot.bin: {eboot}"
+    assert (OUT_VULKAN / "sce_module" / "libc.prx").is_file()
+    assert (OUT_VULKAN / "romfs-index.bin").is_file()
+    if (BUILD_DKB / "aoc-0" / "aoc-index.bin").is_file():
+        assert (OUT_VULKAN / "aoc-0" / "aoc-index.bin").is_file()
+
+    # Verify dkb.ini exists beside eboot.bin with PS5 RADV/UMA settings
+    ini_path = OUT_VULKAN / "dkb.ini"
+    assert ini_path.is_file(), f"Missing dkb.ini beside Vulkan eboot.bin: {ini_path}"
+    ini_text = ini_path.read_text(encoding="utf-8")
+    assert re.search(r"^\s*memory\s*=\s*import\s*$", ini_text, re.MULTILINE)
+    assert re.search(r"^\s*gpl\s*=\s*0\s*$", ini_text, re.MULTILINE)
+    assert re.search(r"^\s*astc_bc\s*=\s*1\s*$", ini_text, re.MULTILINE)
+
+    # Verify param.json
+    param_path = OUT_VULKAN / "sce_sys" / "param.json"
+    assert param_path.is_file()
+    param_text = param_path.read_text(encoding="utf-8")
+    param = json.loads(param_text)
+    assert param["titleId"] == "PPSA99200"
+    assert param["attribute3"] == 0x140040
+    assert param["kernel"]["flexibleMemorySize"] == 754974720
+
+    from test_naming_hygiene import LEGACY_PATTERN
+
+    assert LEGACY_PATTERN.search(param_text) is None, f"Legacy token found in {param_path}"
+    assert LEGACY_PATTERN.search(ini_text) is None, f"Legacy token found in {ini_path}"
+
+    # Verify FSELF integrity
+    assert NATIVE_TOOL.is_file()
+    inspect_res = subprocess.run(
+        [str(NATIVE_TOOL), "self", "--inspect", "--file", str(eboot)],
+        cwd=PROJECT_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert inspect_res.returncode == 0, (
+        f"ps5-native-tool self --inspect failed:\n{inspect_res.stdout}\n{inspect_res.stderr}"
+    )
+    combined = f"{inspect_res.stdout}\n{inspect_res.stderr}"
+    assert re.search(r"integrity\s*:\s*valid", combined, re.IGNORECASE), (
+        f"Expected 'integrity: valid' in inspect output:\n{combined}"
+    )
+
+    # Verify Vulkan PIE ELF has 0 unresolved U imports outside exported.txt
+    elf = BUILD_DKB / "llvm-pie-vulkan.elf"
+    if elf.is_file():
+        assert _unresolved_u_imports(elf) == []

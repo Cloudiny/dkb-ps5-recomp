@@ -132,7 +132,13 @@ def is_skipped_upstream(src: Path, mode: str) -> tuple[bool, str]:
     stem = src.stem
     if stem.endswith("_probe") or stem.endswith("_probe_win"):
         return True, "standalone probe"
-    if stem.endswith("_win") or stem.endswith("_sdl") or name in FOREIGN_FILES:
+    if (
+        stem.endswith("_win")
+        or stem.endswith("_sdl")
+        or stem.startswith("imgui_impl_sdl")
+        or stem.startswith("imgui_impl_win")
+        or name in FOREIGN_FILES
+    ):
         return True, "foreign OS/window/transport"
     if mode == "headless":
         if name.startswith("vk_") or name in HEADLESS_SKIP_FILES:
@@ -150,7 +156,13 @@ def collect_sources(mode: str) -> tuple[list[tuple[Path, str]], list[dict[str, s
 
     patterns = ["*.c", "*.cpp", "platform/*.c"]
     if mode == "vulkan":
-        patterns.extend(["ui/*.cpp", "third_party/imgui/*.cpp"])
+        patterns.extend(
+            [
+                "ui/*.cpp",
+                "third_party/imgui/*.cpp",
+                "third_party/imgui/backends/*.cpp",
+            ]
+        )
 
     upstream_candidates = sorted(
         {p for pat in patterns for p in UPSTREAM_RUNTIME.glob(pat)},
@@ -171,8 +183,9 @@ def collect_sources(mode: str) -> tuple[list[tuple[Path, str]], list[dict[str, s
         PS5_DIR / "dkb_input_ps5.c",
         PS5_DIR / "dkb_audio_ps5.c",
     ]
-    if mode == "headless":
-        ps5_sources.append(PS5_DIR / "dkb_headless_stubs.c")
+    if mode == "vulkan":
+        ps5_sources.append(PS5_DIR / "dkb_vk_dispatch.c")
+    ps5_sources.append(PS5_DIR / "dkb_headless_stubs.c")
 
     for src in ps5_sources:
         if not src.is_file():
@@ -219,8 +232,8 @@ def build_runtime(
     gen_dir: Path | None = None,
     romfs_config: Path | None = None,
 ) -> Path:
-    if mode != "headless":
-        raise NotImplementedError(f"--mode {mode} is reserved for Phase 2; only --mode headless is supported in Phase 1")
+    if mode not in ("headless", "vulkan"):
+        raise ValueError(f"Unsupported runtime build mode: {mode!r}")
 
     t0 = time.monotonic()
     clang = TOOLS_DIR / "clang"
@@ -254,7 +267,9 @@ def build_runtime(
     mode_dir = PROJECT_ROOT / "build" / mode
     inc_dir = mode_dir / "include"
     obj_dir = mode_dir / "obj"
-    archive_path = PROJECT_ROOT / "build" / f"libdkbrt_{mode}_ps5.a"
+    archive_path = PROJECT_ROOT / "build" / (
+        "libdkbrt_ps5.a" if mode == "vulkan" else f"libdkbrt_{mode}_ps5.a"
+    )
     manifest_path = mode_dir / "runtime_manifest.json"
 
     obj_dir.mkdir(parents=True, exist_ok=True)
@@ -283,6 +298,17 @@ def build_runtime(
         "-fdata-sections",
         "-fno-strict-aliasing",
         "-DDKB_PS5=1",
+        *(
+            [
+                "-DDKB_PS5_VULKAN=1",
+                # Avoid symbol collision with Mesa RADV's internal vk_sync_finish() in libvulkan_radeon.ps5.a
+                "-Dvk_sync_finish=dkb_vk_sync_finish",
+                # Disable ImGui POSIX fork()/execvp() shell opener (unavailable on PS5)
+                "-DIMGUI_DISABLE_DEFAULT_SHELL_FUNCTIONS=1",
+            ]
+            if mode == "vulkan"
+            else []
+        ),
         "-isystem",
         str(staged_headers),
         "-isystem",
@@ -290,6 +316,11 @@ def build_runtime(
         f"-I{PS5_DIR}",
         f"-I{PS5_INCLUDE_DIR}",
         f"-I{UPSTREAM_RUNTIME}",
+        *(
+            [f"-I{UPSTREAM_RUNTIME / 'third_party' / 'imgui'}"]
+            if mode == "vulkan"
+            else []
+        ),
         *extra_inc_flags,
         f"-I{inc_dir}",
     ]
@@ -512,20 +543,37 @@ const char rt_port_version[] = "0.1.0-ps5";
         raise SystemExit(link_res.returncode)
 
     exported = set((KIT_DIR / "link" / "exported.txt").read_text(encoding="utf-8").split())
-    nm_res = subprocess.run(
-        [str(nm), "-D", "--undefined-only", str(elf)],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    unresolved: list[str] = []
-    for line in nm_res.stdout.splitlines():
-        parts = line.split()
-        if len(parts) == 2 and parts[0] == "U":
-            sym = parts[1].split("@")[0]
-            if sym not in exported:
-                unresolved.append(sym)
-    unresolved = sorted(set(unresolved))
+
+    def undefined(kinds: tuple[str, ...]) -> list[str]:
+        nm_res = subprocess.run(
+            [str(nm), "-D", "--undefined-only", str(elf)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        syms: set[str] = set()
+        for line in nm_res.stdout.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0] in kinds:
+                syms.add(parts[1].split("@")[0])
+        return sorted(syms)
+
+    weak_unexported = [s for s in undefined(("w", "v")) if s not in exported]
+    if weak_unexported:
+        link_args_weak = link_args + [f"--defsym={s}=0" for s in weak_unexported]
+        relink_res = subprocess.run(
+            [str(lld), write_rsp(rsp_path, link_args_weak)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if relink_res.returncode != 0:
+            print("ld.lld weak-symbol re-link failed:", file=sys.stderr)
+            if relink_res.stderr:
+                print(relink_res.stderr, file=sys.stderr)
+            raise SystemExit(relink_res.returncode)
+
+    unresolved = [s for s in undefined(("U",)) if s not in exported]
     if unresolved:
         print("ERROR: unresolved U imports outside kit/link/exported.txt:", file=sys.stderr)
         for s in unresolved:
