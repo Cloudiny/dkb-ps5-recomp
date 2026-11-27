@@ -1,0 +1,526 @@
+#!/usr/bin/env python3
+# dkb-ps5-recomp — Cross-compile the dkb-pc-recomp runtime archive for PS5.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Cross-compile the PS5 runtime static archive (headless Phase 1; extensible to Vulkan Phase 2)."""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+UPSTREAM_RUNTIME = PROJECT_ROOT.parent / "dkb-pc-recomp" / "runtime"
+PS5_DIR = PROJECT_ROOT / "ps5"
+PS5_INCLUDE_DIR = PS5_DIR / "include"
+SDK_DIR = PROJECT_ROOT / "third_party" / "ps5-sdk"
+KIT_DIR = SDK_DIR / "kit"
+TOOLS_DIR = SDK_DIR / "tools" / "bin"
+STAGED_HEADERS_DIR = PROJECT_ROOT / "build" / "ps5-headers"
+
+SCRIPTS_DIR = PROJECT_ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import setup_ps5_headers  # noqa: E402
+
+FOREIGN_FILES = frozenset(
+    {
+        "dkb.rc",
+        "darwin.c",
+        "linux.c",
+        "win32.c",
+        "prof_win.c",
+        "switch2_bluez.c",
+        "switch2_win.c",
+        "renhdrum_recomp_bridge.c",
+    }
+)
+
+HEADLESS_SKIP_FILES = frozenset(
+    {
+        "gfx_window.c",
+        "gfx_window_sdl.c",
+        "gfx_window_win.c",
+    }
+)
+
+
+def write_if_changed(path: Path, text: str) -> bool:
+    if path.is_file() and path.read_text(encoding="utf-8") == text:
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8", newline="\n")
+    return True
+
+
+def write_rsp(path: Path, args: list[str]) -> str:
+    lines = []
+    for arg in args:
+        escaped = arg.replace("\\", "/").replace('"', '\\"')
+        lines.append(f'"{escaped}"\n')
+    path.write_text("".join(lines), encoding="utf-8")
+    return f"@{path}"
+
+
+def resolve_ar() -> Path:
+    for candidate in (
+        TOOLS_DIR / "llvm-ar",
+        shutil.which("llvm-ar"),
+        shutil.which("ar"),
+    ):
+        if candidate:
+            p = Path(candidate)
+            if p.is_file():
+                return p
+    raise FileNotFoundError("Could not locate llvm-ar or ar in ps5-sdk/tools/bin or PATH")
+
+
+def ensure_staged_headers() -> Path:
+    if (STAGED_HEADERS_DIR / "vma" / "vk_mem_alloc.h").is_file() and (
+        STAGED_HEADERS_DIR / "zstd.h"
+    ).is_file():
+        return STAGED_HEADERS_DIR
+    return setup_ps5_headers.stage_ps5_headers(STAGED_HEADERS_DIR)
+
+
+def generate_headless_headers(inc_dir: Path) -> None:
+    romfs_cfg = (
+        "// Phase 1 PS5 headless RomFS placeholder; do not edit.\n"
+        "#pragma once\n"
+        "#define ROMFS_IMAGE_SIZE 0ull\n"
+        '#define ROMFS_IMAGE_SHA256 "0000000000000000000000000000000000000000000000000000000000000000"\n'
+        '#define ROMFS_INDEX_SHA256 "0000000000000000000000000000000000000000000000000000000000000000"\n'
+        "#define ROMFS_FILE_COUNT 0ull\n"
+    )
+    layout_h = (
+        "// Phase 1 PS5 headless module layout placeholder; do not edit.\n"
+        "#pragma once\n"
+        "#define MOD_MAIN_BASE 0x7000000000ull\n"
+        "#define MOD_MAIN_SIZE 0x100000ull\n"
+        "#define MOD_SDK_BASE 0x7000100000ull\n"
+        "#define MOD_SDK_SIZE 0x100000ull\n"
+        "#define MOD_COUNT 16\n"
+        "#define MOD_LIST(X) X(main, MAIN) X(sdk, SDK)\n"
+    )
+    write_if_changed(inc_dir / "romfs_config.h", romfs_cfg)
+    write_if_changed(inc_dir / "layout.h", layout_h)
+
+
+def is_skipped_upstream(src: Path, mode: str) -> tuple[bool, str]:
+    name = src.name
+    stem = src.stem
+    if stem.endswith("_probe") or stem.endswith("_probe_win"):
+        return True, "standalone probe"
+    if stem.endswith("_win") or stem.endswith("_sdl") or name in FOREIGN_FILES:
+        return True, "foreign OS/window/transport"
+    if mode == "headless":
+        if name.startswith("vk_") or name in HEADLESS_SKIP_FILES:
+            return True, "vulkan/window excluded in headless mode"
+    return False, ""
+
+
+def collect_sources(mode: str) -> tuple[list[tuple[Path, str]], list[dict[str, str]]]:
+    """Return ([(src_path, rel_label)], skipped_records) for *mode*."""
+    if not UPSTREAM_RUNTIME.is_dir():
+        raise FileNotFoundError(f"Missing upstream runtime directory: {UPSTREAM_RUNTIME}")
+
+    sources: list[tuple[Path, str]] = []
+    skipped: list[dict[str, str]] = []
+
+    patterns = ["*.c", "*.cpp", "platform/*.c"]
+    if mode == "vulkan":
+        patterns.extend(["ui/*.cpp", "third_party/imgui/*.cpp"])
+
+    upstream_candidates = sorted(
+        {p for pat in patterns for p in UPSTREAM_RUNTIME.glob(pat)},
+        key=lambda p: p.relative_to(UPSTREAM_RUNTIME).as_posix(),
+    )
+    for src in upstream_candidates:
+        rel = src.relative_to(UPSTREAM_RUNTIME).as_posix()
+        skip, reason = is_skipped_upstream(src, mode)
+        if skip:
+            skipped.append({"path": f"upstream/{rel}", "reason": reason})
+            continue
+        sources.append((src, f"upstream/{rel}"))
+
+    ps5_sources = [
+        PS5_DIR / "dkb_platform_ps5.c",
+        PS5_DIR / "dkb_mem_ps5.c",
+        PS5_DIR / "dkb_display_ps5.c",
+        PS5_DIR / "dkb_input_ps5.c",
+        PS5_DIR / "dkb_audio_ps5.c",
+    ]
+    if mode == "headless":
+        ps5_sources.append(PS5_DIR / "dkb_headless_stubs.c")
+
+    for src in ps5_sources:
+        if not src.is_file():
+            raise FileNotFoundError(f"Missing PS5 runtime source: {src}")
+        sources.append((src, f"ps5/{src.name}"))
+
+    return sources, skipped
+
+
+def parse_depfile(dep_path: Path) -> list[Path]:
+    if not dep_path.is_file():
+        return []
+    raw = dep_path.read_text(encoding="utf-8", errors="replace").replace("\\\n", " ")
+    if ":" not in raw:
+        return []
+    _, deps_part = raw.split(":", 1)
+    deps: list[Path] = []
+    for token in shlex.split(deps_part):
+        deps.append(Path(token))
+    return deps
+
+
+def needs_rebuild(src: Path, obj: Path, dep: Path, cmd_sig: str, sig_path: Path) -> bool:
+    if not obj.is_file() or not sig_path.is_file():
+        return True
+    if sig_path.read_text(encoding="utf-8") != cmd_sig:
+        return True
+    obj_mtime = obj.stat().st_mtime
+    if src.stat().st_mtime > obj_mtime:
+        return True
+    deps = parse_depfile(dep)
+    if not deps:
+        return True
+    for d in deps:
+        if not d.is_file() or d.stat().st_mtime > obj_mtime:
+            return True
+    return False
+
+
+def build_runtime(mode: str, jobs: int, force: bool = False) -> Path:
+    if mode != "headless":
+        raise NotImplementedError(f"--mode {mode} is reserved for Phase 2; only --mode headless is supported in Phase 1")
+
+    t0 = time.monotonic()
+    clang = TOOLS_DIR / "clang"
+    if not clang.is_file():
+        raise FileNotFoundError(f"Missing PS5 SDK clang: {clang}")
+    kit_json_path = KIT_DIR / "kit.json"
+    if not kit_json_path.is_file():
+        raise FileNotFoundError(f"Missing PS5 SDK kit.json: {kit_json_path}")
+
+    ar = resolve_ar()
+    staged_headers = ensure_staged_headers()
+
+    mode_dir = PROJECT_ROOT / "build" / mode
+    inc_dir = mode_dir / "include"
+    obj_dir = mode_dir / "obj"
+    archive_path = PROJECT_ROOT / "build" / f"libdkbrt_{mode}_ps5.a"
+    manifest_path = mode_dir / "runtime_manifest.json"
+
+    obj_dir.mkdir(parents=True, exist_ok=True)
+    generate_headless_headers(inc_dir)
+
+    kit_data = json.loads(kit_json_path.read_text(encoding="utf-8"))
+    place = lambda s: s.replace("{kit}", str(KIT_DIR))
+    target_flags = [place(f) for f in kit_data["target_flags"]]
+
+    common_flags = [
+        *target_flags,
+        "-march=znver2",
+        "-ffp-contract=off",
+        "-O2",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-fno-strict-aliasing",
+        "-DDKB_PS5=1",
+        "-isystem",
+        str(staged_headers),
+        "-isystem",
+        str(staged_headers / "vma"),
+        f"-I{PS5_DIR}",
+        f"-I{PS5_INCLUDE_DIR}",
+        f"-I{UPSTREAM_RUNTIME}",
+        f"-I{inc_dir}",
+    ]
+    cpp_extra_flags = [
+        "-std=c++20",
+        f"-I{UPSTREAM_RUNTIME / 'third_party' / 'eglantine'}",
+        "-fno-exceptions",
+    ]
+
+    sources, skipped = collect_sources(mode)
+    tasks: list[tuple[Path, str, Path, Path, Path, list[str], str]] = []
+    for src, label in sources:
+        rel_no_ext = label.replace("/", "__")
+        obj = obj_dir / f"{rel_no_ext}.o"
+        dep = obj_dir / f"{rel_no_ext}.d"
+        sig = obj_dir / f"{rel_no_ext}.sig"
+        flags = list(common_flags)
+        if src.suffix == ".cpp":
+            flags.extend(cpp_extra_flags)
+        cmd = [str(clang), *flags, "-MD", "-MF", str(dep), "-c", str(src), "-o", str(obj)]
+        cmd_sig = "\n".join(cmd)
+        tasks.append((src, label, obj, dep, sig, cmd, cmd_sig))
+
+    rebuilt = 0
+    failures: list[dict[str, str]] = []
+
+    def compile_one(item: tuple[Path, str, Path, Path, Path, list[str], str]) -> tuple[str, bool, str | None]:
+        src, label, obj, dep, sig, cmd, cmd_sig = item
+        if not force and not needs_rebuild(src, obj, dep, cmd_sig, sig):
+            return label, False, None
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            err = f"{res.stdout}\n{res.stderr}".strip()
+            return label, True, err
+        sig.write_text(cmd_sig, encoding="utf-8")
+        return label, True, None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+        for label, did_compile, err in pool.map(compile_one, tasks):
+            if err is not None:
+                failures.append({"file": label, "error": err})
+                print(f"[FAIL] {label}:\n{err}", file=sys.stderr)
+            elif did_compile:
+                rebuilt += 1
+
+    compiled_labels = [label for _, label, *_ in tasks]
+    manifest = {
+        "mode": mode,
+        "archive": str(archive_path.relative_to(PROJECT_ROOT)),
+        "compiled": compiled_labels,
+        "compiled_count": len(compiled_labels),
+        "rebuilt_count": rebuilt,
+        "skipped": skipped,
+        "skipped_count": len(skipped),
+        "failed": failures,
+        "failed_count": len(failures),
+    }
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    if failures:
+        raise SystemExit(f"Compilation failed for {len(failures)} file(s); see {manifest_path}")
+
+    obj_paths = [str(obj) for _, _, obj, *_ in tasks]
+    archive_path.unlink(missing_ok=True)
+    ar_res = subprocess.run(
+        [str(ar), "rcs", str(archive_path), *obj_paths],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if ar_res.returncode != 0:
+        raise SystemExit(f"{ar} failed (rc={ar_res.returncode}):\n{ar_res.stderr}")
+
+    dt = time.monotonic() - t0
+    size_mib = archive_path.stat().st_size / (1024 * 1024)
+    print(
+        f"[ok] {mode}: {len(tasks)} TUs ({rebuilt} compiled, {len(tasks) - rebuilt} cached), "
+        f"{archive_path.relative_to(PROJECT_ROOT)} ({size_mib:.2f} MiB) in {dt:.2f}s"
+    )
+    return archive_path
+
+
+def run_link_check(mode: str, archive_path: Path) -> None:
+    clang = TOOLS_DIR / "clang"
+    lld = TOOLS_DIR / "ld.lld"
+    nm = TOOLS_DIR / "llvm-nm"
+    kit_data = json.loads((KIT_DIR / "kit.json").read_text(encoding="utf-8"))
+    place = lambda s: s.replace("{kit}", str(KIT_DIR))
+    target_flags = [place(f) for f in kit_data["target_flags"]]
+
+    check_dir = PROJECT_ROOT / "build" / mode / "link_check"
+    check_dir.mkdir(parents=True, exist_ok=True)
+
+    modules_c = check_dir / "modules.c"
+    modules_text = """/* Generated dummy modules harness for --link-check; do not edit. */
+#include <stdint.h>
+#include "dispatch.h"
+#include "host.h"
+
+static void link_check_stub_fn(Cpu *c) { (void)c; }
+static const uint64_t link_check_fn_addrs[] = { 0x7000000000ull };
+static const GuestFn link_check_fn_ptrs[] = { link_check_stub_fn };
+
+const RtLayoutEntry rt_layout[] = {
+    {"main", 0x7000000000ull, 0x100000ull},
+};
+const int rt_layout_count = 1;
+
+int rt_linked_modules(RtModule *out, int max) {
+    if (max > 0) {
+        out[0] = (RtModule){"main", 0x7000000000ull, 0x100000ull, link_check_fn_addrs, link_check_fn_ptrs, 1};
+        return 1;
+    }
+    return 0;
+}
+
+const RtFileHash rt_exefs_sha256[] = {
+    {"main", "0000000000000000000000000000000000000000000000000000000000000000"},
+};
+const int rt_exefs_sha256_count = 1;
+
+const char rt_default_exefs[] = "/data/dkb-ps5/exefs";
+const char rt_default_romfs[] = "/data/dkb-ps5/romfs";
+const char rt_default_profile[] = "/data/dkb-ps5/profile";
+const int rt_game_version = 0;
+const char rt_game_target[] = "dkb100";
+const char rt_game_display[] = "1.0.0";
+const char rt_port_version[] = "0.1.0-ps5";
+"""
+    write_if_changed(modules_c, modules_text)
+
+    modules_o = check_dir / "modules.o"
+    staged_headers = ensure_staged_headers()
+    inc_dir = PROJECT_ROOT / "build" / mode / "include"
+    cc_cmd = [
+        str(clang),
+        *target_flags,
+        "-march=znver2",
+        "-ffp-contract=off",
+        "-O2",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-DDKB_PS5=1",
+        "-isystem",
+        str(staged_headers),
+        f"-I{PS5_DIR}",
+        f"-I{PS5_INCLUDE_DIR}",
+        f"-I{UPSTREAM_RUNTIME}",
+        f"-I{inc_dir}",
+        "-c",
+        str(modules_c),
+        "-o",
+        str(modules_o),
+    ]
+    cc_res = subprocess.run(cc_cmd, capture_output=True, text=True, check=False)
+    if cc_res.returncode != 0:
+        raise SystemExit(f"modules.c compile failed:\n{cc_res.stderr}")
+
+    lk = kit_data["link"]
+    sdk_lib = KIT_DIR / "sdk" / "target" / "lib"
+    stubs = [str(KIT_DIR / "lib" / "stubs" / n) for n in ("libSceAgc.so", "libSceAgcDriver.so")]
+    opus_objs = sorted(str(p) for p in (KIT_DIR / "obj").glob("opus_*.o"))
+    elf = check_dir / "link_check.elf"
+    link_map = check_dir / "link_check.map"
+
+    link_args = (
+        [
+            "-m",
+            "elf_x86_64",
+            "-pie",
+            "--eh-frame-hdr",
+            "-z",
+            "max-page-size=0x4000",
+            "-mllvm",
+            "-emulated-tls",
+            "-T",
+            str(PS5_DIR / "ps5-dkb.ld"),
+            "-L",
+            str(KIT_DIR / "link" / "native"),
+        ]
+        + [place(a) for a in lk["flags"]]
+        + [
+            "--version-script",
+            str(KIT_DIR / "link" / "native" / "app-symbols.map"),
+            "--exclude-libs=ALL",
+            "--gc-sections",
+            "-e",
+            "_start",
+            f"-Map={link_map}",
+            "-o",
+            str(elf),
+            str(KIT_DIR / "obj" / "app_crt.o"),
+            str(modules_o),
+            "--whole-archive",
+            str(archive_path),
+            "--no-whole-archive",
+            *opus_objs,
+            str(KIT_DIR / "lib" / "libzstd.a"),
+        ]
+        + stubs
+        + [place(a) for a in lk["inputs"]]
+        + ["--as-needed"]
+        + sorted(str(sdk_lib / f) for f in os.listdir(sdk_lib) if f.endswith(".so"))
+        + ["--hash-style=gnu"]
+    )
+    rsp_path = check_dir / "link.rsp"
+    link_res = subprocess.run(
+        [str(lld), write_rsp(rsp_path, link_args)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if link_res.returncode != 0:
+        print("ld.lld link failed:", file=sys.stderr)
+        if link_res.stdout:
+            print(link_res.stdout, file=sys.stderr)
+        if link_res.stderr:
+            print(link_res.stderr, file=sys.stderr)
+        raise SystemExit(link_res.returncode)
+
+    exported = set((KIT_DIR / "link" / "exported.txt").read_text(encoding="utf-8").split())
+    nm_res = subprocess.run(
+        [str(nm), "-D", "--undefined-only", str(elf)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    unresolved: list[str] = []
+    for line in nm_res.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == "U":
+            sym = parts[1].split("@")[0]
+            if sym not in exported:
+                unresolved.append(sym)
+    unresolved = sorted(set(unresolved))
+    if unresolved:
+        print("ERROR: unresolved U imports outside kit/link/exported.txt:", file=sys.stderr)
+        for s in unresolved:
+            print(f"  {s}", file=sys.stderr)
+        raise SystemExit(1)
+
+    print(f"[ok] link-check: {elf.relative_to(PROJECT_ROOT)} linked cleanly (0 unresolved U imports)")
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Cross-compile PS5 dkb-pc-recomp runtime archive.")
+    parser.add_argument(
+        "--mode",
+        choices=("headless", "vulkan"),
+        default="headless",
+        help="Runtime build mode (default: headless).",
+    )
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=max(1, os.cpu_count() or 4),
+        help="Parallel compile jobs (default: CPU count).",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Force recompiling all translation units.",
+    )
+    parser.add_argument(
+        "--link-check",
+        action="store_true",
+        help="Verify PS5 PIE test-link with ld.lld and check exported.txt.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    archive = build_runtime(args.mode, jobs=args.jobs, force=args.force)
+    if args.link_check:
+        run_link_check(args.mode, archive)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
