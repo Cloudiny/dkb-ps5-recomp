@@ -8,7 +8,9 @@
 #include "dkb_plat_ps5.h"
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <time.h>
+#include <unistd.h>
 #endif
 
 #include <stdatomic.h>
@@ -250,6 +252,50 @@ int dkb_watchdog_step(DkbWatchdogState *state, uint64_t frame_count, uint64_t no
 extern int32_t sceKernelUsleep(uint32_t microseconds);
 extern int32_t sceKernelClockGettime(clockid_t clock_id, struct timespec *tp);
 extern void rt_log(const char *fmt, ...) __attribute__((weak, format(printf, 1, 2)));
+extern void vk_present_capture(int on) __attribute__((weak));
+extern int vk_present_captured(const uint8_t **px, int *w, int *h, int *fmt) __attribute__((weak));
+extern void rt_write_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h) __attribute__((weak));
+
+static void dkb_watchdog_capture_snap(void) {
+    if (!vk_present_capture || !vk_present_captured || !rt_write_png) {
+        dkb_ps5_klog("[dkb-ps5][snap] capture API unavailable\n");
+        return;
+    }
+    vk_present_capture(1);
+    const uint8_t *src = NULL;
+    int w = 0, h = 0, fmt = 0;
+    int got = 0;
+    for (int tries = 0; tries < 25; ++tries) {
+        (void)sceKernelUsleep(20000u);
+        if (vk_present_captured(&src, &w, &h, &fmt) && src && w > 0 && h > 0) {
+            got = 1;
+            break;
+        }
+    }
+    if (!got) {
+        vk_present_capture(0);
+        dkb_ps5_klog("[dkb-ps5][snap] timed out waiting for captured frame\n");
+        return;
+    }
+    size_t n = (size_t)w * (size_t)h * 4u;
+    uint8_t *rgba = (uint8_t *)malloc(n);
+    if (rgba) {
+        /* VK_FORMAT_B8G8R8A8_UNORM = 44, VK_FORMAT_B8G8R8A8_SRGB = 50 */
+        int bgra = (fmt == 44 || fmt == 50);
+        for (size_t i = 0; i < n; i += 4u) {
+            rgba[i + 0u] = src[i + (bgra ? 2u : 0u)];
+            rgba[i + 1u] = src[i + 1u];
+            rgba[i + 2u] = src[i + (bgra ? 0u : 2u)];
+            rgba[i + 3u] = 255u;
+        }
+        rt_write_png(DKB_PS5_LOGS_DIR "/snap.png", rgba, (uint32_t)w, (uint32_t)h);
+        free(rgba);
+        char msg[160];
+        (void)snprintf(msg, sizeof(msg), "[dkb-ps5][snap] saved " DKB_PS5_LOGS_DIR "/snap.png (%dx%d fmt=%d)\n", w, h, fmt);
+        dkb_ps5_klog(msg);
+    }
+    vk_present_capture(0);
+}
 
 static pthread_mutex_t g_wd_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t g_wd_thread;
@@ -331,10 +377,19 @@ static void *dkb_watchdog_thread_main(void *arg) {
     dkb_watchdog_init(&wd);
 
     while (!atomic_load_explicit(&g_wd_stop, memory_order_acquire)) {
-        /* Poll every DKB_WATCHDOG_POLL_MS (2000 ms) in 100 ms slices for fast shutdown. */
+        /* Poll every DKB_WATCHDOG_POLL_MS (2000 ms) in 100 ms slices for fast shutdown & snapshots. */
         for (unsigned slice = 0u; slice < (DKB_WATCHDOG_POLL_MS / 100u); ++slice) {
             if (atomic_load_explicit(&g_wd_stop, memory_order_acquire)) {
                 return NULL;
+            }
+            if (access(DKB_PS5_DATA_ROOT "/snap.flag", F_OK) == 0) {
+                (void)unlink(DKB_PS5_DATA_ROOT "/snap.flag");
+                dkb_watchdog_capture_snap();
+            }
+            if (access(DKB_PS5_DATA_ROOT "/exit.flag", F_OK) == 0) {
+                (void)unlink(DKB_PS5_DATA_ROOT "/exit.flag");
+                dkb_ps5_klog("[dkb-ps5][watchdog] exit.flag detected; exiting cleanly\n");
+                _exit(0);
             }
             (void)sceKernelUsleep(100000u);
         }

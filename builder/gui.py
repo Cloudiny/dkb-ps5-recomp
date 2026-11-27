@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from builder import PROJECT_ROOT, TITLE_ID, __version__
+from builder.artwork import ArtworkOptions, generate_dkb_artwork
 from builder.cli import (
     collect_readiness,
     format_check_report,
@@ -40,7 +41,16 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "hz": "Refresh Rate (Hz):",
         "fg": "Frame Generation:",
         "prompts_layout": "Prompt Layout:",
-        "grp_ftp": "3. PS5 FTP Deployment (Protected: /data/dkb-ps5/saves/)",
+        "grp_art": "3. Custom PS5 Cover & Logo Artwork (Optional — Never Bundled)",
+        "cover_img": "Cover Image (PNG/JPG):",
+        "logo_img": "Logo Image (PNG):",
+        "art_fit": "Fit Mode:",
+        "art_zoom": "Cover Zoom:",
+        "art_pan_y": "Cover Pan Y:",
+        "logo_scale": "Logo Scale:",
+        "logo_off_y": "Logo Offset Y:",
+        "btn_artwork": "Apply Artwork",
+        "grp_ftp": "4. PS5 FTP Deployment (Protected: /data/dkb-ps5/saves/)",
         "host": "PS5 IP / Host:",
         "port": "FTP Port:",
         "dry_run": "Dry Run (no network)",
@@ -75,7 +85,16 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "hz": "Frecuencia (Hz):",
         "fg": "Generación de Cuadros:",
         "prompts_layout": "Disposición de Botones:",
-        "grp_ftp": "3. Despliegue FTP en PS5 (Protegido: /data/dkb-ps5/saves/)",
+        "grp_art": "3. Portada y Logo PS5 Personalizados (Opcional — Nunca Empaquetados)",
+        "cover_img": "Imagen de Portada (PNG/JPG):",
+        "logo_img": "Imagen de Logo (PNG):",
+        "art_fit": "Ajuste:",
+        "art_zoom": "Zoom Portada:",
+        "art_pan_y": "Desplazamiento Y:",
+        "logo_scale": "Escala Logo:",
+        "logo_off_y": "Posición Y Logo:",
+        "btn_artwork": "Aplicar Portada/Logo",
+        "grp_ftp": "4. Despliegue FTP en PS5 (Protegido: /data/dkb-ps5/saves/)",
         "host": "IP / Host de PS5:",
         "port": "Puerto FTP:",
         "dry_run": "Simulación Dry Run (sin red)",
@@ -120,14 +139,14 @@ QGroupBox::title {
     left: 12px;
     padding: 0 6px;
 }
-QLineEdit, QComboBox, QSpinBox, QPlainTextEdit {
+QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit {
     background-color: #0E1814;
     border: 1px solid #2D4F40;
     border-radius: 5px;
     padding: 5px 8px;
     color: #F4F0E0;
 }
-QLineEdit:focus, QComboBox:focus, QSpinBox:focus {
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {
     border-color: #2EE6A6;
 }
 QPushButton {
@@ -160,6 +179,7 @@ try:
         QApplication,
         QCheckBox,
         QComboBox,
+        QDoubleSpinBox,
         QFileDialog,
         QGridLayout,
         QGroupBox,
@@ -291,7 +311,69 @@ class PS5DkbBuilderWindow(QMainWindow):
         cfg_grid.addWidget(self.cmb_prompts_layout, 1, 3)
         root.addWidget(self.grp_cfg)
 
-        # 3. FTP group
+        # 3. Custom Cover & Logo Artwork group (user-supplied, never bundled)
+        self.grp_art = QGroupBox()
+        art_grid = QGridLayout(self.grp_art)
+        self.lbl_cover_img = QLabel()
+        self.txt_cover_img = QLineEdit()
+        self.btn_browse_cover = QPushButton()
+        self.btn_browse_cover.clicked.connect(self._browse_cover_img)
+
+        self.lbl_logo_img = QLabel()
+        self.txt_logo_img = QLineEdit()
+        self.btn_browse_logo = QPushButton()
+        self.btn_browse_logo.clicked.connect(self._browse_logo_img)
+
+        self.lbl_art_fit = QLabel()
+        self.cmb_art_fit = QComboBox()
+        self.cmb_art_fit.addItems(["cover", "contain"])
+
+        self.lbl_art_zoom = QLabel()
+        self.spn_art_zoom = QDoubleSpinBox()
+        self.spn_art_zoom.setRange(1.0, 2.5)
+        self.spn_art_zoom.setSingleStep(0.05)
+        self.spn_art_zoom.setValue(1.0)
+
+        self.lbl_art_pan_y = QLabel()
+        self.spn_art_pan_y = QDoubleSpinBox()
+        self.spn_art_pan_y.setRange(-0.5, 0.5)
+        self.spn_art_pan_y.setSingleStep(0.05)
+        self.spn_art_pan_y.setValue(0.0)
+
+        self.lbl_logo_scale = QLabel()
+        self.spn_logo_scale = QDoubleSpinBox()
+        self.spn_logo_scale.setRange(0.25, 1.0)
+        self.spn_logo_scale.setSingleStep(0.05)
+        self.spn_logo_scale.setValue(0.86)
+
+        self.lbl_logo_off_y = QLabel()
+        self.spn_logo_off_y = QDoubleSpinBox()
+        self.spn_logo_off_y.setRange(-0.5, 0.5)
+        self.spn_logo_off_y.setSingleStep(0.05)
+        self.spn_logo_off_y.setValue(0.30)
+
+        art_grid.addWidget(self.lbl_cover_img, 0, 0)
+        art_grid.addWidget(self.txt_cover_img, 0, 1, 1, 4)
+        art_grid.addWidget(self.btn_browse_cover, 0, 5)
+        art_grid.addWidget(self.lbl_logo_img, 1, 0)
+        art_grid.addWidget(self.txt_logo_img, 1, 1, 1, 4)
+        art_grid.addWidget(self.btn_browse_logo, 1, 5)
+        art_grid.addWidget(self.lbl_art_fit, 2, 0)
+        art_grid.addWidget(self.cmb_art_fit, 2, 1)
+        art_grid.addWidget(self.lbl_art_zoom, 2, 2)
+        art_grid.addWidget(self.spn_art_zoom, 2, 3)
+        art_grid.addWidget(self.lbl_art_pan_y, 2, 4)
+        art_grid.addWidget(self.spn_art_pan_y, 2, 5)
+        art_grid.addWidget(self.lbl_logo_scale, 3, 0)
+        art_grid.addWidget(self.spn_logo_scale, 3, 1)
+        art_grid.addWidget(self.lbl_logo_off_y, 3, 2)
+        art_grid.addWidget(self.spn_logo_off_y, 3, 3)
+        self.btn_artwork = QPushButton()
+        self.btn_artwork.clicked.connect(self._run_artwork)
+        art_grid.addWidget(self.btn_artwork, 3, 4, 1, 2)
+        root.addWidget(self.grp_art)
+
+        # 4. FTP group
         self.grp_ftp = QGroupBox()
         ftp_grid = QGridLayout(self.grp_ftp)
         self.lbl_host = QLabel()
@@ -365,6 +447,17 @@ class PS5DkbBuilderWindow(QMainWindow):
         self.lbl_hz.setText(t["hz"])
         self.lbl_fg.setText(t["fg"])
         self.lbl_prompts_layout.setText(t["prompts_layout"])
+        self.grp_art.setTitle(t["grp_art"])
+        self.lbl_cover_img.setText(t["cover_img"])
+        self.btn_browse_cover.setText(t["browse"])
+        self.lbl_logo_img.setText(t["logo_img"])
+        self.btn_browse_logo.setText(t["browse"])
+        self.lbl_art_fit.setText(t["art_fit"])
+        self.lbl_art_zoom.setText(t["art_zoom"])
+        self.lbl_art_pan_y.setText(t["art_pan_y"])
+        self.lbl_logo_scale.setText(t["logo_scale"])
+        self.lbl_logo_off_y.setText(t["logo_off_y"])
+        self.btn_artwork.setText(t["btn_artwork"])
         self.grp_ftp.setTitle(t["grp_ftp"])
         self.lbl_host.setText(t["host"])
         self.lbl_port.setText(t["port"])
@@ -382,7 +475,7 @@ class PS5DkbBuilderWindow(QMainWindow):
         self.txt_log.appendPlainText(text)
 
     def _set_busy(self, busy: bool) -> None:
-        for btn in (self.btn_check, self.btn_build, self.btn_prompts, self.btn_deploy):
+        for btn in (self.btn_check, self.btn_build, self.btn_prompts, self.btn_artwork, self.btn_deploy):
             btn.setEnabled(not busy)
 
     def _start_worker(self, task: Callable[[Callable[[str], None]], str]) -> None:
@@ -411,6 +504,53 @@ class PS5DkbBuilderWindow(QMainWindow):
         if chosen:
             self.txt_game_dir.setText(chosen)
 
+    def _browse_cover_img(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            UI_STRINGS[self._lang]["cover_img"],
+            "",
+            "Images (*.png *.jpg *.jpeg *.webp);;All Files (*)",
+        )
+        if chosen:
+            self.txt_cover_img.setText(chosen)
+
+    def _browse_logo_img(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            UI_STRINGS[self._lang]["logo_img"],
+            "",
+            "Images (*.png *.webp);;All Files (*)",
+        )
+        if chosen:
+            self.txt_logo_img.setText(chosen)
+
+    def _current_artwork_options(self) -> ArtworkOptions | None:
+        cover_txt = self.txt_cover_img.text().strip()
+        logo_txt = self.txt_logo_img.text().strip()
+        if not cover_txt and not logo_txt:
+            return None
+        return ArtworkOptions(
+            cover_image=Path(cover_txt) if cover_txt else None,
+            logo_image=Path(logo_txt) if logo_txt else None,
+            fit_mode=self.cmb_art_fit.currentText(),
+            cover_zoom=float(self.spn_art_zoom.value()),
+            cover_offset_y=float(self.spn_art_pan_y.value()),
+            logo_scale=float(self.spn_logo_scale.value()),
+            logo_offset_y=float(self.spn_logo_off_y.value()),
+        )
+
+    def _run_artwork(self) -> None:
+        title_dir = Path(self.txt_title_dir.text().strip() or str(DEFAULT_TITLE_DIR))
+        opts = self._current_artwork_options()
+
+        def _task(log: Callable[[str], None]) -> str:
+            out_dir = title_dir / "sce_sys"
+            written = generate_dkb_artwork(out_dir, options=opts)
+            log(f"Generated PS5 artwork in {out_dir}: {', '.join(sorted(written.keys()))}")
+            return str(out_dir)
+
+        self._start_worker(_task)
+
     def _run_check(self) -> None:
         lang = self._lang
 
@@ -436,6 +576,7 @@ class PS5DkbBuilderWindow(QMainWindow):
         fg = self.cmb_fg.currentText()
         inc_prompts = self.chk_prompts.isChecked()
         prompts_layout = self.cmb_prompts_layout.currentText()
+        artwork_opts = self._current_artwork_options()
 
         def _task(log: Callable[[str], None]) -> str:
             log(f"Building {TITLE_ID} ({res} @ {hz}Hz, frame_gen={fg})...")
@@ -447,6 +588,7 @@ class PS5DkbBuilderWindow(QMainWindow):
                 frame_gen=fg,
                 include_prompts=inc_prompts,
                 prompts_layout=prompts_layout,
+                artwork_options=artwork_opts,
             )
             return str(eboot)
 

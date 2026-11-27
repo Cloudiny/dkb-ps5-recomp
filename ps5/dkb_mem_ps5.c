@@ -126,7 +126,18 @@ static DkbL2Table *g_pt_l1[DKB_L1_SLOTS];
 static DkbReservedRange g_ranges[DKB_MAX_RANGES];
 static volatile int g_range_count = 0;
 static pthread_mutex_t g_vm_mu = PTHREAD_MUTEX_INITIALIZER;
+static volatile uint32_t g_vm_owner_tid = 0u;
 static volatile int g_demand_commit = 1;
+
+static inline void vm_lock(void) {
+    pthread_mutex_lock(&g_vm_mu);
+    __atomic_store_n(&g_vm_owner_tid, plat_thread_id(), __ATOMIC_RELEASE);
+}
+
+static inline void vm_unlock(void) {
+    __atomic_store_n(&g_vm_owner_tid, 0u, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_vm_mu);
+}
 
 static int (*volatile g_fault_hook)(uint64_t addr) = NULL;
 static void (*volatile g_crash_hook)(const PlatCrash *c) = NULL;
@@ -279,21 +290,52 @@ static int ensure_unit_backed_locked(uint64_t unit_addr, DkbPageBlock *blk) {
     if (rc != 0) {
         return 0;
     }
+    /* Zero physical DMEM via a private temporary mapping BEFORE publishing at the
+     * shared guest VA `unit_addr`. Mapping RW at `unit_addr` before memset(0) lets
+     * concurrent guest threads observe unzeroed DMEM or have their live writes wiped. */
+    void *tmp = NULL;
+    rc = sceKernelMapDirectMemory(
+        &tmp, (size_t)DKB_UNIT_64K,
+        PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE,
+        0, phys, (size_t)DKB_UNIT_64K
+    );
+    if (rc != 0 || tmp == NULL) {
+        (void)sceKernelReleaseDirectMemory(phys, (size_t)DKB_UNIT_64K);
+        return 0;
+    }
+    memset(tmp, 0, (size_t)DKB_UNIT_64K);
+    (void)sceKernelMunmap(tmp, (size_t)DKB_UNIT_64K);
+
+    /* Compute uniform 16 KiB protection for this 64 KiB unit; if mixed, map PROT_NONE
+     * and let sync_hw_prot_locked() apply exact per-16 KiB protections. */
+    uint32_t hp0 = unit_idx << 2;
+    int prot0 = hw_prot_for_16k_locked(blk, hp0);
+    int uniform = 1;
+    for (uint32_t k = 1u; k < 4u; ++k) {
+        if (hw_prot_for_16k_locked(blk, hp0 + k) != prot0) {
+            uniform = 0;
+            break;
+        }
+    }
+    int map_prot = uniform ? prot0 : 0;
+
     void *va = (void *)(uintptr_t)unit_addr;
     rc = sceKernelMapDirectMemory(
-        &va, (size_t)DKB_UNIT_64K, DKB_HW_PROT_RW, PS5_KERNEL_MAP_FIXED,
+        &va, (size_t)DKB_UNIT_64K, map_prot, PS5_KERNEL_MAP_FIXED,
         phys, (size_t)DKB_UNIT_64K
     );
     if (rc != 0 || (uint64_t)(uintptr_t)va != unit_addr) {
         (void)sceKernelReleaseDirectMemory(phys, (size_t)DKB_UNIT_64K);
         return 0;
     }
-    memset(va, 0, (size_t)DKB_UNIT_64K);
     blk->dmem_off[unit_idx] = phys;
+    if (!uniform) {
+        sync_hw_prot_locked(unit_addr, unit_addr + DKB_UNIT_64K);
+    }
     return 1;
 }
 
-static int commit_range_locked(uint64_t addr, uint64_t n) {
+static int commit_range_locked(uint64_t addr, uint64_t n, int eager_back) {
     if (n == 0) {
         return 1;
     }
@@ -310,22 +352,80 @@ static int commit_range_locked(uint64_t addr, uint64_t n) {
 
     uint64_t u_cur = align_down_u64(p_lo, DKB_UNIT_64K);
     uint64_t u_end = align_up_u64(p_hi, DKB_UNIT_64K);
-    for (uint64_t u = u_cur; u < u_end; u += DKB_UNIT_64K) {
-        DkbPageBlock *blk = pt_get_block_locked(u, 1);
-        if (!blk || !ensure_unit_backed_locked(u, blk)) {
-            return 0;
+    if (eager_back) {
+        for (uint64_t u = u_cur; u < u_end; u += DKB_UNIT_64K) {
+            DkbPageBlock *blk = pt_get_block_locked(u, 1);
+            if (!blk || !ensure_unit_backed_locked(u, blk)) {
+                return 0;
+            }
         }
     }
 
     for (uint64_t p = p_lo; p < p_hi; p += DKB_PG_4K) {
-        DkbPageBlock *blk = pt_get_block_locked(p, 0);
-        if (blk) {
-            uint32_t sub = (uint32_t)((p >> 12) & (DKB_SUBPAGES_PER_BLOCK - 1u));
-            blk->state[sub] = DKB_ST_RW;
+        DkbPageBlock *blk = pt_get_block_locked(p, 1);
+        if (!blk) {
+            return 0;
         }
+        uint32_t sub = (uint32_t)((p >> 12) & (DKB_SUBPAGES_PER_BLOCK - 1u));
+        blk->state[sub] = DKB_ST_RW;
     }
 
     sync_hw_prot_locked(u_cur, u_end);
+    return 1;
+}
+
+int dkb_ps5_mem_back_range(uint64_t addr, uint64_t n, int require_rw) {
+    if (n == 0 || addr >= DKB_PS5_GUEST_VA_LIMIT) {
+        return 1;
+    }
+    if (addr + n < addr) {
+        return 0;
+    }
+    vm_lock();
+    DkbReservedRange *r = find_range_locked(addr);
+    if (!r) {
+        vm_unlock();
+        return 1;
+    }
+    uint64_t lim = addr + n;
+    if (lim > r->base + r->size) {
+        vm_unlock();
+        return 0;
+    }
+
+    uint64_t p_lo = align_down_u64(addr, DKB_PG_4K);
+    uint64_t p_hi = align_up_u64(lim, DKB_PG_4K);
+    for (uint64_t p = p_lo; p < p_hi; p += DKB_PG_4K) {
+        DkbPageBlock *blk = pt_get_block_locked(p, 0);
+        uint8_t st = blk ? blk->state[(p >> 12) & (DKB_SUBPAGES_PER_BLOCK - 1u)] : DKB_ST_RESERVED;
+        if (require_rw ? (st != DKB_ST_RW) : (st < DKB_ST_READ)) {
+            vm_unlock();
+            return 0;
+        }
+    }
+
+    uint64_t u_lo = align_down_u64(p_lo, DKB_UNIT_64K);
+    uint64_t u_hi = align_up_u64(p_hi, DKB_UNIT_64K);
+    int backed_any = 0;
+    for (uint64_t u = u_lo; u < u_hi; u += DKB_UNIT_64K) {
+        DkbPageBlock *blk = pt_get_block_locked(u, 1);
+        uint32_t unit_idx = (uint32_t)((u >> 16) & (DKB_UNITS_PER_BLOCK - 1u));
+        if (!blk) {
+            vm_unlock();
+            return 0;
+        }
+        if (blk->dmem_off[unit_idx] < 0) {
+            if (!ensure_unit_backed_locked(u, blk)) {
+                vm_unlock();
+                return 0;
+            }
+            backed_any = 1;
+        }
+    }
+    if (backed_any) {
+        sync_hw_prot_locked(u_lo, u_hi);
+    }
+    vm_unlock();
     return 1;
 }
 
@@ -354,38 +454,58 @@ static void ps5_fault_signal_handler(int sig, siginfo_t *si, void *uctx) {
     uintptr_t rip = uc ? (uintptr_t)uc->uc_mcontext.mc_rip : 0u;
 
     if (sig == SIGSEGV && fault_addr != 0) {
-        int (*fhook)(uint64_t) = __atomic_load_n(&g_fault_hook, __ATOMIC_ACQUIRE);
-        if (fhook && (mc_err & 2ULL) != 0ULL && fhook(fault_addr)) {
-            return;
+        static _Thread_local uint64_t tl_last_addr = 0;
+        static _Thread_local uintptr_t tl_last_rip = 0;
+        static _Thread_local uint32_t tl_repeat_count = 0;
+        if (fault_addr == tl_last_addr && rip == tl_last_rip) {
+            ++tl_repeat_count;
+        } else {
+            tl_last_addr = fault_addr;
+            tl_last_rip = rip;
+            tl_repeat_count = 0;
         }
 
-        if (__atomic_load_n(&g_demand_commit, __ATOMIC_ACQUIRE) &&
-            fault_addr < DKB_PS5_GUEST_VA_LIMIT) {
-            if (pthread_mutex_trylock(&g_vm_mu) == 0) {
+        if (tl_repeat_count < 4u) {
+            /* 1) Lazy demand-commit MUST run BEFORE g_fault_hook (thaw_fault):
+             *    thaw_fault checks plat_mem_state() == PLAT_PROT_RW and returns 1
+             *    for watched ranges (stack/heap/alias), which would skip backing! */
+            if (__atomic_load_n(&g_demand_commit, __ATOMIC_ACQUIRE) &&
+                fault_addr < DKB_PS5_GUEST_VA_LIMIT &&
+                __atomic_load_n(&g_vm_owner_tid, __ATOMIC_ACQUIRE) != plat_thread_id()) {
+                vm_lock();
                 int handled = 0;
                 DkbReservedRange *r = find_range_locked(fault_addr);
                 if (r != NULL) {
                     DkbPageBlock *blk = pt_get_block_locked(fault_addr, 0);
                     uint32_t sub = (uint32_t)((fault_addr >> 12) & (DKB_SUBPAGES_PER_BLOCK - 1u));
                     uint8_t st = blk ? blk->state[sub] : DKB_ST_RESERVED;
-                    if (st == DKB_ST_RESERVED) {
+                    int is_write = ((mc_err & 2ULL) != 0ULL);
+                    int permitted = (st == DKB_ST_RW) || (!is_write && st == DKB_ST_READ);
+                    if (blk && permitted) {
                         uint64_t u_addr = align_down_u64(fault_addr, DKB_UNIT_64K);
-                        uint64_t u_size = DKB_UNIT_64K;
-                        if (u_addr < r->base) {
-                            u_addr = r->base;
-                        }
-                        if (u_addr + u_size > r->base + r->size) {
-                            u_size = r->base + r->size - u_addr;
-                        }
-                        if (u_size > 0 && commit_range_locked(u_addr, u_size)) {
+                        uint32_t unit_idx = (uint32_t)((u_addr >> 16) & (DKB_UNITS_PER_BLOCK - 1u));
+                        if (blk->dmem_off[unit_idx] < 0) {
+                            if (ensure_unit_backed_locked(u_addr, blk)) {
+                                sync_hw_prot_locked(u_addr, u_addr + DKB_UNIT_64K);
+                                handled = 1;
+                            }
+                        } else if (tl_repeat_count == 0u) {
+                            /* Another thread may have just backed it while we waited. */
+                            sync_hw_prot_locked(u_addr, u_addr + DKB_UNIT_64K);
                             handled = 1;
                         }
                     }
                 }
-                pthread_mutex_unlock(&g_vm_mu);
+                vm_unlock();
                 if (handled) {
                     return;
                 }
+            }
+
+            /* 2) Write-watch / freeze thaw hook on already-backed pages. */
+            int (*fhook)(uint64_t) = __atomic_load_n(&g_fault_hook, __ATOMIC_ACQUIRE);
+            if (fhook && (mc_err & 2ULL) != 0ULL && fhook(fault_addr)) {
+                return;
             }
         }
     }
@@ -425,7 +545,7 @@ static void ps5_fault_signal_handler(int sig, siginfo_t *si, void *uctx) {
         "[dkb-ps5] FATAL signal=%d addr=0x%llx rip=0x%llx err=0x%llx\n",
         sig, (unsigned long long)fault_addr, (unsigned long long)rip, (unsigned long long)mc_err
     );
-    (void)sceKernelDebugOutText(0, msg);
+    dkb_ps5_klog_signal_safe(msg);
     _exit(128 + sig);
 }
 
@@ -444,6 +564,7 @@ static void install_fault_handlers(void) {
     (void)sigaction(SIGBUS, &sa, NULL);
     (void)sigaction(SIGILL, &sa, NULL);
     (void)sigaction(SIGFPE, &sa, NULL);
+    (void)sigaction(SIGABRT, &sa, NULL);
 }
 
 int plat_mem_reserve(uint64_t addr, uint64_t n, int watch) {
@@ -457,10 +578,10 @@ int plat_mem_reserve(uint64_t addr, uint64_t n, int watch) {
     }
     uint64_t aligned_size = aligned_end - aligned_addr;
 
-    pthread_mutex_lock(&g_vm_mu);
+    vm_lock();
     int cur_n = __atomic_load_n(&g_range_count, __ATOMIC_RELAXED);
     if (cur_n >= DKB_MAX_RANGES || range_overlaps_locked(aligned_addr, aligned_size)) {
-        pthread_mutex_unlock(&g_vm_mu);
+        vm_unlock();
         return 0;
     }
 
@@ -470,7 +591,7 @@ int plat_mem_reserve(uint64_t addr, uint64_t n, int watch) {
         if (rc == 0 && va != NULL) {
             (void)sceKernelMunmap(va, (size_t)aligned_size);
         }
-        pthread_mutex_unlock(&g_vm_mu);
+        vm_unlock();
         return 0;
     }
 
@@ -478,7 +599,7 @@ int plat_mem_reserve(uint64_t addr, uint64_t n, int watch) {
     g_ranges[cur_n].size = aligned_size;
     g_ranges[cur_n].watch = watch ? 1 : 0;
     __atomic_store_n(&g_range_count, cur_n + 1, __ATOMIC_RELEASE);
-    pthread_mutex_unlock(&g_vm_mu);
+    vm_unlock();
 
     install_fault_handlers();
     return 1;
@@ -512,7 +633,7 @@ int plat_mem_reserve_in(uint64_t lo, uint64_t hi, uint64_t n, uint64_t align, in
     for (uint64_t a = start; a <= hi - n;) {
         /* Skip already-reserved ranges quickly without kernel round trips. */
         uint64_t skip_to = 0;
-        pthread_mutex_lock(&g_vm_mu);
+        vm_lock();
         int cnt = __atomic_load_n(&g_range_count, __ATOMIC_ACQUIRE);
         uint64_t cand_end = align_up_u64(a + n, DKB_UNIT_64K);
         for (int i = 0; i < cnt; ++i) {
@@ -522,7 +643,7 @@ int plat_mem_reserve_in(uint64_t lo, uint64_t hi, uint64_t n, uint64_t align, in
                 skip_to = r1;
             }
         }
-        pthread_mutex_unlock(&g_vm_mu);
+        vm_unlock();
 
         if (skip_to > a) {
             uint64_t next = align_up_u64(skip_to, align);
@@ -572,9 +693,10 @@ void *plat_mem_alloc(size_t n) {
 }
 
 int plat_mem_commit(uint64_t addr, size_t n) {
-    pthread_mutex_lock(&g_vm_mu);
-    int ok = commit_range_locked(addr, (uint64_t)n);
-    pthread_mutex_unlock(&g_vm_mu);
+    int eager = (__atomic_load_n(&g_demand_commit, __ATOMIC_ACQUIRE) == 0);
+    vm_lock();
+    int ok = commit_range_locked(addr, (uint64_t)n, eager);
+    vm_unlock();
     return ok;
 }
 
@@ -595,10 +717,10 @@ int plat_mem_decommit(uint64_t addr, uint64_t n) {
     if (addr + n < addr || addr + n > DKB_PS5_GUEST_VA_LIMIT) {
         return 0;
     }
-    pthread_mutex_lock(&g_vm_mu);
+    vm_lock();
     DkbReservedRange *r = find_range_locked(addr);
     if (!r || addr + n > r->base + r->size) {
-        pthread_mutex_unlock(&g_vm_mu);
+        vm_unlock();
         return 0;
     }
 
@@ -650,7 +772,7 @@ int plat_mem_decommit(uint64_t addr, uint64_t n) {
         }
     }
 
-    pthread_mutex_unlock(&g_vm_mu);
+    vm_unlock();
     return 1;
 }
 
@@ -665,10 +787,10 @@ int plat_mem_protect(uint64_t addr, uint64_t n, int prot) {
         st = DKB_ST_RW;
     }
 
-    pthread_mutex_lock(&g_vm_mu);
+    vm_lock();
     DkbReservedRange *r = find_range_locked(addr);
     if (!r || addr + n < addr || addr + n > r->base + r->size) {
-        pthread_mutex_unlock(&g_vm_mu);
+        vm_unlock();
         /* Outside our reserved guest ranges (e.g. plat_mem_alloc): apply hardware mprotect directly. */
         uint64_t hw0 = align_down_u64(addr, DKB_PG_16K);
         uint64_t hw1 = align_up_u64(addr + n, DKB_PG_16K);
@@ -679,13 +801,14 @@ int plat_mem_protect(uint64_t addr, uint64_t n, int prot) {
 
     uint64_t p_lo = align_down_u64(addr, DKB_PG_4K);
     uint64_t p_hi = align_up_u64(addr + n, DKB_PG_4K);
+    int eager = (__atomic_load_n(&g_demand_commit, __ATOMIC_ACQUIRE) == 0);
     int backed_new_unit = 0;
 
     for (uint64_t p = p_lo; p < p_hi; p += DKB_PG_4K) {
         DkbPageBlock *blk = pt_get_block_locked(p, st >= DKB_ST_READ ? 1 : 0);
         if (!blk) {
             if (st >= DKB_ST_READ) {
-                pthread_mutex_unlock(&g_vm_mu);
+                vm_unlock();
                 return 0;
             }
             continue;
@@ -695,15 +818,17 @@ int plat_mem_protect(uint64_t addr, uint64_t n, int prot) {
             if (st < DKB_ST_READ) {
                 continue;
             }
-            uint64_t u_addr = align_down_u64(p, DKB_UNIT_64K);
-            uint32_t unit_idx = (uint32_t)((u_addr >> 16) & (DKB_UNITS_PER_BLOCK - 1u));
-            int was_unbacked = (blk->dmem_off[unit_idx] < 0);
-            if (!ensure_unit_backed_locked(u_addr, blk)) {
-                pthread_mutex_unlock(&g_vm_mu);
-                return 0;
-            }
-            if (was_unbacked) {
-                backed_new_unit = 1;
+            if (eager) {
+                uint64_t u_addr = align_down_u64(p, DKB_UNIT_64K);
+                uint32_t unit_idx = (uint32_t)((u_addr >> 16) & (DKB_UNITS_PER_BLOCK - 1u));
+                int was_unbacked = (blk->dmem_off[unit_idx] < 0);
+                if (!ensure_unit_backed_locked(u_addr, blk)) {
+                    vm_unlock();
+                    return 0;
+                }
+                if (was_unbacked) {
+                    backed_new_unit = 1;
+                }
             }
         }
         blk->state[sub] = st;
@@ -714,7 +839,7 @@ int plat_mem_protect(uint64_t addr, uint64_t n, int prot) {
     } else {
         sync_hw_prot_locked(p_lo, p_hi);
     }
-    pthread_mutex_unlock(&g_vm_mu);
+    vm_unlock();
     return 1;
 }
 
@@ -740,7 +865,7 @@ int plat_mem_state(uint64_t addr, uint64_t limit, uint64_t *end) {
     }
     uint64_t lim = (limit < DKB_PS5_GUEST_VA_LIMIT) ? limit : DKB_PS5_GUEST_VA_LIMIT;
 
-    pthread_mutex_lock(&g_vm_mu);
+    vm_lock();
     DkbReservedRange *r = find_range_locked(addr);
     if (!r) {
         uint64_t next_start = lim;
@@ -750,7 +875,7 @@ int plat_mem_state(uint64_t addr, uint64_t limit, uint64_t *end) {
                 next_start = g_ranges[i].base;
             }
         }
-        pthread_mutex_unlock(&g_vm_mu);
+        vm_unlock();
         if (end) {
             *end = next_start;
         }
@@ -783,7 +908,7 @@ int plat_mem_state(uint64_t addr, uint64_t limit, uint64_t *end) {
         cur += DKB_PG_4K;
     }
 
-    pthread_mutex_unlock(&g_vm_mu);
+    vm_unlock();
     if (end) {
         *end = (cur < lim) ? cur : lim;
     }
@@ -908,6 +1033,31 @@ int plat_mem_read(uint64_t addr, void *out, size_t n) {
     }
     if (!out || !plat_mem_readable(addr, (uint64_t)n)) {
         return 0;
+    }
+    if (addr < DKB_PS5_GUEST_VA_LIMIT) {
+        uint8_t *dst = (uint8_t *)out;
+        uint64_t cur = addr;
+        uint64_t lim = addr + (uint64_t)n;
+        vm_lock();
+        DkbReservedRange *r = find_range_locked(cur);
+        if (r && lim <= r->base + r->size) {
+            while (cur < lim) {
+                uint64_t u_next = align_down_u64(cur, DKB_UNIT_64K) + DKB_UNIT_64K;
+                uint64_t chunk = (u_next < lim ? u_next : lim) - cur;
+                DkbPageBlock *blk = pt_get_block_locked(cur, 0);
+                uint32_t unit_idx = (uint32_t)((cur >> 16) & (DKB_UNITS_PER_BLOCK - 1u));
+                if (!blk || blk->dmem_off[unit_idx] < 0) {
+                    memset(dst, 0, (size_t)chunk);
+                } else {
+                    memcpy(dst, (const void *)(uintptr_t)cur, (size_t)chunk);
+                }
+                dst += chunk;
+                cur += chunk;
+            }
+            vm_unlock();
+            return 1;
+        }
+        vm_unlock();
     }
     memcpy(out, (const void *)(uintptr_t)addr, n);
     return 1;

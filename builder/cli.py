@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from builder import PROJECT_ROOT, REMOTE_DATA_ROOT, REMOTE_TITLE_ROOT, TITLE_ID, __version__
-from builder.artwork import generate_dkb_artwork
+from builder.artwork import ArtworkOptions, generate_dkb_artwork
 from builder.ftp_deploy import (
     DEFAULT_PROMPTS_DIR,
     DEFAULT_SHADER_CACHE_DIR,
@@ -351,6 +351,7 @@ def run_build_pipeline(
     prompts_layout: str = "western",
     prompts_dir: Path | None = None,
     jobs: int | None = None,
+    artwork_options: ArtworkOptions | None = None,
 ) -> Path:
     """Invoke build_dkb_ps5.py --mode vulkan, gen_ps5_dkb_ini.py, artwork, and optional prompts."""
     resolved_prompts_dir = (
@@ -390,7 +391,7 @@ def run_build_pipeline(
     ]
     subprocess.run(ini_cmd, cwd=sub_cwd, env=env, check=True)
 
-    generate_dkb_artwork(title_dir / "sce_sys")
+    generate_dkb_artwork(title_dir / "sce_sys", options=artwork_options)
 
     if include_prompts:
         prompts_cmd = [
@@ -452,6 +453,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--hz", type=int, choices=(60, 120), default=60)
     parser.add_argument("--frame-gen", choices=("off", "fsr3"), default="off")
     parser.add_argument("--jobs", type=int, default=None, help="Parallel compile jobs for --build.")
+    parser.add_argument("--cover-image", type=Path, default=None, help="Optional user-supplied cover image (PNG/JPG/WEBP).")
+    parser.add_argument("--logo-image", type=Path, default=None, help="Optional user-supplied transparent logo image (PNG/WEBP).")
+    parser.add_argument("--artwork-fit", choices=("cover", "contain"), default="cover", help="Cover fit mode (cover|contain).")
+    parser.add_argument("--cover-zoom", type=float, default=1.0, help="Cover zoom multiplier (1.0..2.5).")
+    parser.add_argument("--cover-offset-x", type=float, default=0.0, help="Cover horizontal pan (-0.5..0.5).")
+    parser.add_argument("--cover-offset-y", type=float, default=0.0, help="Cover vertical pan (-0.5..0.5).")
+    parser.add_argument("--logo-scale", type=float, default=0.86, help="Logo width fraction on icon0.png (0.25..1.0).")
+    parser.add_argument("--logo-offset-x", type=float, default=0.0, help="Logo horizontal offset (-0.5..0.5).")
+    parser.add_argument("--logo-offset-y", type=float, default=0.30, help="Logo vertical offset (-0.5..0.5).")
+    parser.add_argument("--generate-artwork", action="store_true", help="Generate/update sce_sys/{icon0,pic0,pic1}.png without rebuilding eboot.")
     return parser
 
 
@@ -468,7 +479,26 @@ def main(argv: list[str] | None = None) -> int:
     )
     shaders_dir = args.shaders_dir if args.shaders_dir is not None else default_shaders_dir()
 
+    artwork_opts: ArtworkOptions | None = None
+    if args.cover_image is not None or args.logo_image is not None:
+        artwork_opts = ArtworkOptions(
+            cover_image=args.cover_image,
+            logo_image=args.logo_image,
+            fit_mode=args.artwork_fit,
+            cover_zoom=args.cover_zoom,
+            cover_offset_x=args.cover_offset_x,
+            cover_offset_y=args.cover_offset_y,
+            logo_scale=args.logo_scale,
+            logo_offset_x=args.logo_offset_x,
+            logo_offset_y=args.logo_offset_y,
+        )
+
     ran_action = False
+    if args.generate_artwork:
+        ran_action = True
+        written = generate_dkb_artwork(title_dir / "sce_sys", options=artwork_opts)
+        print(f"Artwork written to {title_dir / 'sce_sys'}: {', '.join(sorted(written.keys()))}")
+
     if args.check:
         ran_action = True
         report, rc = format_check_report(collect_readiness(), lang=args.lang)
@@ -508,6 +538,7 @@ def main(argv: list[str] | None = None) -> int:
             prompts_layout=args.prompts_layout,
             prompts_dir=prompts_dir,
             jobs=args.jobs,
+            artwork_options=artwork_opts,
         )
         print(f"{t['build_done']} {eboot}")
 

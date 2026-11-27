@@ -10,12 +10,14 @@
 #include <ps5platform/klog.h>
 #include <ps5platform/libc.h>
 
+#include <arpa/inet.h>
 #include <cpuid.h>
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <netinet/in.h>
 #include <pthread.h>
 #include <pthread_np.h>
 #include <sched.h>
@@ -26,7 +28,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/umtx.h>
 #include <time.h>
@@ -57,7 +61,7 @@ static void ps5_open_log_file_once(void) {
     if (g_log_fd < 0) {
         (void)mkdir(DKB_PS5_DATA_ROOT, 0777);
         (void)mkdir(DKB_PS5_LOGS_DIR, 0777);
-        g_log_fd = open(DKB_PS5_LOG_PATH, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
+        g_log_fd = open(DKB_PS5_KLOG_PATH, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
     }
     pthread_mutex_unlock(&g_log_mu);
 }
@@ -75,6 +79,22 @@ void dkb_ps5_klog(const char *msg) {
         (void)w;
     }
     pthread_mutex_unlock(&g_log_mu);
+}
+
+void dkb_ps5_klog_signal_safe(const char *msg) {
+    if (!msg || !*msg) {
+        return;
+    }
+    (void)sceKernelDebugOutText(0, msg);
+    int fd = __atomic_load_n(&g_log_fd, __ATOMIC_RELAXED);
+    if (fd >= 0) {
+        size_t len = 0;
+        while (msg[len] != '\0') {
+            ++len;
+        }
+        ssize_t w = write(fd, msg, len);
+        (void)w;
+    }
 }
 
 /* ---- TSC clock scaling & CPU topology ---- */
@@ -281,6 +301,11 @@ void dkb_ps5_init_platform(void) {
         if (ap_env && strcmp(ap_env, "1") == 0) {
             __atomic_store_n(&g_async_preempt, 1, __ATOMIC_RELEASE);
         }
+
+        /* PS5 RADV NAVI21 supports VK_EXT_external_memory_host zero-copy UMA import
+         * (UMA_ZERO_COPY_OK). Default DKB_SHADOW=0 unless explicitly overridden to avoid
+         * duplicating CPU-visible pools and copying tens of GiB/s in vk_mem_shadow_sync(). */
+        (void)setenv("DKB_SHADOW", "0", 0);
 
         uint64_t now = plat_now_ns();
         __atomic_store_n(&g_start_ns, now ? now : 1ULL, __ATOMIC_RELEASE);
@@ -1078,6 +1103,9 @@ void plat_cond_broadcast(PlatCond *c) {
 
 /* ---- Process & wall clocks ---- */
 _Noreturn void plat_exit(int code) {
+    char msg[64];
+    snprintf(msg, sizeof(msg), "[dkb-ps5] plat_exit(code=%d)\n", code);
+    dkb_ps5_klog_signal_safe(msg);
     fflush(stdout);
     fflush(stderr);
     _exit(code);
@@ -1589,6 +1617,11 @@ int64_t plat_file_pread(PlatFile *f, void *buf, uint32_t n, uint64_t off) {
     if (!f || f->fd < 0) {
         return -1;
     }
+    if (n > 0 && (uintptr_t)buf < DKB_PS5_GUEST_VA_LIMIT) {
+        if (!dkb_ps5_mem_back_range((uint64_t)(uintptr_t)buf, (uint64_t)n, 1)) {
+            return -2;
+        }
+    }
     ssize_t k;
     do {
         k = pread(f->fd, buf, (size_t)n, (off_t)off);
@@ -1662,7 +1695,10 @@ int plat_fs_kind(const char *path) {
     normalize_path(path, norm, sizeof(norm));
     struct stat st;
     if (lstat(norm, &st) != 0) {
-        return PLAT_FS_MISSING;
+        /* PS5 libkernel may reject lstat() in sandboxed contexts; fall back to stat(). */
+        if (stat(norm, &st) != 0) {
+            return PLAT_FS_MISSING;
+        }
     }
     if (S_ISLNK(st.st_mode)) return PLAT_FS_LINK;
     if (S_ISDIR(st.st_mode)) return PLAT_FS_DIR;
@@ -1786,7 +1822,7 @@ int plat_fs_list(const char *dir, int (*cb)(const char *name, int kind, uint64_t
             continue;
         }
         struct stat st;
-        if (lstat(full, &st) != 0) {
+        if (lstat(full, &st) != 0 && stat(full, &st) != 0) {
             continue;
         }
         int kind = S_ISLNK(st.st_mode) ? PLAT_FS_LINK
@@ -1856,6 +1892,11 @@ PlatFile *plat_fs_create(const char *path, int *err) {
 int64_t plat_file_pwrite(PlatFile *f, const void *buf, uint32_t n, uint64_t off) {
     if (!f || f->fd < 0) {
         return -1;
+    }
+    if (n > 0 && (uintptr_t)buf < DKB_PS5_GUEST_VA_LIMIT) {
+        if (!dkb_ps5_mem_back_range((uint64_t)(uintptr_t)buf, (uint64_t)n, 0)) {
+            return -1;
+        }
     }
     ssize_t k;
     do {
@@ -2010,12 +2051,12 @@ int plat_os_version(char *out, size_t cap) {
 }
 
 int plat_stderr_path(char *out, size_t cap) {
-    if (!out || cap == 0) {
-        return 0;
-    }
-    ps5_open_log_file_once();
-    int n = snprintf(out, cap, "%s", DKB_PS5_LOG_PATH);
-    return (n > 0 && (size_t)n < cap) ? 1 : 0;
+    /* On PS5 stderr is piped to klog, not redirected to a regular file.
+     * Returning 0 lets runtime/main.c:log_open() create and rotate
+     * /data/dkb-ps5/logs/dkb.log for all rt_log/rt_fatal/crash_handler output. */
+    (void)out;
+    (void)cap;
+    return 0;
 }
 
 /* ---- Desktop stubs ---- */
@@ -2093,12 +2134,173 @@ void plat_gpu_load(PlatLoad *l, float *load_pct, float *vram_used_mb) {
     if (vram_used_mb) *vram_used_mb = -1.0f;
 }
 
-/* ---- Child processes (forbidden on PS5; shaders are pre-translated offline) ---- */
+/* ---- Child processes (offline: unsupported; dev bring-up: optional tcp:// remote xlate bridge) ---- */
 struct PlatChild {
-    int unused;
+    int fd;
+    char *req_buf;
+    size_t req_len;
+    size_t req_cap;
+    char *resp_buf;
+    size_t resp_len;
+    size_t resp_pos;
 };
 
+static int xlate_send_all(int fd, const void *buf, size_t n) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t sent = 0;
+    while (sent < n) {
+        ssize_t w = send(fd, p + sent, n - sent, 0);
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR) continue;
+            return 0;
+        }
+        sent += (size_t)w;
+    }
+    return 1;
+}
+
+static int xlate_recv_all(int fd, void *buf, size_t n) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = recv(fd, p + got, n - got, 0);
+        if (r <= 0) {
+            if (r < 0 && errno == EINTR) continue;
+            return 0;
+        }
+        got += (size_t)r;
+    }
+    return 1;
+}
+
+static int xlate_extract_json_str(const char *json, const char *field, char *out, size_t cap) {
+    char pat[64];
+    int plen = snprintf(pat, sizeof(pat), "\"%s\":\"", field);
+    if (plen <= 0 || (size_t)plen >= sizeof(pat)) return 0;
+    const char *p = strstr(json, pat);
+    if (!p) return 0;
+    p += plen;
+    size_t oi = 0;
+    while (*p && *p != '"' && oi + 1u < cap) {
+        if (*p == '\\' && p[1]) {
+            ++p;
+        }
+        out[oi++] = *p++;
+    }
+    out[oi] = '\0';
+    return (*p == '"') ? 1 : 0;
+}
+
+static uint8_t *xlate_read_file(const char *path, size_t *out_len) {
+    *out_len = 0;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 0 || st.st_size > (64LL << 20)) {
+        (void)close(fd);
+        return NULL;
+    }
+    size_t sz = (size_t)st.st_size;
+    uint8_t *buf = (uint8_t *)malloc(sz ? sz : 1u);
+    if (!buf) {
+        (void)close(fd);
+        return NULL;
+    }
+    size_t off = 0;
+    while (off < sz) {
+        ssize_t r = read(fd, buf + off, sz - off);
+        if (r <= 0) {
+            if (r < 0 && errno == EINTR) continue;
+            free(buf);
+            (void)close(fd);
+            return NULL;
+        }
+        off += (size_t)r;
+    }
+    (void)close(fd);
+    *out_len = sz;
+    return buf;
+}
+
+static int xlate_write_file(const char *path, const void *data, size_t n) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+    if (fd < 0) return 0;
+    int ok = write_all_fd(fd, data, n);
+    (void)close(fd);
+    return ok;
+}
+
 PlatChild *plat_child_start(const char *exe, const char *arg, uint32_t *err) {
+    if (exe && *exe) {
+        int fd = open(exe, O_RDONLY);
+        if (fd >= 0) {
+            char spec[128];
+            ssize_t n = read(fd, spec, sizeof(spec) - 1u);
+            (void)close(fd);
+            if (n > 6) {
+                spec[n] = '\0';
+                while (n > 0 && (spec[n - 1] == '\n' || spec[n - 1] == '\r' || spec[n - 1] == ' ')) {
+                    spec[--n] = '\0';
+                }
+                if (strncmp(spec, "tcp://", 6) == 0) {
+                    const char *hp = spec + 6;
+                    const char *colon = strchr(hp, ':');
+                    if (colon && colon > hp) {
+                        char host[64];
+                        size_t hlen = (size_t)(colon - hp);
+                        if (hlen < sizeof(host)) {
+                            memcpy(host, hp, hlen);
+                            host[hlen] = '\0';
+                            int port = atoi(colon + 1);
+                            struct sockaddr_in sa;
+                            memset(&sa, 0, sizeof(sa));
+                            sa.sin_len = (uint8_t)sizeof(sa);
+                            sa.sin_family = AF_INET;
+                            sa.sin_port = htons((uint16_t)port);
+                            if (port > 0 && port < 65536 && inet_pton(AF_INET, host, &sa.sin_addr) == 1) {
+                                int s = socket(AF_INET, SOCK_STREAM, 0);
+                                if (s >= 0) {
+                                    struct timeval tv;
+                                    tv.tv_sec = 3;
+                                    tv.tv_usec = 0;
+                                    (void)setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                                    (void)setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+                                    if (connect(s, (const struct sockaddr *)&sa, sizeof(sa)) == 0) {
+                                        tv.tv_sec = 15;
+                                        (void)setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                                        PlatChild *c = (PlatChild *)calloc(1, sizeof(*c));
+                                        if (c) {
+                                            c->fd = s;
+                                            char msg[192];
+                                            snprintf(msg, sizeof(msg),
+                                                     "[dkb-ps5][xlate] connected remote translator %s:%d\n",
+                                                     host, port);
+                                            dkb_ps5_klog(msg);
+                                            return c;
+                                        }
+                                    } else {
+                                        int ce = errno;
+                                        char emsg[192];
+                                        snprintf(emsg, sizeof(emsg),
+                                                 "[dkb-ps5][xlate] connect(%s:%d) failed errno=%d\n",
+                                                 host, port, ce);
+                                        dkb_ps5_klog(emsg);
+                                    }
+                                    (void)close(s);
+                                } else {
+                                    int se = errno;
+                                    char emsg[160];
+                                    snprintf(emsg, sizeof(emsg),
+                                             "[dkb-ps5][xlate] socket() failed errno=%d\n", se);
+                                    dkb_ps5_klog(emsg);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     char msg[256];
     snprintf(
         msg, sizeof(msg),
@@ -2113,19 +2315,134 @@ PlatChild *plat_child_start(const char *exe, const char *arg, uint32_t *err) {
 }
 
 void plat_child_stop(PlatChild *c) {
+    if (!c) return;
+    if (c->fd >= 0) {
+        (void)close(c->fd);
+    }
+    free(c->req_buf);
+    free(c->resp_buf);
     free(c);
 }
 
 int plat_child_write(PlatChild *c, const void *data, size_t n) {
-    (void)c;
-    (void)data;
-    (void)n;
-    return 0;
+    if (!c || c->fd < 0 || (!data && n > 0)) {
+        return 0;
+    }
+    if (n == 0) {
+        return 1;
+    }
+    if (c->req_len + n + 1u > c->req_cap) {
+        size_t ncap = c->req_cap ? c->req_cap * 2u : 4096u;
+        while (ncap < c->req_len + n + 1u) {
+            ncap *= 2u;
+        }
+        char *nb = (char *)realloc(c->req_buf, ncap);
+        if (!nb) return 0;
+        c->req_buf = nb;
+        c->req_cap = ncap;
+    }
+    memcpy(c->req_buf + c->req_len, data, n);
+    c->req_len += n;
+    c->req_buf[c->req_len] = '\0';
+
+    if (!memchr(data, '\n', n)) {
+        return 1;
+    }
+    /* Strip trailing newline(s) for framing. */
+    size_t line_len = c->req_len;
+    while (line_len > 0 && (c->req_buf[line_len - 1u] == '\n' || c->req_buf[line_len - 1u] == '\r')) {
+        --line_len;
+    }
+    c->req_buf[line_len] = '\0';
+
+    char key[128] = {0}, code_path[PLAT_PATH_MAX] = {0}, out_dir[PLAT_PATH_MAX] = {0};
+    if (!xlate_extract_json_str(c->req_buf, "key", key, sizeof(key)) ||
+        !xlate_extract_json_str(c->req_buf, "code", code_path, sizeof(code_path)) ||
+        !xlate_extract_json_str(c->req_buf, "out", out_dir, sizeof(out_dir))) {
+        c->req_len = 0;
+        return 0;
+    }
+
+    size_t code_len = 0;
+    uint8_t *code_buf = xlate_read_file(code_path, &code_len);
+    if (!code_buf) {
+        c->req_len = 0;
+        return 0;
+    }
+
+    uint32_t hdr[2];
+    hdr[0] = (uint32_t)line_len;
+    hdr[1] = (uint32_t)code_len;
+    int ok = xlate_send_all(c->fd, hdr, sizeof(hdr)) &&
+             xlate_send_all(c->fd, c->req_buf, line_len) &&
+             (code_len == 0 || xlate_send_all(c->fd, code_buf, code_len));
+    free(code_buf);
+    c->req_len = 0;
+    if (!ok) {
+        return 0;
+    }
+
+    uint32_t rhdr[3] = {0, 0, 0};
+    if (!xlate_recv_all(c->fd, rhdr, sizeof(rhdr))) {
+        return 0;
+    }
+    uint32_t reply_len = rhdr[0];
+    uint32_t spv_len = rhdr[1];
+    uint32_t res_len = rhdr[2];
+    if (reply_len > (1u << 20) || spv_len > (32u << 20) || res_len > (8u << 20)) {
+        return 0;
+    }
+
+    char *reply = (char *)malloc((size_t)reply_len + 2u);
+    uint8_t *spv = spv_len ? (uint8_t *)malloc(spv_len) : NULL;
+    uint8_t *res = res_len ? (uint8_t *)malloc(res_len) : NULL;
+    if (!reply || (spv_len && !spv) || (res_len && !res)) {
+        free(reply);
+        free(spv);
+        free(res);
+        return 0;
+    }
+
+    ok = (reply_len == 0 || xlate_recv_all(c->fd, reply, reply_len)) &&
+         (spv_len == 0 || xlate_recv_all(c->fd, spv, spv_len)) &&
+         (res_len == 0 || xlate_recv_all(c->fd, res, res_len));
+    if (!ok) {
+        free(reply);
+        free(spv);
+        free(res);
+        return 0;
+    }
+
+    if (spv_len > 0 && res_len > 0) {
+        char spv_path[PLAT_PATH_MAX + 96];
+        char res_path[PLAT_PATH_MAX + 96];
+        snprintf(spv_path, sizeof(spv_path), "%s/%s.spv", out_dir, key);
+        snprintf(res_path, sizeof(res_path), "%s/%s.res.json", out_dir, key);
+        (void)xlate_write_file(spv_path, spv, spv_len);
+        (void)xlate_write_file(res_path, res, res_len);
+    }
+    free(spv);
+    free(res);
+
+    reply[reply_len] = '\n';
+    reply[reply_len + 1u] = '\0';
+    free(c->resp_buf);
+    c->resp_buf = reply;
+    c->resp_len = (size_t)reply_len + 1u;
+    c->resp_pos = 0;
+    return 1;
 }
 
 long plat_child_read(PlatChild *c, void *buf, size_t cap) {
-    (void)c;
-    (void)buf;
-    (void)cap;
-    return -1L;
+    if (!c || !buf || cap == 0) {
+        return -1L;
+    }
+    if (!c->resp_buf || c->resp_pos >= c->resp_len) {
+        return 0L;
+    }
+    size_t avail = c->resp_len - c->resp_pos;
+    size_t take = (avail < cap) ? avail : cap;
+    memcpy(buf, c->resp_buf + c->resp_pos, take);
+    c->resp_pos += take;
+    return (long)take;
 }
