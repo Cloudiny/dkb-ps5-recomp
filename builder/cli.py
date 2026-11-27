@@ -29,7 +29,36 @@ SDK_DIR = PROJECT_ROOT / "third_party" / "ps5-sdk"
 HEADERS_DIR = PROJECT_ROOT / "build" / "ps5-headers"
 CAPS_PATH = PROJECT_ROOT / "docs" / "ps5_vk_caps.json"
 RUNTIME_ARCHIVE = PROJECT_ROOT / "build" / "libdkbrt_ps5.a"
+XLATE_BIN = PROJECT_ROOT / "build" / "xlate" / "dkb_xlate"
 VULKAN_EBOOT = PROJECT_ROOT / "out" / f"{TITLE_ID}-vulkan" / "eboot.bin"
+
+
+def resolve_sdk_dir() -> Path:
+    """Resolve PS5 SDK directory via DKB_PS5_SDK_SRC, bundled path, or cwd in AppImage mode."""
+    env_sdk = os.environ.get("DKB_PS5_SDK_SRC", "").strip()
+    if env_sdk:
+        return Path(env_sdk).expanduser()
+    if SDK_DIR.exists():
+        return SDK_DIR
+    if os.environ.get("DKB_APPIMAGE_ROOT", "").strip():
+        cwd_sdk = Path.cwd() / "third_party" / "ps5-sdk"
+        if cwd_sdk.exists():
+            return cwd_sdk
+    return SDK_DIR
+
+
+def resolve_upstream_root() -> Path:
+    """Resolve upstream dkb-pc-recomp via DKB_UPSTREAM_SRC, sibling path, or cwd in AppImage mode."""
+    env_upstream = os.environ.get("DKB_UPSTREAM_SRC", "").strip()
+    if env_upstream:
+        return Path(env_upstream).expanduser()
+    if UPSTREAM_ROOT.exists():
+        return UPSTREAM_ROOT
+    if os.environ.get("DKB_APPIMAGE_ROOT", "").strip():
+        cwd_upstream = Path.cwd().parent / "dkb-pc-recomp"
+        if cwd_upstream.exists():
+            return cwd_upstream
+    return UPSTREAM_ROOT
 
 MESSAGES: dict[str, dict[str, str]] = {
     "en": {
@@ -39,11 +68,13 @@ MESSAGES: dict[str, dict[str, str]] = {
         "upstream": "Upstream dkb-pc-recomp",
         "caps": "Locked Vulkan caps (docs/ps5_vk_caps.json)",
         "runtime": "Static PS5 runtime (build/libdkbrt_ps5.a)",
+        "xlate": "Shader translator (build/xlate/dkb_xlate)",
         "eboot": "Signed FSELF (out/PPSA99200-vulkan/eboot.bin)",
         "dotnet": ".NET SDK (shader translator)",
         "pyqt6": "PyQt6 (desktop GUI)",
         "ready": "READY",
         "missing": "MISSING",
+        "external": "EXTERNAL",
         "built": "BUILT",
         "not_built": "NOT BUILT",
         "available": "AVAILABLE",
@@ -60,11 +91,13 @@ MESSAGES: dict[str, dict[str, str]] = {
         "upstream": "Repositorio base dkb-pc-recomp",
         "caps": "Capacidades Vulkan bloqueadas (docs/ps5_vk_caps.json)",
         "runtime": "Runtime estático PS5 (build/libdkbrt_ps5.a)",
+        "xlate": "Traductor de shaders (build/xlate/dkb_xlate)",
         "eboot": "FSELF firmado (out/PPSA99200-vulkan/eboot.bin)",
         "dotnet": ".NET SDK (traductor de shaders)",
         "pyqt6": "PyQt6 (interfaz gráfica)",
         "ready": "LISTO",
         "missing": "FALTANTE",
+        "external": "EXTERNO",
         "built": "COMPILADO",
         "not_built": "NO COMPILADO",
         "available": "DISPONIBLE",
@@ -79,18 +112,22 @@ MESSAGES: dict[str, dict[str, str]] = {
 
 def collect_readiness() -> dict[str, Any]:
     """Probe local PS5 toolchain, isolated headers, upstream repo, and built artifacts."""
-    kit_json = SDK_DIR / "kit" / "kit.json"
-    clang_bin = SDK_DIR / "tools" / "bin" / "clang"
-    lld_bin = SDK_DIR / "tools" / "bin" / "ld.lld"
-    native_tool = SDK_DIR / "tools" / "bin" / "ps5-native-tool"
+    appimage_mode = bool(os.environ.get("DKB_APPIMAGE_ROOT", "").strip())
+    sdk_dir = resolve_sdk_dir()
+    upstream_root = resolve_upstream_root()
+
+    kit_json = sdk_dir / "kit" / "kit.json"
+    clang_bin = sdk_dir / "tools" / "bin" / "clang"
+    lld_bin = sdk_dir / "tools" / "bin" / "ld.lld"
+    native_tool = sdk_dir / "tools" / "bin" / "ps5-native-tool"
     sdk_ok = all(p.is_file() for p in (kit_json, clang_bin, lld_bin, native_tool))
 
     vma_hdr = HEADERS_DIR / "vma" / "vk_mem_alloc.h"
     zstd_hdr = HEADERS_DIR / "zstd.h"
     headers_ok = vma_hdr.is_file() and zstd_hdr.is_file()
 
-    upstream_rt = UPSTREAM_ROOT / "runtime"
-    upstream_prompts = UPSTREAM_ROOT / "tools" / "dkb_ps_prompts.py"
+    upstream_rt = upstream_root / "runtime"
+    upstream_prompts = upstream_root / "tools" / "dkb_ps_prompts.py"
     upstream_ok = upstream_rt.is_dir() and upstream_prompts.is_file()
 
     caps_ok = CAPS_PATH.is_file()
@@ -108,6 +145,9 @@ def collect_readiness() -> dict[str, Any]:
     runtime_ok = RUNTIME_ARCHIVE.is_file()
     runtime_size = RUNTIME_ARCHIVE.stat().st_size if runtime_ok else 0
 
+    xlate_ok = XLATE_BIN.is_file()
+    xlate_size = XLATE_BIN.stat().st_size if xlate_ok else 0
+
     eboot_ok = VULKAN_EBOOT.is_file()
     eboot_size = VULKAN_EBOOT.stat().st_size if eboot_ok else 0
 
@@ -121,13 +161,18 @@ def collect_readiness() -> dict[str, Any]:
     pyqt6_ok = importlib.util.find_spec("PyQt6") is not None
 
     return {
+        "appimage_mode": appimage_mode,
+        "sdk_dir": str(sdk_dir),
         "sdk_ok": sdk_ok,
         "headers_ok": headers_ok,
+        "upstream_root": str(upstream_root),
         "upstream_ok": upstream_ok,
         "caps_ok": caps_ok,
         "caps_summary": caps_summary,
         "runtime_ok": runtime_ok,
         "runtime_size": runtime_size,
+        "xlate_ok": xlate_ok,
+        "xlate_size": xlate_size,
         "eboot_ok": eboot_ok,
         "eboot_size": eboot_size,
         "dotnet_ok": bool(dotnet_version),
@@ -139,6 +184,7 @@ def collect_readiness() -> dict[str, Any]:
 def format_check_report(info: dict[str, Any], lang: str = "en") -> tuple[str, int]:
     """Format bilingual readiness report and return ``(text, exit_code)``."""
     t = MESSAGES.get(lang, MESSAGES["en"])
+    appimage_mode = bool(info.get("appimage_mode", False))
     lines = [t["check_header"], "=" * len(t["check_header"])]
 
     def _row(label: str, ok: bool, ok_txt: str, fail_txt: str, detail: str = "") -> None:
@@ -146,9 +192,16 @@ def format_check_report(info: dict[str, Any], lang: str = "en") -> tuple[str, in
         suffix = f" — {detail}" if detail else ""
         lines.append(f"  {tag:<14} {label}{suffix}")
 
-    _row(t["sdk"], info["sdk_ok"], t["ready"], t["missing"], str(SDK_DIR))
+    ext_fail_txt = t["external"] if appimage_mode else t["missing"]
+    _row(t["sdk"], info["sdk_ok"], t["ready"], ext_fail_txt, info.get("sdk_dir", str(SDK_DIR)))
     _row(t["headers"], info["headers_ok"], t["ready"], t["missing"], str(HEADERS_DIR))
-    _row(t["upstream"], info["upstream_ok"], t["ready"], t["missing"], str(UPSTREAM_ROOT))
+    _row(
+        t["upstream"],
+        info["upstream_ok"],
+        t["ready"],
+        ext_fail_txt,
+        info.get("upstream_root", str(UPSTREAM_ROOT)),
+    )
     _row(t["caps"], info["caps_ok"], t["ready"], t["missing"], info["caps_summary"])
     _row(
         t["runtime"],
@@ -159,6 +212,17 @@ def format_check_report(info: dict[str, Any], lang: str = "en") -> tuple[str, in
         if info["runtime_ok"]
         else str(RUNTIME_ARCHIVE),
     )
+    if appimage_mode or info.get("xlate_ok"):
+        xlate_size = int(info.get("xlate_size", 0))
+        _row(
+            t["xlate"],
+            bool(info.get("xlate_ok")),
+            t["built"],
+            t["not_built"],
+            f"{xlate_size:,} B ({xlate_size / (1024 * 1024):.2f} MiB)"
+            if info.get("xlate_ok")
+            else str(XLATE_BIN),
+        )
     _row(
         t["eboot"],
         info["eboot_ok"],
@@ -177,7 +241,11 @@ def format_check_report(info: dict[str, Any], lang: str = "en") -> tuple[str, in
     )
     _row(t["pyqt6"], info["pyqt6_ok"], t["available"], t["missing"])
 
-    core_ok = info["sdk_ok"] and info["headers_ok"] and info["upstream_ok"] and info["caps_ok"]
+    if appimage_mode:
+        headers_required = HEADERS_DIR.exists()
+        core_ok = bool(info["caps_ok"]) and (bool(info["headers_ok"]) if headers_required else True)
+    else:
+        core_ok = info["sdk_ok"] and info["headers_ok"] and info["upstream_ok"] and info["caps_ok"]
     return "\n".join(lines), (0 if core_ok else 1)
 
 

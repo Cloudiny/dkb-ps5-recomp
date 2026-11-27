@@ -42,35 +42,42 @@
 | **Fase 1 / Phase 1** | Plataforma PS5 + memoria DMEM/FMEM + arranque headless | `phase-1-verified` | `build/libdkbrt_headless_ps5.a`, `out/PPSA99200-headless/eboot.bin` |
 | **Fase 2 / Phase 2** | Shaders RADV `NAVI21`, `VK_KHR_display`, `dkb.ini`, ASTC→BC1/BC3, FSR 3.1 | `phase-2-verified` | `effective_ps5_xlate_id`, `dkb_vk_dispatch.c`, `dkb_display_ps5.c` |
 | **Fase 3 / Phase 3** | DualSense 1P/2P + SixAxis, Audio `240↔256`, VP9, FG/FSR4, `PS5DkbBuilder` | `phase-3-verified` | `127` TUs (`build/libdkbrt_ps5.a` `9.89 MiB`), `out/PPSA99200-vulkan/eboot.bin` (`224.22 MiB`, `integrity: valid`, `0` unresolved `U`), `builder/` |
+| **Fase 4 / Phase 4** | Traductor NativeAOT `dkb_xlate`, prompts PS, AppImage Linux x86_64 | `phase-4-verified` | `build/xlate/dkb_xlate` (`3.39 MiB`, `.NET 10.0.114`), `out/PS5DkbBuilder-v0.1.0-linux-x64.AppImage` (`6.99 MiB`, `0` game files) |
 
 ---
 
-## `PS5DkbBuilder` — Uso Rápido / Quickstart (Fases 0–3)
+## `PS5DkbBuilder` — Uso Rápido / Quickstart (Fases 0–4)
 
 1. **Verificar higiene de nombres y suite completa / Run naming hygiene & full test suite:**
    ```bash
    pytest -v
    ```
-2. **Verificar entorno, SDK y artefactos con `PS5DkbBuilder` / Check readiness:**
+2. **Construir y verificar el AppImage autónomo en Linux / Build & verify standalone Linux AppImage:**
+   ```bash
+   python3 scripts/make_appimage.py
+   ./out/PS5DkbBuilder-v0.1.0-linux-x64.AppImage --appimage-extract-and-run --check
+   ./out/PS5DkbBuilder-v0.1.0-linux-x64.AppImage --appimage-extract-and-run --show-layout
+   ```
+3. **Verificar entorno, SDK y artefactos con `PS5DkbBuilder` / Check readiness:**
    ```bash
    python3 -m builder.cli --check --lang en
    python3 -m builder.cli --check --lang es
    python3 -m builder.cli --show-layout
    ```
-3. **Compilar paquete completo PS5 + `dkb.ini` + arte + prompts / Build full PS5 package:**
+4. **Compilar paquete completo PS5 + `dkb.ini` + arte + prompts / Build full PS5 package:**
    ```bash
    python3 -m builder.cli --build --game-dir /path/to/dkb-dump --res 1920x1080 --hz 60 --frame-gen off --include-prompts
    ```
-4. **Desplegar por FTP seguro (sin tocar `/data/dkb-ps5/saves/`, `param.json` al final) / Safe FTP deploy:**
+5. **Desplegar por FTP seguro (sin tocar `/data/dkb-ps5/saves/`, `param.json` al final) / Safe FTP deploy:**
    ```bash
    python3 -m builder.cli --deploy-ftp <PS5_IP> --port 2121 --dry-run
    python3 -m builder.cli --deploy-ftp <PS5_IP> --port 2121 --include-prompts
    ```
-5. **Interfaz gráfica bilingüe ES/EN (PyQt6) / Launch bilingual ES/EN GUI:**
+6. **Interfaz gráfica bilingüe ES/EN (PyQt6) / Launch bilingual ES/EN GUI:**
    ```bash
    python3 -m builder.gui --lang es
    ```
-6. **Herramientas base de Fase 0 / Phase 0 setup & smoke tools:**
+7. **Herramientas base de Fase 0 / Phase 0 setup & smoke tools:**
    ```bash
    python3 scripts/setup_ps5_sdk.py --sdk-src /path/to/ps5-sdk
    python3 scripts/audit_dkb_port.py
@@ -87,3 +94,4 @@
 - [Fase 1 — Plataforma y Arranque Headless](docs/phases/PHASE_1_PLATFORM_HEADLESS.md)
 - [Fase 2 — Shaders y Primer Frame RADV](docs/phases/PHASE_2_SHADERS_RADV_FRAME.md)
 - [Fase 3 — DualSense, FG y Empaquetado](docs/phases/PHASE_3_DUALSENSE_FG_BUILDER.md)
+- [Fase 4 — Empaquetado de Producción (AppImage y Despliegue)](docs/phases/PHASE_4_PRODUCTION_PACKAGING.md)
