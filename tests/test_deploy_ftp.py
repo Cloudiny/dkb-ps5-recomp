@@ -13,6 +13,8 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from deploy_ftp import (  # noqa: E402
     ALLOWED_REMOTE_PREFIXES,
+    PLANNED_REMOTE_DIRS,
+    DkbFtpDeployer,
     assert_safe_remote,
     deploy_phase0_smoke,
     main,
@@ -218,3 +220,116 @@ def test_deploy_dry_run_and_missing_artifacts(tmp_path: Path, capsys: pytest.Cap
             dry_run=True,
             ftp_factory=_forbid_network,
         )
+
+
+def test_deploy_redeploy_over_existing_dirs_and_files(tmp_path: Path) -> None:
+    title_dir = _stage_mock_title(tmp_path, include_icon=True)
+    fake = _FakeFTP()
+
+    # Pre-populate all directories and existing files to simulate a re-deploy.
+    for d in PLANNED_REMOTE_DIRS:
+        fake.dirs.add(d)
+    fake.files["/data/homebrew/PPSA99200/eboot.bin"] = b"OLD_EBOOT"
+    fake.files["/data/homebrew/PPSA99200/sce_sys/param.json"] = b"OLD_PARAM"
+
+    uploaded = deploy_phase0_smoke(
+        host="192.168.1.50",
+        port=2121,
+        title_dir=title_dir,
+        dry_run=False,
+        ftp_factory=lambda: fake,
+    )
+    assert len(uploaded) == 4
+    assert fake.files["/data/homebrew/PPSA99200/eboot.bin"] == b"FSELF_EBOOT"
+    assert fake.files["/data/homebrew/PPSA99200/sce_sys/param.json"] == b'{"titleId": "PPSA99200"}'
+
+    # mkd raised error_perm for existing dirs and fell back to cwd.
+    cwd_targets = [cmd[1] for cmd in fake.commands if cmd[0] == "cwd"]
+    for d in PLANNED_REMOTE_DIRS:
+        assert d in cwd_targets
+
+    # delete_quiet deleted existing files prior to STOR.
+    delete_targets = [cmd[1] for cmd in fake.commands if cmd[0] == "delete"]
+    assert "/data/homebrew/PPSA99200/eboot.bin" in delete_targets
+    assert "/data/homebrew/PPSA99200/sce_sys/param.json" in delete_targets
+
+
+def test_delete_quiet_tolerates_226_reply_and_reraises_other_replies() -> None:
+    class _QuirkyDeleteFTP(_FakeFTP):
+        def __init__(self, reply_msg: str) -> None:
+            super().__init__()
+            self._reply_msg = reply_msg
+
+        def delete(self, filename: str) -> str:
+            self.commands.append(("delete", filename))
+            raise ftplib.error_reply(self._reply_msg)
+
+    fake_226 = _QuirkyDeleteFTP("226 File deleted")
+    with DkbFtpDeployer("192.168.1.50", ftp_factory=lambda: fake_226) as deployer:
+        deployer.delete_quiet("/data/homebrew/PPSA99200/eboot.bin")
+
+    fake_500 = _QuirkyDeleteFTP("500 Syntax error")
+    with DkbFtpDeployer("192.168.1.50", ftp_factory=lambda: fake_500) as deployer:
+        with pytest.raises(ftplib.error_reply, match="500 Syntax error"):
+            deployer.delete_quiet("/data/homebrew/PPSA99200/eboot.bin")
+
+
+def test_deploy_chmod_777_on_every_created_directory(tmp_path: Path) -> None:
+    title_dir = _stage_mock_title(tmp_path, include_icon=True)
+    fake = _FakeFTP()
+
+    deploy_phase0_smoke(
+        host="192.168.1.50",
+        port=2121,
+        title_dir=title_dir,
+        dry_run=False,
+        ftp_factory=lambda: fake,
+    )
+
+    sendcmds = [cmd[1] for cmd in fake.commands if cmd[0] == "sendcmd"]
+    for remote_dir in PLANNED_REMOTE_DIRS:
+        assert f"SITE CHMOD 777 {remote_dir}" in sendcmds
+
+
+def test_deploy_without_icon_uploads_three_files_param_last(tmp_path: Path) -> None:
+    title_dir = _stage_mock_title(tmp_path, include_icon=False)
+    fake = _FakeFTP()
+
+    uploaded = deploy_phase0_smoke(
+        host="192.168.1.50",
+        port=2121,
+        title_dir=title_dir,
+        dry_run=False,
+        ftp_factory=lambda: fake,
+    )
+
+    assert uploaded == [
+        "/data/homebrew/PPSA99200/eboot.bin",
+        "/data/homebrew/PPSA99200/sce_module/libc.prx",
+        "/data/homebrew/PPSA99200/sce_sys/param.json",
+    ]
+    assert uploaded[-1] == "/data/homebrew/PPSA99200/sce_sys/param.json"
+    assert len(fake.uploads) == 3
+
+
+def test_connect_closes_ftp_when_login_raises() -> None:
+    class _FailingLoginFTP(_FakeFTP):
+        def login(self, user: str = "", passwd: str = "") -> str:
+            raise ftplib.error_perm("530 Login incorrect")
+
+    fake = _FailingLoginFTP()
+    deployer = DkbFtpDeployer("192.168.1.50", ftp_factory=lambda: fake)
+    with pytest.raises(ftplib.error_perm, match="530 Login incorrect"):
+        deployer.connect()
+    assert fake.closed is True
+    assert deployer._ftp is None
+
+
+def test_main_without_host_or_env_returns_exit_code_2(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("PS5_HOST", raising=False)
+    rc = main([])
+    assert rc == 2
+    assert "ERROR" in capsys.readouterr().err

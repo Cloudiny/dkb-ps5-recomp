@@ -84,6 +84,37 @@ def write_dkb_placeholder_icon(path: Path, width: int = 512, height: int = 512) 
     path.write_bytes(png_bytes)
 
 
+def stage_vulkan_headers(include_dir: Path) -> Path:
+    """Stage isolated Vulkan headers under *include_dir* without exposing host /usr/include."""
+    sys_vulkan = Path("/usr/include/vulkan")
+    if not (sys_vulkan / "vulkan.h").is_file():
+        raise FileNotFoundError(
+            f"Missing Vulkan header: {sys_vulkan / 'vulkan.h'}. "
+            "Install system Vulkan headers before building."
+        )
+
+    include_dir.mkdir(parents=True, exist_ok=True)
+    links: list[tuple[str, Path]] = [("vulkan", sys_vulkan)]
+    sys_vk_video = Path("/usr/include/vk_video")
+    if sys_vk_video.is_dir():
+        links.append(("vk_video", sys_vk_video))
+
+    for name, target in links:
+        dst = include_dir / name
+        if dst.is_symlink():
+            if dst.readlink() == target:
+                continue
+            dst.unlink()
+        elif dst.exists():
+            if dst.is_dir():
+                shutil.rmtree(dst)
+            else:
+                dst.unlink()
+        dst.symlink_to(target)
+
+    return include_dir
+
+
 def build_smoke() -> Path:
     kit = SDK_ROOT / "kit"
     tools = SDK_ROOT / "tools" / "bin"
@@ -103,6 +134,7 @@ def build_smoke() -> Path:
 
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
+    include_dir = stage_vulkan_headers(BUILD_DIR / "include")
 
     c_sources = [
         PROJECT_ROOT / "smoke" / "dkb_ps5_smoke.c",
@@ -124,7 +156,7 @@ def build_smoke() -> Path:
             "-Werror",
             f"-I{PROJECT_ROOT / 'ps5'}",
             "-isystem",
-            "/usr/include",
+            str(include_dir),
         ]
     )
 

@@ -10,21 +10,21 @@
 
 - SDK local `third_party/ps5-sdk/` disponible con `clang 23.1.5`, `ld.lld`, `libc++.a` y `libvulkan_radeon.ps5.a`.
 - Acceso de solo lectura al árbol upstream `/home/saul/Projects/dkb-pc-recomp` (v0.5.2, rama `bananza`, commit `06a12b7`).
-- Objetivo: establecer el sistema de compilación `x86_64-sie-ps5`, el script de enlazado ELF PIE y ejecutar `ps5/smoke/dkb_ps5_smoke.c` en hardware PS5 real para congelar los parámetros de hardware (`vk_caps` y `VK_EXT_external_memory_host`) antes de enlazar el runtime completo.
+- Objetivo: establecer el sistema de compilación `x86_64-sie-ps5`, el script de enlazado ELF PIE y ejecutar `smoke/dkb_ps5_smoke.c` en hardware PS5 real para congelar los parámetros de hardware (`vk_caps` y `VK_EXT_external_memory_host`) antes de enlazar el runtime completo.
 
 ---
 
 ## 2. Entregables Exactos de Fase 0
 
 1. **Estructura del repositorio `dkb-ps5-recomp/`:**
-   - Sistema de compilación (`CMakeLists.txt` / `Makefile` / `build_ps5.py`), licencia `GPL-3.0-or-later`, directorios `ps5/`, `ps5/smoke/`, `sce_sys/`.
+   - Sistema de compilación (`CMakeLists.txt` / `Makefile` / `build_ps5.py`), licencia `GPL-3.0-or-later`, directorios `ps5/`, `smoke/`, `sce_sys/`.
    - `sce_sys/param.json` configurado con `titleId: "PPSA99200"` y `attribute3: 0x140040` (`12,016 MiB` DMEM + `720 MiB` FMEM, `has_swap = 0`).
    - Script automatizado de higiene de nombres (grep que rechaza identificadores heredados ajenos a *Donkey Kong Bananza* o rutas/claves propietarias).
 2. **Contrato de compilación y enlazado (`ps5/ps5-dkb.ld`):**
    - Flags obligatorios de compilación:
      `-target x86_64-sie-ps5 -march=znver2 -femulated-tls -fno-plt -fno-stack-protector -fdenormal-fp-math=ieee -ffp-contract=off`
    - Enlazado PIE con `ld.lld` preservando `.eh_frame` y `.gcc_except_table` (necesarios para C++ en `nvn2_lower.cpp` y VMA), `--defsym=__cxa_thread_atexit_impl=ps5___cxa_thread_atexit_impl`, `--whole-archive` para `libvulkan_radeon.ps5.a` y reserva del espacio VA guest `< 2^39`.
-3. **Binario autónomo de diagnóstico `ps5/smoke/dkb_ps5_smoke.c`:**
+3. **Binario autónomo de diagnóstico `smoke/dkb_ps5_smoke.c`:**
    - Compila en `eboot.bin` (`PPSA99200`) e inicializa subsistemas mínimos de consola sin depender de `dkb-pc-recomp` completo ni del dump del juego.
 
 ---
