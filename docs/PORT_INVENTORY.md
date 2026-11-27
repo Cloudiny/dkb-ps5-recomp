@@ -30,9 +30,13 @@
 
 ## Catálogo de Grupos `runtime/platform/platform.h`
 
-### `threads` (19)
+### `telemetry_child` (26)
 
-`plat_cpu_cores`, `plat_cpu_count`, `plat_cpu_load`, `plat_cpu_usable`, `plat_pause`, `plat_process_affinity`, `plat_thread_affinity`, `plat_thread_cpu_ns`, `plat_thread_detach`, `plat_thread_id`, `plat_thread_join`, `plat_thread_join_ns`, `plat_thread_new`, `plat_thread_new_ex`, `plat_thread_priority`, `plat_thread_priority_get`, `plat_thread_set_priority`, `plat_thread_spawn`, `plat_yield`
+`plat_child_read`, `plat_child_start`, `plat_child_stop`, `plat_child_write`, `plat_commit_info`, `plat_cpu_load`, `plat_gpu_load`, `plat_load_close`, `plat_load_open`, `plat_mem_avail`, `plat_mem_info`, `plat_mem_resident`, `plat_mem_trim`, `plat_mem_walk`, `plat_op_begin`, `plat_op_begin_`, `plat_op_end`, `plat_op_end_`, `plat_op_name`, `plat_op_overlap`, `plat_op_role`, `plat_op_role_name`, `plat_op_totals`, `plat_op_trace`, `plat_self_cpu_ns`, `plat_vm_stats`
+
+### `threads` (18)
+
+`plat_cpu_cores`, `plat_cpu_count`, `plat_cpu_usable`, `plat_pause`, `plat_process_affinity`, `plat_thread_affinity`, `plat_thread_cpu_ns`, `plat_thread_detach`, `plat_thread_id`, `plat_thread_join`, `plat_thread_join_ns`, `plat_thread_new`, `plat_thread_new_ex`, `plat_thread_priority`, `plat_thread_priority_get`, `plat_thread_set_priority`, `plat_thread_spawn`, `plat_yield`
 
 ### `intr` (5)
 
@@ -58,14 +62,6 @@
 
 `plat_exit`, `plat_gmtime`, `plat_local_time`, `plat_localtime`, `plat_process_cpu_ns`, `plat_process_id`, `plat_process_memory`, `plat_process_uptime_ns`, `plat_random`, `plat_run_self`, `plat_setenv`, `plat_tz_west`, `plat_unix_time_ns`
 
-### `files_fs` (56)
+### `files_fs` (57)
 
-`plat_append_open`, `plat_append_write`, `plat_clipboard_set`, `plat_exe_base`, `plat_exe_path`, `plat_file_close`, `plat_file_delete`, `plat_file_exists`, `plat_file_flush`, `plat_file_fsync`, `plat_file_id`, `plat_file_list`, `plat_file_map`, `plat_file_mkdir_p`, `plat_file_open`, `plat_file_open_unbuffered`, `plat_file_pread`, `plat_file_pwrite`, `plat_file_read`, `plat_file_replace`, `plat_file_replace_cache`, `plat_file_set_readonly`, `plat_file_set_size`, `plat_file_size`, `plat_file_sync`, `plat_file_truncate`, `plat_file_write`, `plat_file_write_atomic`, `plat_file_write_cache`, `plat_font_path`, `plat_fs_busy_reason`, `plat_fs_create`, `plat_fs_kind`, `plat_fs_link`, `plat_fs_links`, `plat_fs_list`, `plat_fs_mkdir`, `plat_fs_open`, `plat_fs_rename`, `plat_fs_rmdir`, `plat_fs_sync_dir`, `plat_fs_unlink`, `plat_fseek64`, `plat_ftell64`, `plat_full_path`, `plat_getenv`, `plat_last_sep`, `plat_lib_open`, `plat_lib_sym`, `plat_module_of`, `plat_open_folder`, `plat_os_version`, `plat_stderr_path`, `plat_temp_dir`, `plat_ui_language`, `plat_user_locale`
-
-### `telemetry_child` (25)
-
-`plat_child_read`, `plat_child_start`, `plat_child_stop`, `plat_child_write`, `plat_commit_info`, `plat_gpu_load`, `plat_load_close`, `plat_load_open`, `plat_mem_avail`, `plat_mem_info`, `plat_mem_resident`, `plat_mem_trim`, `plat_mem_walk`, `plat_op_begin`, `plat_op_begin_`, `plat_op_end`, `plat_op_end_`, `plat_op_name`, `plat_op_overlap`, `plat_op_role`, `plat_op_role_name`, `plat_op_totals`, `plat_op_trace`, `plat_self_cpu_ns`, `plat_vm_stats`
-
-### `other` (1)
-
-`plat_dir_exists`
+`plat_append_open`, `plat_append_write`, `plat_clipboard_set`, `plat_dir_exists`, `plat_exe_base`, `plat_exe_path`, `plat_file_close`, `plat_file_delete`, `plat_file_exists`, `plat_file_flush`, `plat_file_fsync`, `plat_file_id`, `plat_file_list`, `plat_file_map`, `plat_file_mkdir_p`, `plat_file_open`, `plat_file_open_unbuffered`, `plat_file_pread`, `plat_file_pwrite`, `plat_file_read`, `plat_file_replace`, `plat_file_replace_cache`, `plat_file_set_readonly`, `plat_file_set_size`, `plat_file_size`, `plat_file_sync`, `plat_file_truncate`, `plat_file_write`, `plat_file_write_atomic`, `plat_file_write_cache`, `plat_font_path`, `plat_fs_busy_reason`, `plat_fs_create`, `plat_fs_kind`, `plat_fs_link`, `plat_fs_links`, `plat_fs_list`, `plat_fs_mkdir`, `plat_fs_open`, `plat_fs_rename`, `plat_fs_rmdir`, `plat_fs_sync_dir`, `plat_fs_unlink`, `plat_fseek64`, `plat_ftell64`, `plat_full_path`, `plat_getenv`, `plat_last_sep`, `plat_lib_open`, `plat_lib_sym`, `plat_module_of`, `plat_open_folder`, `plat_os_version`, `plat_stderr_path`, `plat_temp_dir`, `plat_ui_language`, `plat_user_locale`
