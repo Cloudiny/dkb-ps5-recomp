@@ -1,3 +1,5 @@
+> 🌐 **Idioma / Language:** **Español** | [English](PORT_INVENTORY.en.md)
+
 # Inventario Empírico del Port `dkb-pc-recomp` → PS5
 
 - **Upstream:** `../dkb-pc-recomp`

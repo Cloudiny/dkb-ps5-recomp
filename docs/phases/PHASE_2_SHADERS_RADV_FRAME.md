@@ -1,3 +1,5 @@
+> 🌐 **Idioma / Language:** **Español** | [English](PHASE_2_SHADERS_RADV_FRAME.en.md)
+
 # Fase 2 — Shaders Pretraducidos, RADV `NAVI21` y Primer Frame Jugable
 
 - **Criterio de entrada:** Fase 1 en verde (`phase-1-verified`) + tupla `vk_caps` congelada en Fase 0 (`phase-0-verified`).

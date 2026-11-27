@@ -1,3 +1,5 @@
+> 🌐 **Idioma / Language:** **Español** | [English](PHASE_0_TOOLCHAIN_SMOKE.en.md)
+
 # Fase 0 — Toolchain PS5 y Smoke Test de Hardware (`smoke/dkb_ps5_smoke.c`)
 
 - **Estado de referencia:** Primer hito ejecutable en consola PS5 Fat/Slim real (cero código del juego ni activos con copyright).
@@ -9,7 +11,7 @@
 ## 1. Criterios de Entrada y Objetivo
 
 - SDK local `third_party/ps5-sdk/` disponible con `clang 23.1.5`, `ld.lld`, `libc++.a` y `libvulkan_radeon.ps5.a`.
-- Acceso de solo lectura al árbol upstream `/home/saul/Projects/dkb-pc-recomp` (v0.5.2, rama `bananza`, commit `06a12b7`).
+- Acceso de solo lectura al árbol upstream `../dkb-pc-recomp` (v0.5.2, rama `bananza`, commit `06a12b7`).
 - Objetivo: establecer el sistema de compilación `x86_64-sie-ps5`, el script de enlazado ELF PIE y ejecutar `smoke/dkb_ps5_smoke.c` en hardware PS5 real para congelar los parámetros de hardware (`vk_caps` y `VK_EXT_external_memory_host`) antes de enlazar el runtime completo.
 
 ---
