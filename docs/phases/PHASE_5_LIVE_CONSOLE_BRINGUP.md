@@ -2,7 +2,7 @@
 
 # Phase 5 — Live PS5 Console Bring-Up, Zero-Copy UMA, 0-Miss Offline Shaders & PS5DkbBuilder Custom Artwork
 
-**Status:** 1080p Live 3D Gameplay Verified (`54.4–57.9 FPS`, 0 offline shader misses, 0 crashes across 9,500+ frames) · 1440p Title & DK Artist Verified (`59.9 FPS`) · 1440p Ingot Isle panic under active post-panic log investigation  
+**Status:** 1080p Live 3D Gameplay Verified (`54.4–57.9 FPS`, 0 offline shader misses) · **1440p (`2560x1440`) Live 3D Gameplay Verified (`50.5–56.0 FPS`, `GPU busy 5.38 ms`, `0.00 ms` shader/pipeline waits, 0 offline shader misses)**  
 **Target Hardware:** PlayStation 5 Fat/Slim (`RADV NAVI21`, Vulkan 1.4, `12,016 MiB` DMEM / `696 MiB` FMEM)  
 **Title ID:** `PPSA99200` (Nintendo Switch 2 v3.2.0 / `dkb458752`)
 
@@ -54,7 +54,7 @@
 | `1920x1080 @ 60Hz` (FSR 3.1 `1280x720→1920x1080`) | Ingot Isle 3D Cavern + Voxel Smash + VP9 | `54.4–57.9` | `49.4` | `6,031 MiB` | `87–107 MiB` | `0` | Verified (9,500+ frames, 0 crashes) |
 | `2560x1440 @ 60Hz` (FSR 3.1 `1707x960→2560x1440`) | Title Screen | `60.0` | `58.0` | `9,299 MiB` | `183 MiB` | `0` | Verified (`floor_ok=1`) |
 | `2560x1440 @ 60Hz` (FSR 3.1 `1707x960→2560x1440`) | DK Artist 3D Voxel Sculpting | `59.9` | `57.1` | `7,809 MiB` | `107 MiB` | `2` (new mode) | Verified (11,619 frames, 0 crashes) |
-| `2560x1440 @ 60Hz` (FSR 3.1 `1707x960→2560x1440`) | Ingot Isle 3D Cavern (`Continuar`) | — | — | — | — | — | **Known issue:** 2/2 PS5 kernel panic on cavern entry; pre-panic log pending pull |
+| `2560x1440 @ 60Hz` (FSR 3.1 `1707x960→2560x1440`) | Ingot Isle 3D Cavern + Voxel Smash | `50.5–56.0` | `36.4` (incl. load) | `5,726 MiB` | `105 MiB` | `0` | Verified (8,963+ frames, `GPU busy 5.38 ms`, `0.00 ms` waits, 0 crashes) |
 
 ---
 
