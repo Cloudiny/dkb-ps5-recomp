@@ -99,3 +99,28 @@ Fase 1 supera la puerta de verificación únicamente cuando en hardware PS5 Fat/
   - Fallos en `plat_intr_stop` durante ejecución multi-hilo → fijar `async_preempt = 0` en `/data/dkb-ps5/dkb.ini`.
   - Sobrecosto en seguimiento de escritura `16 KiB` → conmutar `plat_mem_written()` a `UINT64_MAX`.
 - **Rollback total de Fase 2 hacia Fase 1:** ante cualquier regresión de Vulkan/RADV en Fase 2, volver a `phase-1-verified` mantiene intacta toda la capa `platform.h`, el asignador DMEM/FMEM y el arranque headless de `nnMain`.
+
+---
+
+## 7. Resultados Empíricos de Compilación y Enlace (`dkb458752` Headless)
+
+Resultados verificados en host Linux (`x86_64` → `x86_64-sie-ps5 -march=znver2 -O2`) usando `scripts/build_dkb_ps5.py --mode headless` sobre el volcado externo de solo lectura `dkb458752` (`3.2.0`, `base` + `updates/458752` + `dlc/040074a01bf13001`):
+
+- **Lifting AArch64 → C (`dkb-pc-recomp/recomp/gen.py` + `patches-dkb458752.txt`):**
+  - `main`: `143,142` funciones levantadas en `222` chunks (`501 MB` de C, `0` instrucciones no soportadas).
+  - `sdk`: `47,908` funciones levantadas en `50` chunks (`144 MB` de C, `0` instrucciones no soportadas).
+  - **Total:** `191,050` funciones en `272` chunks (+ `main_table.c`, `sdk_table.c` y `modules.c`).
+- **Compilación cruzada (`clang` PS5 SDK, `-march=znver2 -O2 -DDKB_PS5=1 -D_setjmp=setjmp`):**
+  - `275` objetos `.o` compilados bajo `build/dkb458752/obj/` (`272` chunks + `2` tablas + `modules.o`).
+  - `build/libdkbrt_headless_ps5.a`: `3,691,796` bytes (`3.52 MiB`, `76` TUs compiladas contra `build/dkb458752/gen/layout.h` y `build/dkb458752/romfs_config.h`).
+- **Índice RomFS y DLC (`build/dkb458752/` y `out/PPSA99200-headless/`):**
+  - `romfs-index.bin`: `6,696,727` bytes, `77,383` entradas combinadas (`base`: `75,238` + `updates/458752`: `77,342`; tamaño virtual `9,263,324,736` bytes; SHA-256 `d0168db07f32cf9a9e1ea39562ac17f05ac0606d685c233bfbe1a0a38c8413ec`).
+  - `aoc-0/aoc-index.bin` (`dlc/040074a01bf13001`): `608,827` bytes, `7,270` entradas.
+- **Enlace ELF, firma FSELF e inspección (`ps5-native-tool`):**
+  - `llvm-nm -D --undefined-only build/dkb458752/llvm-pie.elf`: `0` símbolos `U` sin resolver fuera de `third_party/ps5-sdk/kit/link/exported.txt`.
+  - `out/PPSA99200-headless/eboot.bin`: `209,200,554` bytes (`199.51 MiB`), SHA-256 `6c246d2ecc73cf2ba0b07725652f560b3659004046fb235b328073624ad46a81`.
+  - `ps5-native-tool self --inspect --file out/PPSA99200-headless/eboot.bin`: `container: signed, plaintext`, `segments: 12`, `authority: 0x3100000000000002`, `digest: 0a5560453f4e0a17c9f9d1833b2745216f0aa1816e0a0a52f9e411bfb1c7e5d8`, **`integrity: valid`**.
+  - Paquete completo en `out/PPSA99200-headless/` (`eboot.bin`, `sce_module/libc.prx`, `sce_sys/param.json` con `PPSA99200` / `attribute3 = 0x140040` / `flexibleMemorySize = 754974720`, `sce_sys/icon0.png`, `romfs-index.bin`, `aoc-0/aoc-index.bin`).
+- **Suite de pruebas (`pytest -v`):**
+  - `57 passed` (`0` failed, `0` skipped) cubriendo headers PS5, SDK, `plat_*` (147 símbolos), runtime headless, `build_dkb_ps5.py`, inspección FSELF e higiene de nombres (`0` violaciones).
+  - *Nota:* La ejecución en consola PS5 real (puerta de salida de hardware §5) queda pendiente de despliegue en hardware vía `scripts/deploy_ftp.py`.
