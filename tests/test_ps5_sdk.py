@@ -11,7 +11,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from setup_ps5_sdk import resolve_sdk_source, stage_ps5_sdk, verify_ps5_sdk
+from setup_ps5_sdk import main, resolve_sdk_source, stage_ps5_sdk, verify_ps5_sdk
 
 
 def _write_executable(path: Path, content: str) -> None:
@@ -124,3 +124,84 @@ def test_resolve_fails_without_source_when_dest_absent(
 
     with pytest.raises(ValueError, match="DKB_PS5_SDK_SRC"):
         resolve_sdk_source(None, dest)
+
+
+def test_invalid_src_fails_without_creating_dest(tmp_path: Path) -> None:
+    src = _make_mock_sdk(tmp_path / "broken-sdk")
+    (src / "kit" / "lib" / "libvulkan_radeon.ps5.a").unlink()
+    dest = tmp_path / "staged" / "ps5-sdk"
+
+    with pytest.raises(FileNotFoundError, match=r"libvulkan_radeon\.ps5\.a"):
+        stage_ps5_sdk(src, dest=dest, mode="symlink")
+    assert not dest.exists() and not dest.is_symlink()
+
+    with pytest.raises(FileNotFoundError, match=r"libvulkan_radeon\.ps5\.a"):
+        stage_ps5_sdk(src, dest=dest, mode="copy")
+    assert not dest.exists() and not dest.is_symlink()
+
+
+def test_force_replaces_existing_symlink_and_directory(tmp_path: Path) -> None:
+    src1 = _make_mock_sdk(tmp_path / "src1", clang_version="23.1.5")
+    src2 = _make_mock_sdk(tmp_path / "src2", clang_version="23.1.6")
+    dest = tmp_path / "staged" / "ps5-sdk"
+
+    stage_ps5_sdk(src1, dest=dest, mode="symlink")
+    assert dest.is_symlink()
+
+    stage_ps5_sdk(src2, dest=dest, mode="copy", force=True)
+    assert not dest.is_symlink() and dest.is_dir()
+    assert "23.1.6" in verify_ps5_sdk(dest)["clang"]
+
+    stage_ps5_sdk(src1, dest=dest, mode="symlink", force=True)
+    assert dest.is_symlink() and dest.resolve() == src1.resolve()
+    assert "23.1.5" in verify_ps5_sdk(dest)["clang"]
+
+
+def test_conflict_and_mode_mismatch_require_force(tmp_path: Path) -> None:
+    src1 = _make_mock_sdk(tmp_path / "src1")
+    src2 = _make_mock_sdk(tmp_path / "src2")
+    dest = tmp_path / "staged" / "ps5-sdk"
+
+    stage_ps5_sdk(src1, dest=dest, mode="symlink")
+    assert stage_ps5_sdk(src1, dest=dest, mode="symlink") == dest
+
+    with pytest.raises(FileExistsError, match="--force"):
+        stage_ps5_sdk(src1, dest=dest, mode="copy")
+    with pytest.raises(FileExistsError, match="--force"):
+        stage_ps5_sdk(src2, dest=dest, mode="symlink")
+
+    stage_ps5_sdk(src1, dest=dest, mode="copy", force=True)
+    assert stage_ps5_sdk(src1, dest=dest, mode="copy") == dest
+
+    with pytest.raises(FileExistsError, match="--force"):
+        stage_ps5_sdk(src1, dest=dest, mode="symlink")
+
+
+def test_resolve_sdk_source_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cli_src = _make_mock_sdk(tmp_path / "cli-sdk")
+    env_src = _make_mock_sdk(tmp_path / "env-sdk")
+    dest = tmp_path / "staged" / "ps5-sdk"
+
+    monkeypatch.setenv("DKB_PS5_SDK_SRC", str(env_src))
+    assert resolve_sdk_source(cli_src, dest) == cli_src
+
+    monkeypatch.delenv("DKB_PS5_SDK_SRC", raising=False)
+    stage_ps5_sdk(env_src, dest=dest, mode="copy")
+    assert resolve_sdk_source(None, dest) == dest
+
+
+def test_main_cli_stages_and_prints_summary(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    src = _make_mock_sdk(tmp_path / "cli-src")
+    dest = tmp_path / "cli-dest" / "ps5-sdk"
+
+    rc = main(["--sdk-src", str(src), "--dest", str(dest)])
+    assert rc == 0
+    assert dest.is_symlink() and dest.resolve() == src.resolve()
+
+    out = capsys.readouterr().out
+    assert "clang:" in out
+    assert f"[ok] PS5 SDK ready at {dest}" in out
