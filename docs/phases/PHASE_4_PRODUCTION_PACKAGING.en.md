@@ -1,16 +1,112 @@
 > 🌐 **Language / Idioma:** **English** | [Español](PHASE_4_PRODUCTION_PACKAGING.md)
 
-# Phase 4 — Production Packaging (`PS5DkbBuilder` AppImage), NativeAOT `dkb_xlate` & PS Prompts
+# Phase 4 — Production Packaging (`PS5DkbBuilder` AppImage), Shaders & PS5 Fat/Slim Deploy
 
-- **Checkpoint Tag:** `phase-4-verified`
-- **Related Docs:** [ARCHITECTURE.en.md](../ARCHITECTURE.en.md) · [Prev: Phase 3](PHASE_3_DUALSENSE_FG_BUILDER.en.md) · [Next: Phase 5](PHASE_5_LIVE_CONSOLE_BRINGUP.md)
+- **Entry Criteria:** Phase 3 passing (`phase-3-verified`) with full Vulkan/RADV runtime (`127` TUs), DualSense/Audio/VP9 peripherals, FG/FSR4 bridge, and `builder/` package verified.
+- **Related Docs:** [ARCHITECTURE.en.md](../ARCHITECTURE.en.md) · [Formal Specification](../superpowers/specs/2026-11-27-dkb-ps5-architecture-design.md) · [Prev: Phase 3](PHASE_3_DUALSENSE_FG_BUILDER.en.md) · [Next: Phase 5](PHASE_5_LIVE_CONSOLE_BRINGUP.md)
+- **Rollback Checkpoint:** `phase-4-verified`
 
-## Summary & Verified Outcomes
+---
 
-Phase 4 built the host-side shader translator, PlayStation button prompt generator, and compact Linux x86_64 AppImage with strict copyright/hygiene enforcement:
+## 1. Objective & Scope of Phase 4
 
-- **Host NativeAOT `dkb_xlate`:** Built with `.NET 10` (`3.39 MiB`) locked to PS5 `vk_caps` for offline `shader-cache.pack` pre-translation.
-- **PlayStation Button Prompts (`scripts/gen_ps_prompts.py`):** Generates Western (`✕` confirm) and Nintendo (`○` confirm) DualSense button icon overlays (`romfs-patches-ps/`).
-- **Game-Free Linux AppImage (`scripts/make_appimage.py`):** Compact `~7 MiB` `PS5DkbBuilder-v0.1.0-linux-x64.AppImage` with automated hygiene checks rejecting any game files, decryption keys, `eboot.bin`, or legacy tokens.
+Consolidate game-free production packaging (`GPL-3.0-or-later`) via:
 
-For the full Spanish packaging guide, see [PHASE_4_PRODUCTION_PACKAGING.md](PHASE_4_PRODUCTION_PACKAGING.md).
+1. Host verification of the NativeAOT `dkb_xlate` shader translator (`.NET 10.0.114`) and deterministic PS5 shader cache manifest generation (`build/shader-cache/ps5_shader_manifest.json`).
+2. Generation of both PlayStation button prompt overlay variants (`build/romfs-patches-ps/` for Western layout and `build/romfs-patches-ps-nintendo/` for Nintendo layout).
+3. Standalone Linux x86_64 AppImage packaging of `PS5DkbBuilder` (`out/PS5DkbBuilder-v0.1.0-linux-x64.AppImage` + `.sha256`) via `scripts/make_appimage.py`, enforcing strict pre- and post-pack hygiene (`assert_appdir_clean` + `unsquashfs -l`).
+4. Complete end-to-end installation and save-safe FTP deployment guide for PS5 Fat/Slim (`PPSA99200`).
+
+---
+
+## 2. NativeAOT `dkb_xlate` Translator & PS5 Shader Cache
+
+`scripts/prepare_ps5_shaders.py` locks the PS5 Vulkan capability tuple (`docs/ps5_vk_caps.json`) and validates the host translator compiled with `.NET 10.0.114`:
+
+- **NativeAOT Binary:** `build/xlate/dkb_xlate` (`3,550,824 bytes`, `3.39 MiB`).
+- **Base Identifier (`dkb_xlate.id`):** `f1ed00a965b0b03aaa2203f527a6fc8e4c1592e0ba18928bb19d10d93bcece4f` (`65 bytes` including newline).
+- **NVN2 Probe:** `probe-nvn2-c0: passed (6 checks)` (`probe_returncode = 0`, `serve_eof_returncode = 0`, `verified = true`).
+- **Effective PS5 `xlate_id`:** `86ba76ef1050f7548de26c7d98245dd11aca9d2b98ce505a5585d81a62c6d68d` (recorded in `build/shader-cache/ps5_shader_manifest.json`, `1,173 bytes`).
+- **Locked RADV `NAVI21` Environment Variables:** `DKB_VK_NO_FLOAT64=0`, `DKB_VK_SSBO_ALIGN=0`, `DKB_VK_SUBGROUP_PIN=1`, `DKB_VK_SUBGROUP=32`, `DKB_GATHER_BIAS=8`, `DKB_GPL=0`, `DKB_FEEDBACK=restart`.
+
+---
+
+## 3. PlayStation Button Prompt Overlays (`romfs-patches-ps` & `romfs-patches-ps-nintendo`)
+
+Generated via `scripts/gen_ps_prompts.py` from the user's external read-only game font archives without committing any `.bfarc.zs` files into git:
+
+| Output Directory | Layout | Generated Files | Manifest |
+|---|---|---|---|
+| `build/romfs-patches-ps/` | Western (`Cross = A/South`) | `5` fonts (`Font`, `Font_CNzh`, `Font_KRko`, `Font_THth`, `Font_TWzh` `.Nin_Ounce_NVN2.bfarc.zs`) | `manifest.tsv` (`955 bytes`) |
+| `build/romfs-patches-ps-nintendo/` | Nintendo (`Circle = A/East`) | `5` fonts (`Font`, `Font_CNzh`, `Font_KRko`, `Font_THth`, `Font_TWzh` `.Nin_Ounce_NVN2.bfarc.zs`) | `manifest.tsv` (`959 bytes`) |
+
+---
+
+## 4. AppImage Packager (`scripts/make_appimage.py`)
+
+`scripts/make_appimage.py` (`SPDX-License-Identifier: GPL-3.0-or-later`) stages `build/AppDir/` and builds `out/PS5DkbBuilder-v0.1.0-linux-x64.AppImage` with `appimagetool` (`ARCH=x86_64`, `--no-appstream`, with automatic `--appimage-extract-and-run` fallback when FUSE is unavailable):
+
+1. **Packaged Contents (`usr/share/dkb-ps5-recomp/`):**
+   - Clean source code: `builder/`, `scripts/`, `ps5/`, `docs/ps5_vk_caps.json`, `LICENSE`, `README.md` (zero `__pycache__` or `*.pyc`).
+   - Game-free precompiled artifacts: `build/libdkbrt_ps5.a` (`10,346,760 bytes`), isolated dereferenced headers `build/ps5-headers/` (`vulkan`, `vk_video`, `opus`, `zstd.h`, `zstd_errors.h`, `vma`), `build/xlate/dkb_xlate` + `build/xlate/dkb_xlate.id`, and optionally `third_party/ps5-sdk/` via `--bundle-sdk`.
+2. **XDG Metadata & Launcher:**
+   - `PS5DkbBuilder.png` (`512x512`, procedurally generated by `builder.artwork.generate_dkb_artwork`) + `.DirIcon`.
+   - `PS5DkbBuilder.desktop` (`Type=Application`, `Name=PS5DkbBuilder`, `Exec=AppRun`, `Icon=PS5DkbBuilder`).
+   - `AppRun`: exports `PYTHONPATH`, `PYTHONSAFEPATH=1`, `PYTHONDONTWRITEBYTECODE=1`, `DKB_APPIMAGE_ROOT`, and `DKB_PS5_SDK_SRC` (if bundled), running `python3 -m builder.gui "$@"` with no arguments or `--gui`, and `python3 -m builder.cli "$@"` for CLI subcommands.
+   - **Host Python Dependency (`~7 MiB`):** the compact AppImage does not embed a private CPython runtime; it uses the host system `python3` (stdlib-only for CLI, host `PyQt6` for the desktop GUI).
+3. **Dual Hygiene Barrier (`0` Game Files):**
+   - Pre-pack: `assert_appdir_clean(appdir)` aborts immediately if it finds `.xci`, `.nsp`, `.nup`, `.keys`, `prod.keys`, `title.keys`, `romfs`, `exefs`, `eboot.bin`, `romfs-index.bin`, `aoc-index.bin`, `*.bfarc.zs`, `__pycache__`, `*.pyc`, `*.pyo`, or legacy tokens.
+   - Post-pack: `list_appimage_squashfs()` runs `unsquashfs -o <offset> -l` on the finished binary verifying `0` forbidden files, `__pycache__`, `*.pyc`, or `*.pyo` inside SquashFS.
+
+---
+
+## 5. PS5 Fat/Slim Installation Guide Using `PS5DkbBuilder` AppImage
+
+1. **Environment Check & Desktop GUI on Linux:**
+   ```bash
+   ./out/PS5DkbBuilder-v0.1.0-linux-x64.AppImage --appimage-extract-and-run --check
+   ./out/PS5DkbBuilder-v0.1.0-linux-x64.AppImage --appimage-extract-and-run --show-layout
+   ./out/PS5DkbBuilder-v0.1.0-linux-x64.AppImage --appimage-extract-and-run --gui --lang en
+   ```
+   *(If FUSE is enabled on your system, omit `--appimage-extract-and-run`; launching with no arguments opens the PyQt6 GUI.)*
+2. **Local PS5 Bundle Build (`PPSA99200`) from an External Folder OR Single Container/Archive File:**
+   In AppImage mode, mutable defaults (`--title-dir`, `--prompts-dir`, `--shaders-dir`) resolve to a writable directory (`$PWD/out/...` or `~/PS5DkbBuilder-out/...`), and `--build` accepts `DKB_PS5_SDK_SRC` and `DKB_UPSTREAM_SRC` if not embedded:
+   ```bash
+   DKB_PS5_SDK_SRC=/path/to/ps5-sdk DKB_UPSTREAM_SRC=/path/to/dkb-pc-recomp \
+     ./out/PS5DkbBuilder-v0.1.0-linux-x64.AppImage --build \
+       --game-dir /path/to/your-legitimate-dump-or-archive \
+       --res 1920x1080 --hz 60 --frame-gen off --include-prompts
+   ```
+3. **Dry-Run & Save-Safe FTP Deployment to PS5 Fat/Slim (`ftpsrv` port `2121`):**
+   ```bash
+   ./out/PS5DkbBuilder-v0.1.0-linux-x64.AppImage --deploy-ftp <PS5_IP> --port 2121 --dry-run
+   ./out/PS5DkbBuilder-v0.1.0-linux-x64.AppImage --deploy-ftp <PS5_IP> --port 2121 --include-prompts --include-shaders
+   ```
+   *(Also accepts `--title-dir <path>`, `--prompts-dir <path>`, and `--shaders-dir <path>` to override defaults.)*
+   - Creates and writes strictly inside `/data/homebrew/PPSA99200/` and `/data/dkb-ps5/`.
+   - `/data/dkb-ps5/saves/` is strictly protected against writes and deletions.
+   - `sce_sys/param.json` (`titleId: "PPSA99200"`, `attribute3: 0x140040`) is uploaded strictly last so the PS5 launcher never registers a partial bundle.
+4. **External User Dump on Console:**
+   - Place your legitimate read-only dump under `/data/dkb-ps5/game/` (`base`, `updates/458752`, `dlc/040074a01bf13001`, or packed `romfs/romfs.bin`).
+
+---
+
+## 6. Verified Empirical Results (Phase 4)
+
+| Artifact / Check | Empirical Result |
+| --- | --- |
+| **NativeAOT Translator `build/xlate/dkb_xlate`** | `.NET 10.0.114`, **`3,550,824 bytes` (`3.39 MiB`)**, `dkb_xlate.id` = `f1ed00a965b0b03aaa2203f527a6fc8e4c1592e0ba18928bb19d10d93bcece4f`, `probe-nvn2-c0: passed (6 checks)` |
+| **PS5 Shader Manifest (`build/shader-cache/ps5_shader_manifest.json`)** | `effective_ps5_xlate_id` = `86ba76ef1050f7548de26c7d98245dd11aca9d2b98ce505a5585d81a62c6d68d`, `defined_float_minmax = false`, `verified = true` |
+| **PlayStation Prompts** | `build/romfs-patches-ps/` (`5` `.bfarc.zs` files + `manifest.tsv`) and `build/romfs-patches-ps-nintendo/` (`5` `.bfarc.zs` files + `manifest.tsv`) |
+| **Static Runtime & FSELF** | `build/libdkbrt_ps5.a` = `10,346,760 bytes` (`9.87 MiB`); `out/PPSA99200-vulkan/eboot.bin` = `235,116,701 bytes` (`224.22 MiB`) |
+| **AppImage `out/PS5DkbBuilder-v0.1.0-linux-x64.AppImage`** | **`7,334,392 bytes` (`6.99 MiB`)** at Phase 4 (updated in Phase 5 with Obsidian & Gold UI, folder/file support & 4K BC7 DDS covers) |
+| **SquashFS Hygiene (`unsquashfs -l`)** | **`0` game files/keys/dumps**, `0` `__pycache__`/`*.pyc`/`*.pyo`, `0` legacy tokens |
+| **Live AppImage Execution** | `--appimage-extract-and-run --check` (`exit 0`), `--show-layout` (`exit 0`), and `--gui --help` (`exit 0`) |
+| **Upstream `dkb-pc-recomp`** | `0` modifications (`git status` clean) |
+
+---
+
+## 7. Checkpoint & Rollback Protocol
+
+- **Git Tag:** `phase-4-verified`
+- **Packaging Rollback:** reverting to `phase-3-verified` restores the prior native PS5 build and `builder/` package without affecting `ps5/`, base `scripts/`, or `dkb-pc-recomp`.

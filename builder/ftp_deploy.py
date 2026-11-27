@@ -339,7 +339,7 @@ def _build_full_upload_plan(
         (libc_prx, _assert_writable_remote(f"{REMOTE_TITLE_ROOT}/sce_module/libc.prx")),
     ]
 
-    for art_name in ("icon0.png", "pic0.png", "pic1.png"):
+    for art_name in ("icon0.png", "pic0.png", "pic1.png", "pic0.dds", "pic1.dds"):
         art_path = title_dir / "sce_sys" / art_name
         if art_path.is_file():
             plan.append((art_path, _assert_writable_remote(f"{REMOTE_TITLE_ROOT}/sce_sys/{art_name}")))

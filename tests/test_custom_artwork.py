@@ -79,3 +79,29 @@ def test_compose_custom_artwork_contain_mode_and_cli(tmp_path: Path) -> None:
         p = title_dir / "sce_sys" / name
         assert p.is_file()
         assert Image.open(p).size == (exp_w, exp_h)
+
+    import struct
+    from builder.bc7_dds import (
+        DDS_TOTAL_HEADER_SIZE,
+        DXGI_FORMAT_BC7_UNORM,
+        PS5_HOME_DDS_SIZE,
+        _encode_bc7_mode6_python,
+    )
+
+    exp_w, exp_h = PS5_HOME_DDS_SIZE
+    exp_bytes = exp_w * exp_h + DDS_TOTAL_HEADER_SIZE
+    for dds_name in ("pic0.dds", "pic1.dds"):
+        dp = title_dir / "sce_sys" / dds_name
+        assert dp.is_file()
+        assert dp.stat().st_size == exp_bytes
+        hdr = dp.read_bytes()[:DDS_TOTAL_HEADER_SIZE]
+        assert hdr[:4] == b"DDS "
+        assert hdr[84:88] == b"DX10"
+        assert struct.unpack_from("<I", hdr, 128)[0] == DXGI_FORMAT_BC7_UNORM
+
+    # Verify pure-Python BC7 fallback produces exact DX10 BC7_UNORM output too
+    small = _encode_bc7_mode6_python(bytes([120, 80, 40, 255] * 64), 8, 8)
+    assert len(small) == DDS_TOTAL_HEADER_SIZE + 64
+    assert small[:4] == b"DDS "
+    assert small[84:88] == b"DX10"
+    assert struct.unpack_from("<I", small, 128)[0] == DXGI_FORMAT_BC7_UNORM

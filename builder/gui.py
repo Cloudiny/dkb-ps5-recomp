@@ -14,6 +14,7 @@ from typing import Any
 
 from builder import PROJECT_ROOT, TITLE_ID, __version__
 from builder.artwork import ArtworkOptions, generate_dkb_artwork
+from builder.bc7_dds import generate_ps5_home_dds
 from builder.cli import (
     collect_readiness,
     default_cli_prompts_dir,
@@ -860,7 +861,10 @@ class PS5DkbBuilderWindow(QMainWindow):
         def _task(log: Callable[[str], None]) -> str:
             out_dir = title_dir / "sce_sys"
             written = generate_dkb_artwork(out_dir, options=opts)
-            log(f"Generated PS5 artwork in {out_dir}: {', '.join(sorted(written.keys()))}")
+            log(f"Generated PS5 PNG artwork in {out_dir}: {', '.join(sorted(written.keys()))}")
+            log("Encoding 4K DX10 BC7_UNORM DDS covers (pic0.dds, pic1.dds) for PS5 Home Screen...")
+            dds_written = generate_ps5_home_dds(out_dir, options=opts)
+            log(f"Generated 4K BC7 DDS covers: {', '.join(sorted(dds_written.keys()))}")
             return str(out_dir)
 
         self._start_worker(_task)

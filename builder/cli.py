@@ -16,6 +16,7 @@ from typing import Any
 
 from builder import PROJECT_ROOT, REMOTE_DATA_ROOT, REMOTE_TITLE_ROOT, TITLE_ID, __version__
 from builder.artwork import ArtworkOptions, generate_dkb_artwork
+from builder.bc7_dds import generate_ps5_home_dds
 from builder.game_source import resolve_game_source
 from builder.ftp_deploy import (
     DEFAULT_PROMPTS_DIR,
@@ -414,6 +415,7 @@ def run_build_pipeline(
     subprocess.run(ini_cmd, cwd=sub_cwd, env=env, check=True)
 
     generate_dkb_artwork(title_dir / "sce_sys", options=artwork_options)
+    generate_ps5_home_dds(title_dir / "sce_sys", options=artwork_options)
 
     if include_prompts:
         prompts_cmd = [
@@ -536,7 +538,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.generate_artwork:
         ran_action = True
         written = generate_dkb_artwork(title_dir / "sce_sys", options=artwork_opts)
-        print(f"Artwork written to {title_dir / 'sce_sys'}: {', '.join(sorted(written.keys()))}")
+        dds_written = generate_ps5_home_dds(title_dir / "sce_sys", options=artwork_opts)
+        all_names = sorted(list(written.keys()) + list(dds_written.keys()))
+        print(f"Artwork written to {title_dir / 'sce_sys'}: {', '.join(all_names)}")
 
     if args.check:
         ran_action = True
