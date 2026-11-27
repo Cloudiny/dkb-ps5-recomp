@@ -20,6 +20,7 @@
 #include "dkb_plat_ps5.h"
 #include "gfx.h"
 #include "host.h"
+#include "input.h"
 #include "input_wsys.h"
 #include "platform/platform.h"
 #include "swkbd.h"
@@ -32,6 +33,7 @@ WEAK void _longjmp(jmp_buf env, int val) {
     longjmp(env, val);
 }
 
+#if !defined(DKB_PS5_VULKAN)
 /* ---- Null graphics backend fallback for Vulkan references in main.c / sysinfo.c ---- */
 WEAK const GfxBackend gfx_vulkan_backend = {0};
 
@@ -42,8 +44,9 @@ WEAK int vk_backend_selftest(void) {
 WEAK int vk_driver_env_apply(void) {
     return 0;
 }
+#endif
 
-/* ---- Standalone probe entry points skipped in libdkbrt_headless_ps5.a ---- */
+/* ---- Standalone probe entry points skipped in libdkbrt_*_ps5.a ---- */
 WEAK int probe_cfg(void) { return 0; }
 WEAK int probe_gfx_abi(void) { return 0; }
 WEAK int probe_vkdevice(void) { return 0; }
@@ -68,7 +71,8 @@ WEAK int probe_aoc(void) { return 0; }
 WEAK int probe_kernel(void) { return 0; }
 WEAK int probe_services(void) { return 0; }
 
-/* ---- Window / display / vsync / menu seams ---- */
+#if !defined(DKB_PS5_VULKAN)
+/* ---- Window / display / vsync / menu seams (provided by gfx_window.c + dkb_display_ps5.c + ui/menu.cpp in Vulkan mode) ---- */
 WEAK void gfx_exit_release(void) {}
 WEAK void gfx_window_start(void) {}
 WEAK void gfx_window_resize(int client_w, int client_h) { (void)client_w; (void)client_h; }
@@ -100,6 +104,7 @@ WEAK void gfx_exit_log(void) {}
 WEAK int menu_is_open(void) { return 0; }
 WEAK void menu_toggle(void) {}
 WEAK void menu_perf_cycle(void) {}
+#endif
 
 /* ---- Window keyboard / mouse (input_wsys.h) ---- */
 WEAK int ikb_foreground(void) { return 1; }
@@ -112,6 +117,8 @@ WEAK void ikb_mouse_take(int32_t *dx, int32_t *dy) {
 }
 WEAK void ikb_cursor_update(void) {}
 WEAK void ikb_menu_closed(void) {}
+WEAK uint32_t input_key_char(int key) { (void)key; return 0; }
+WEAK int input_flight_key(void) { return 0; }
 
 /* ---- Software keyboard front-end (swkbd.h) ---- */
 WEAK int text_entry_run(const SwkbdRequest *req, uint16_t *out, size_t cap, size_t *n) {

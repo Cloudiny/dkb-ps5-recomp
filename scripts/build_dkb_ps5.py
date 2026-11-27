@@ -37,6 +37,7 @@ for _p in (SCRIPTS_DIR, UPSTREAM_TOOLS):
         sys.path.insert(0, str(_p))
 
 import build_runtime_ps5  # noqa: E402
+import gen_ps5_dkb_ini  # noqa: E402
 import romfs_index  # noqa: E402
 
 TITLE_ID = "PPSA99200"
@@ -569,8 +570,9 @@ def link_and_package(
     if not opus_objs:
         raise FileNotFoundError(f"Missing opus_*.o objects in {KIT_DIR / 'obj'}")
 
-    elf = build_dir / "llvm-pie.elf"
-    link_map = build_dir / "dkb.map"
+    mode_tag = "" if mode == "headless" else f"-{mode}"
+    elf = build_dir / f"llvm-pie{mode_tag}.elf"
+    link_map = build_dir / f"dkb{mode_tag}.map"
     linker_script = PS5_DIR / "ps5-dkb.ld"
 
     link_args = (
@@ -614,8 +616,8 @@ def link_and_package(
         + ["--hash-style=gnu"]
     )
 
-    rsp_path = build_dir / "link.rsp"
-    _run_tool([str(lld), write_rsp(rsp_path, link_args)], "ld.lld link llvm-pie.elf")
+    rsp_path = build_dir / f"link{mode_tag}.rsp"
+    _run_tool([str(lld), write_rsp(rsp_path, link_args)], f"ld.lld link {elf.name}")
 
     exported = set((KIT_DIR / "link" / "exported.txt").read_text(encoding="utf-8").split())
 
@@ -647,7 +649,7 @@ def link_and_package(
     print(f"[ps5] Dynamic import check passed: 0 unresolved U imports outside exported.txt")
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    eboot_elf = build_dir / "eboot.elf.new"
+    eboot_elf = build_dir / f"eboot{mode_tag}.elf.new"
     eboot_bin = out_dir / "eboot.bin"
 
     _run_tool(
@@ -725,6 +727,20 @@ def link_and_package(
     if (build_dir / "aoc-0" / "aoc-index.bin").is_file():
         (out_dir / "aoc-0").mkdir(parents=True, exist_ok=True)
         shutil.copy2(build_dir / "aoc-0" / "aoc-index.bin", out_dir / "aoc-0" / "aoc-index.bin")
+
+    if mode == "vulkan":
+        caps_path = gen_ps5_dkb_ini.DEFAULT_CAPS_PATH
+        if not caps_path.is_file():
+            raise FileNotFoundError(f"Missing verified PS5 Vulkan caps JSON: {caps_path}")
+        caps_data = json.loads(caps_path.read_text(encoding="utf-8"))
+        ini_text = gen_ps5_dkb_ini.generate_dkb_ini(
+            caps=caps_data,
+            res="1920x1080",
+            hz=60,
+            frame_gen="off",
+        )
+        write_if_changed(out_dir / "dkb.ini", ini_text)
+        print(f"[ps5] Bundled {out_dir / 'dkb.ini'} from {caps_path.name}")
 
     return eboot_bin
 
