@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import struct
 import subprocess
@@ -305,3 +306,183 @@ def test_vulkan_fself_and_package_when_built() -> None:
     elf = BUILD_DKB / "llvm-pie-vulkan.elf"
     if elf.is_file():
         assert _unresolved_u_imports(elf) == []
+
+
+def test_write_ps5_shader_id_and_manifest_writes_locked_caps(tmp_path: Path) -> None:
+    mod = _import_prepare_shaders()
+    caps = mod.load_ps5_caps(CAPS_JSON)
+
+    # 1. Direct helper test with deterministic base_xlate_id
+    out_dir = tmp_path / "shader-cache-direct"
+    manifest = mod.write_ps5_shader_id_and_manifest(
+        out_dir=out_dir,
+        caps=caps,
+        base_xlate_id="c" * 64,
+    )
+    id_file = out_dir / "dkb_xlate.id"
+    manifest_file = out_dir / "ps5_shader_manifest.json"
+    assert id_file.is_file()
+    assert manifest_file.is_file()
+    assert id_file.read_text(encoding="ascii").strip() == "c" * 64
+
+    loaded = json.loads(manifest_file.read_text(encoding="utf-8"))
+    assert loaded == manifest
+    assert loaded["title_id"] == "PPSA99200"
+    assert loaded["vk_caps"] == caps["vk_caps"]
+    assert loaded["base_xlate_id"] == "c" * 64
+    assert loaded["effective_ps5_xlate_id"] == mod.compute_ps5_xlate_id(caps, base_xlate_id="c" * 64)
+
+    # 2. CLI --write-id writes real upstream base identity + locked PS5 manifest
+    cli_out = tmp_path / "shader-cache-cli"
+    res = subprocess.run(
+        [
+            sys.executable,
+            str(PREPARE_SHADERS_SCRIPT),
+            "--write-id",
+            "--caps",
+            str(CAPS_JSON),
+            "--out-dir",
+            str(cli_out),
+        ],
+        cwd=PROJECT_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"--write-id failed:\n{res.stdout}\n{res.stderr}"
+    cli_manifest = json.loads(res.stdout)
+    expected_base = mod.base_xlate_identity()
+    assert (cli_out / "dkb_xlate.id").read_text(encoding="ascii").strip() == expected_base
+    assert cli_manifest["base_xlate_id"] == expected_base
+    assert cli_manifest["effective_ps5_xlate_id"] == mod.compute_ps5_xlate_id(caps, base_xlate_id=expected_base)
+    assert cli_manifest["vk_caps"] == caps["vk_caps"]
+
+    # 3. Missing --xlate-dir fails cleanly without traceback when --verify-xlate is requested
+    missing_xlate = tmp_path / "missing-xlate"
+    fail_res = subprocess.run(
+        [
+            sys.executable,
+            str(PREPARE_SHADERS_SCRIPT),
+            "--verify-xlate",
+            "--xlate-dir",
+            str(missing_xlate),
+        ],
+        cwd=PROJECT_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert fail_res.returncode != 0
+    assert "Traceback" not in fail_res.stderr
+    assert "ERROR:" in fail_res.stderr
+
+
+def test_built_dkb_xlate_binary_and_shader_cache_manifest_when_present(tmp_path: Path) -> None:
+    xlate_dir = PROJECT_ROOT / "build" / "xlate"
+    xlate_bin = xlate_dir / ("dkb_xlate.exe" if os.name == "nt" else "dkb_xlate")
+    if not xlate_bin.is_file():
+        pytest.skip(f"{xlate_bin} not built yet (run prepare_ps5_shaders.py --build-xlate)")
+
+    mod = _import_prepare_shaders()
+    caps = mod.load_ps5_caps(CAPS_JSON)
+    expected_base = mod.base_xlate_identity()
+
+    assert xlate_bin.stat().st_size > 1_000_000, f"Unexpectedly small dkb_xlate: {xlate_bin}"
+    if os.name != "nt":
+        assert os.access(xlate_bin, os.X_OK), f"{xlate_bin} is not executable"
+
+    probe = mod.verify_xlate_binary(xlate_dir)
+    assert probe["verified"] is True
+    assert probe["xlate_id"] == expected_base
+    assert "probe-nvn2-c0: passed" in probe["probe_nvn2_c0"]
+    assert probe["serve_eof_returncode"] == 0
+
+    # Verify CLI --verify-xlate --write-manifest into isolated temp dir
+    tmp_cache = tmp_path / "shader-cache"
+    res = subprocess.run(
+        [
+            sys.executable,
+            str(PREPARE_SHADERS_SCRIPT),
+            "--verify-xlate",
+            "--write-manifest",
+            "--xlate-dir",
+            str(xlate_dir),
+            "--out-dir",
+            str(tmp_cache),
+        ],
+        cwd=PROJECT_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"--verify-xlate --write-manifest failed:\n{res.stdout}\n{res.stderr}"
+    payload = json.loads(res.stdout)
+    assert payload["base_xlate_id"] == expected_base
+    assert payload["effective_ps5_xlate_id"] == mod.compute_ps5_xlate_id(caps, base_xlate_id=expected_base)
+    assert payload["xlate_verification"]["verified"] is True
+    assert (tmp_cache / "dkb_xlate.id").read_text(encoding="ascii").strip() == expected_base
+
+    # If build/shader-cache/ exists, verify its locked manifest & id match caps
+    built_cache = PROJECT_ROOT / "build" / "shader-cache"
+    if (built_cache / "dkb_xlate.id").is_file():
+        assert (built_cache / "dkb_xlate.id").read_text(encoding="ascii").strip() == expected_base
+        built_manifest = json.loads((built_cache / "ps5_shader_manifest.json").read_text(encoding="utf-8"))
+        assert built_manifest["title_id"] == "PPSA99200"
+        assert built_manifest["vk_caps"] == caps["vk_caps"]
+        assert built_manifest["effective_ps5_xlate_id"] == mod.compute_ps5_xlate_id(
+            caps, base_xlate_id=expected_base
+        )
+
+
+def test_gen_ps_prompts_manifest_structure_when_generated() -> None:
+    western_dir = PROJECT_ROOT / "build" / "romfs-patches-ps"
+    nintendo_dir = PROJECT_ROOT / "build" / "romfs-patches-ps-nintendo"
+    if not (western_dir / "manifest.tsv").is_file() and not (nintendo_dir / "manifest.tsv").is_file():
+        pytest.skip("PlayStation prompt overlays not generated yet (requires external game dump)")
+
+    archive_re = re.compile(r"^Font/Font(_\w+)?\.Nin_Ounce_NVN2\.bfarc\.zs$")
+    hex64_re = re.compile(r"^[0-9a-f]{64}$")
+
+    for overlay_dir, expected_upstream_layout in (
+        (western_dir, "xbox"),
+        (nintendo_dir, "nintendo"),
+    ):
+        manifest_path = overlay_dir / "manifest.tsv"
+        assert manifest_path.is_file(), f"Missing prompt manifest: {manifest_path}"
+        lines = manifest_path.read_text(encoding="utf-8").splitlines()
+        assert len(lines) == 6, f"Expected 1 header + 5 archive rows in {manifest_path}, got {len(lines)}"
+        assert lines[0].startswith("# path\tsize\tsha256\toriginal_sha256")
+        assert f"--layout {expected_upstream_layout}" in lines[0]
+
+        seen_paths: set[str] = set()
+        for row in lines[1:]:
+            cols = row.split("\t")
+            assert len(cols) == 4, f"Expected 4 TSV columns in {manifest_path}: {row!r}"
+            rel_path, size_str, patched_sha, orig_sha = cols
+            assert archive_re.fullmatch(rel_path), f"Unexpected prompt archive path: {rel_path}"
+            assert rel_path not in seen_paths, f"Duplicate archive entry: {rel_path}"
+            seen_paths.add(rel_path)
+
+            assert hex64_re.fullmatch(patched_sha), f"Invalid sha256: {patched_sha}"
+            assert hex64_re.fullmatch(orig_sha), f"Invalid original_sha256: {orig_sha}"
+            assert patched_sha != orig_sha, f"Prompt archive {rel_path} appears unpatched"
+
+            archive_file = overlay_dir / rel_path
+            assert archive_file.is_file(), f"Missing patched archive listed in manifest: {archive_file}"
+            raw = archive_file.read_bytes()
+            assert len(raw) == int(size_str), f"Size mismatch for {archive_file}"
+            assert hashlib.sha256(raw).hexdigest() == patched_sha, f"SHA-256 mismatch for {archive_file}"
+
+    # Verify zero game files / archives / manifests are tracked by git
+    tracked = subprocess.run(
+        ["git", "-C", str(PROJECT_ROOT), "ls-files"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    for rel in tracked:
+        assert not rel.endswith(".bfarc.zs"), f"Game archive tracked in git: {rel}"
+        assert not rel.endswith("manifest.tsv"), f"Generated prompt manifest tracked in git: {rel}"
+        assert Path(rel).name not in ("dkb_xlate", "dkb_xlate.exe", "dkb_xlate.id"), (
+            f"Built translator artifact tracked in git: {rel}"
+        )
