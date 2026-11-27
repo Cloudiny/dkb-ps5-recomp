@@ -16,7 +16,7 @@ AppDir/
 .ninja_log
 
 # Local SDK & virtualenvs (never committed)
-third_party/ps5-sdk/
+third_party/ps5-sdk
 .venv/
 .local/
 __pycache__/
