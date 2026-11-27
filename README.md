@@ -41,7 +41,7 @@
 | **Fase 0 / Phase 0** | Toolchain PS5 + `smoke/dkb_ps5_smoke.c` | `phase-0-verified` | `docs/ps5_vk_caps.json` (`UMA_ZERO_COPY_OK`, `shadow_on = 0`) |
 | **Fase 1 / Phase 1** | Plataforma PS5 + memoria DMEM/FMEM + arranque headless | `phase-1-verified` | `build/libdkbrt_headless_ps5.a`, `out/PPSA99200-headless/eboot.bin` |
 | **Fase 2 / Phase 2** | Shaders RADV `NAVI21`, `VK_KHR_display`, `dkb.ini`, ASTC→BC1/BC3, FSR 3.1 | `phase-2-verified` | `effective_ps5_xlate_id`, `dkb_vk_dispatch.c`, `dkb_display_ps5.c` |
-| **Fase 3 / Phase 3** | DualSense 1P/2P + SixAxis, Audio `240↔256`, VP9, FG/FSR4, `PS5DkbBuilder` | `phase-3-verified` | `127` TUs (`build/libdkbrt_ps5.a` `9.87 MiB`), `out/PPSA99200-vulkan/eboot.bin` (`224.22 MiB`, `integrity: valid`, `0` unresolved `U`), `builder/` |
+| **Fase 3 / Phase 3** | DualSense 1P/2P + SixAxis, Audio `240↔256`, VP9, FG/FSR4, `PS5DkbBuilder` | `phase-3-verified` | `127` TUs (`build/libdkbrt_ps5.a` `9.89 MiB`), `out/PPSA99200-vulkan/eboot.bin` (`224.22 MiB`, `integrity: valid`, `0` unresolved `U`), `builder/` |
 
 ---
 

@@ -90,7 +90,8 @@ Configurado en `sce_sys/param.json` con `titleId: "PPSA99200"` y `attribute3: 0x
 ├── romfs-index.bin                    # Índice RomFS fusionado (base + update)
 ├── aoc-0/
 │   └── aoc-index.bin                  # Índice DLC
-├── romfs-patches-playstation/         # Prompts PlayStation (Font*.Nin_Ounce_NVN2.bfarc.zs)
+├── romfs-patches-ps/                  # Prompts PlayStation layout occidental (Font*.Nin_Ounce_NVN2.bfarc.zs)
+├── romfs-patches-ps-nintendo/         # Prompts PlayStation layout Nintendo (opcional)
 ├── saves/                             # Save-data HOS (fs_host.c) — PROTEGIDO en FTP
 ├── shader-cache/
 │   ├── shader-cache.pack              # Magia "TKSPACK1"

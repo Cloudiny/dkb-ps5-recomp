@@ -61,6 +61,9 @@ STRONG_REQUIRED_SYMBOLS: tuple[str, ...] = (
     "SDL_PollEvent",
     "text_entry_run",
     "dkb_pad_poll",
+    "dkb_pad_set_rumble_timed",
+    "dkb_watchdog_start",
+    "dkb_fg_bridge_note_frame",
 )
 
 
@@ -319,19 +322,21 @@ int main(void) {
     rc = run_chunk_test(480u, 50u);
     if (rc != 0) return rc;
 
-    /* Test F32 stereo push + clamping + pop_grain_256 */
+    /* Test F32 stereo push + clamping + NaN guard + pop_grain_256 */
     DkbAudioRing ring;
     dkb_audio_ring_init(&ring);
     float f32[256 * 2];
+    const float nan_val = 0.0f / 0.0f;
     for (uint32_t i = 0; i < 256u; ++i) {
-        f32[i * 2u + 0u] = (i == 0) ? 1.5f : (i == 1) ? -1.5f : 0.5f;
-        f32[i * 2u + 1u] = (i == 0) ? -1.0f : 0.25f;
+        f32[i * 2u + 0u] = (i == 0) ? 1.5f : (i == 1) ? -1.5f : (i == 2) ? nan_val : 0.5f;
+        f32[i * 2u + 1u] = (i == 0) ? -1.0f : (i == 2) ? nan_val : 0.25f;
     }
     if (dkb_audio_ring_push_f32(&ring, f32, 256u, 2) != 256u) return 12;
     int16_t out[256 * 2];
     if (!dkb_audio_ring_pop_grain_256(&ring, out)) return 13;
-    if (out[0] != 32767 || out[1] != -32767 || out[2] != -32767) {
-        fprintf(stderr, "clamp check failed: %d %d %d\n", out[0], out[1], out[2]);
+    if (out[0] != 32767 || out[1] != -32767 || out[2] != -32767 || out[4] != 0 || out[5] != 0) {
+        fprintf(stderr, "clamp/NaN check failed: %d %d %d %d %d\n",
+                out[0], out[1], out[2], out[4], out[5]);
         return 14;
     }
     printf("PASS f32_clamp\n");
@@ -435,6 +440,395 @@ def test_vulkan_runtime_links_phase3_peripherals_with_strong_symbols() -> None:
     }
     for sce_sym in ("scePadReadState", "sceAudioOutOutput", "sceUserServiceGetLoginUserIdList"):
         assert sce_sym in dyn_syms, f"Expected PS5 SDK import {sce_sym} in {VULKAN_LINK_ELF}"
+
+
+def test_vp9_get_frame_retains_planes_after_null_terminator_on_host(tmp_path: Path) -> None:
+    video_src = PS5_DIR / "dkb_video_ps5.c"
+    assert video_src.is_file(), f"Missing {video_src}"
+
+    host_cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+    assert host_cc is not None, "No host C compiler found for VP9 frame lifetime unit test"
+
+    harness_c = tmp_path / "test_vp9_lifetime.c"
+    harness_c.write_text(
+        r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define DKB_PS5_HOST_TEST 1
+#include "dkb_video_ps5.c"
+
+struct AVCodec { int dummy; };
+struct AVCodecContext {
+    int queued_frames;
+    int next_tag;
+};
+
+typedef struct MockAVPacket {
+    DkbAVPacketHead head;
+} MockAVPacket;
+
+typedef struct MockAVFrame {
+    DkbAVFrameHead head;
+    uint8_t *owned_buf;
+    size_t owned_sz;
+    int alive;
+    int unref_count;
+} MockAVFrame;
+
+const AVCodec ff_vp9_decoder = { 1 };
+static int g_frame_allocs = 0;
+static int g_frame_frees = 0;
+
+AVCodecContext *avcodec_alloc_context3(const AVCodec *codec) {
+    (void)codec;
+    return (AVCodecContext *)calloc(1, sizeof(AVCodecContext));
+}
+int avcodec_open2(AVCodecContext *avctx, const AVCodec *codec, AVDictionary **options) {
+    (void)avctx; (void)codec; (void)options;
+    return 0;
+}
+void avcodec_free_context(AVCodecContext **avctx) {
+    if (avctx && *avctx) {
+        free(*avctx);
+        *avctx = NULL;
+    }
+}
+void avcodec_flush_buffers(AVCodecContext *avctx) {
+    if (avctx) avctx->queued_frames = 0;
+}
+void *av_packet_alloc(void) {
+    return calloc(1, sizeof(MockAVPacket));
+}
+void av_packet_unref(void *pkt) {
+    MockAVPacket *p = (MockAVPacket *)pkt;
+    if (!p) return;
+    free(p->head.data);
+    memset(&p->head, 0, sizeof(p->head));
+}
+void av_packet_free(void **pkt) {
+    if (pkt && *pkt) {
+        av_packet_unref(*pkt);
+        free(*pkt);
+        *pkt = NULL;
+    }
+}
+int av_new_packet(void *pkt, int size) {
+    MockAVPacket *p = (MockAVPacket *)pkt;
+    if (!p || size <= 0) return -1;
+    p->head.data = (uint8_t *)calloc(1, (size_t)size);
+    if (!p->head.data) return -12;
+    p->head.size = size;
+    return 0;
+}
+AVFrame *av_frame_alloc(void) {
+    g_frame_allocs++;
+    return (AVFrame *)calloc(1, sizeof(MockAVFrame));
+}
+void av_frame_unref(AVFrame *frame) {
+    MockAVFrame *mf = (MockAVFrame *)frame;
+    if (!mf) return;
+    mf->unref_count++;
+    if (mf->owned_buf) {
+        /* Poison memory before free so any use-after-unref fails immediately. */
+        memset(mf->owned_buf, 0xDD, mf->owned_sz);
+        free(mf->owned_buf);
+        mf->owned_buf = NULL;
+        mf->owned_sz = 0;
+    }
+    memset(&mf->head, 0, sizeof(mf->head));
+    mf->alive = 0;
+}
+void av_frame_free(AVFrame **frame) {
+    if (frame && *frame) {
+        av_frame_unref(*frame);
+        free(*frame);
+        *frame = NULL;
+        g_frame_frees++;
+    }
+}
+int av_opt_set(void *obj, const char *name, const char *val, int search_flags) {
+    (void)obj; (void)name; (void)val; (void)search_flags;
+    return 0;
+}
+int av_opt_set_int(void *obj, const char *name, int64_t val, int search_flags) {
+    (void)obj; (void)name; (void)val; (void)search_flags;
+    return 0;
+}
+int av_strerror(int errnum, char *errbuf, size_t errbuf_size) {
+    if (errbuf && errbuf_size > 0) {
+        snprintf(errbuf, errbuf_size, "err=%d", errnum);
+    }
+    return 0;
+}
+void av_log_set_level(int level) { (void)level; }
+
+int avcodec_send_packet(AVCodecContext *avctx, const void *avpkt) {
+    if (!avctx || !avpkt) return 0;
+    const DkbAVPacketHead *ph = (const DkbAVPacketHead *)avpkt;
+    /* First byte encodes how many frames this packet/superframe emits. */
+    avctx->queued_frames = (ph->size > 0 && ph->data != NULL) ? (int)ph->data[0] : 1;
+    return 0;
+}
+
+int avcodec_receive_frame(AVCodecContext *avctx, AVFrame *frame) {
+    if (!avctx || !frame || avctx->queued_frames <= 0) {
+        return DKB_AVERROR_EAGAIN_LINUX;
+    }
+    avctx->queued_frames--;
+    avctx->next_tag++;
+    MockAVFrame *mf = (MockAVFrame *)frame;
+    const uint8_t tag = (uint8_t)(0x40 + avctx->next_tag);
+    const size_t y_sz = 16u * 16u;
+    const size_t uv_sz = 8u * 8u;
+    mf->owned_sz = y_sz + uv_sz * 2u;
+    mf->owned_buf = (uint8_t *)malloc(mf->owned_sz);
+    if (!mf->owned_buf) return DKB_AVERROR_ENOMEM;
+    memset(mf->owned_buf, tag, y_sz);
+    memset(mf->owned_buf + y_sz, (uint8_t)(tag + 1u), uv_sz);
+    memset(mf->owned_buf + y_sz + uv_sz, (uint8_t)(tag + 2u), uv_sz);
+
+    mf->head.data[0] = mf->owned_buf;
+    mf->head.data[1] = mf->owned_buf + y_sz;
+    mf->head.data[2] = mf->owned_buf + y_sz + uv_sz;
+    mf->head.linesize[0] = 16;
+    mf->head.linesize[1] = 8;
+    mf->head.linesize[2] = 8;
+    mf->head.width = 16;
+    mf->head.height = 16;
+    mf->head.format = DKB_AV_PIX_FMT_YUV420P;
+    mf->alive = 1;
+    return 0;
+}
+
+static int verify_packet_loop(vpx_codec_ctx_t *ctx, uint8_t frame_count, uint8_t expected_tag) {
+    uint8_t pkt[4] = { frame_count, 0xAA, 0xBB, 0xCC };
+    if (vpx_codec_decode(ctx, pkt, (unsigned int)sizeof(pkt), NULL, 0) != VPX_CODEC_OK) {
+        return 1;
+    }
+
+    /* Exact ov_codec.c:135-138 consumption pattern: loop until NULL, then read img->planes[0..2]. */
+    vpx_codec_iter_t it = NULL;
+    const vpx_image_t *img = NULL, *f = NULL;
+    while ((f = vpx_codec_get_frame(ctx, &it))) img = f;
+
+    if (img == NULL) return 2;
+    if (img->d_w != 16u || img->d_h != 16u) return 3;
+    if (!img->planes[0] || !img->planes[1] || !img->planes[2]) return 4;
+
+    DkbVpxPriv *priv = (DkbVpxPriv *)ctx->priv;
+    MockAVFrame *active = (MockAVFrame *)priv->frame;
+    if (!active || !active->alive || active->owned_buf == NULL) return 5;
+    if (img->planes[0] != active->head.data[0]) return 6;
+    if (img->planes[0][0] != expected_tag ||
+        img->planes[1][0] != (uint8_t)(expected_tag + 1u) ||
+        img->planes[2][0] != (uint8_t)(expected_tag + 2u)) {
+        fprintf(stderr, "plane data corrupted: got (%#x,%#x,%#x) expected (%#x,%#x,%#x)\n",
+                img->planes[0][0], img->planes[1][0], img->planes[2][0],
+                expected_tag, (unsigned)(expected_tag + 1u), (unsigned)(expected_tag + 2u));
+        return 7;
+    }
+    return 0;
+}
+
+int main(void) {
+    vpx_codec_ctx_t ctx;
+    vpx_codec_dec_cfg_t cfg = { 4u, 16u, 16u };
+    if (vpx_codec_dec_init(&ctx, vpx_codec_vp9_dx(), &cfg, 0) != VPX_CODEC_OK) {
+        return 10;
+    }
+    /* Single-frame packet -> tag 0x41 */
+    int rc = verify_packet_loop(&ctx, 1u, 0x41u);
+    if (rc != 0) return 20 + rc;
+    /* 2-frame superframe -> tags 0x42 (replaced), 0x43 (kept alive after terminating NULL) */
+    rc = verify_packet_loop(&ctx, 2u, 0x43u);
+    if (rc != 0) return 40 + rc;
+
+    if (vpx_codec_destroy(&ctx) != VPX_CODEC_OK) return 60;
+    if (g_frame_allocs != 2 || g_frame_frees != 2) {
+        fprintf(stderr, "frame leak: allocs=%d frees=%d\n", g_frame_allocs, g_frame_frees);
+        return 61;
+    }
+    printf("PASS vp9_frame_lifetime allocs=%d frees=%d\n", g_frame_allocs, g_frame_frees);
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+
+    exe = tmp_path / "test_vp9_lifetime"
+    compile_res = subprocess.run(
+        [
+            host_cc,
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            f"-I{PS5_DIR}",
+            f"-I{PS5_INCLUDE_DIR}",
+            str(harness_c),
+            "-o",
+            str(exe),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert compile_res.returncode == 0, (
+        f"Host VP9 lifetime test compile failed:\n{compile_res.stdout}\n{compile_res.stderr}"
+    )
+
+    run_res = subprocess.run([str(exe)], capture_output=True, text=True, check=False)
+    assert run_res.returncode == 0, (
+        f"Host VP9 lifetime test failed (rc={run_res.returncode}):\n"
+        f"stdout:\n{run_res.stdout}\nstderr:\n{run_res.stderr}"
+    )
+    assert "PASS vp9_frame_lifetime allocs=2 frees=2" in run_res.stdout
+
+
+def test_dualsense_rumble_timed_expiry_on_host(tmp_path: Path) -> None:
+    input_src = PS5_DIR / "dkb_input_ps5.c"
+    assert input_src.is_file(), f"Missing {input_src}"
+
+    host_cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+    assert host_cc is not None, "No host C compiler found for DualSense rumble unit test"
+
+    harness_c = tmp_path / "test_pad_rumble.c"
+    harness_c.write_text(
+        r"""
+#define _POSIX_C_SOURCE 200809L
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+#include "dkb_input_ps5.c"
+
+static int g_vib_calls = 0;
+static DkbPs5PadVibration g_last_vib = { 0u, 0u };
+
+int32_t sceUserServiceInitialize(const void *params) { (void)params; return 0; }
+int32_t sceUserServiceGetInitialUser(int32_t *user_id) {
+    if (user_id) *user_id = 1001;
+    return 0;
+}
+int32_t sceUserServiceGetLoginUserIdList(DkbPs5UserIdList *list) {
+    if (!list) return -1;
+    list->user_id[0] = 1001;
+    list->user_id[1] = -1;
+    list->user_id[2] = -1;
+    list->user_id[3] = -1;
+    return 0;
+}
+int32_t scePadInit(void) { return 0; }
+int32_t scePadOpen(int32_t user_id, int32_t type, int32_t index, const void *param) {
+    (void)type; (void)index; (void)param;
+    return (user_id == 1001) ? 7 : -1;
+}
+int32_t scePadGetHandle(int32_t user_id, int32_t type, int32_t index) {
+    (void)user_id; (void)type; (void)index;
+    return -1;
+}
+int32_t scePadClose(int32_t handle) { (void)handle; return 0; }
+int32_t scePadReadState(int32_t handle, void *data) {
+    (void)handle;
+    DkbPs5PadData *d = (DkbPs5PadData *)data;
+    memset(d, 0, sizeof(*d));
+    d->lx = 128u; d->ly = 128u; d->rx = 128u; d->ry = 128u;
+    d->connected = 1;
+    return 0;
+}
+int32_t scePadSetVibration(int32_t handle, const void *param) {
+    (void)handle;
+    const DkbPs5PadVibration *v = (const DkbPs5PadVibration *)param;
+    g_vib_calls++;
+    g_last_vib = *v;
+    return 0;
+}
+int32_t scePadSetVibrationMode(int32_t handle, int32_t mode) {
+    (void)handle; (void)mode;
+    return 0;
+}
+int32_t scePadSetMotionSensorState(int32_t handle, bool enable) {
+    (void)handle; (void)enable;
+    return 0;
+}
+
+int main(void) {
+    if (!dkb_pad_init()) return 1;
+
+    /* Start timed rumble for 25 ms */
+    if (!dkb_pad_set_rumble_timed(0, 0xCCu, 0x44u, 25u)) return 2;
+    if (g_vib_calls != 1 || g_last_vib.large_motor != 0xCCu || g_last_vib.small_motor != 0x44u) {
+        fprintf(stderr, "initial rumble mismatch: calls=%d (%#x,%#x)\n",
+                g_vib_calls, g_last_vib.large_motor, g_last_vib.small_motor);
+        return 3;
+    }
+
+    /* Immediate poll must NOT clear vibration early */
+    (void)dkb_pad_poll();
+    if (g_last_vib.large_motor != 0xCCu || g_last_vib.small_motor != 0x44u) {
+        fprintf(stderr, "rumble cleared prematurely\n");
+        return 4;
+    }
+
+    /* Sleep 40 ms (> 25 ms deadline) and poll -> must auto-clear to {0, 0} */
+    struct timespec req = { 0, 40000000L };
+    nanosleep(&req, NULL);
+    (void)dkb_pad_poll();
+    if (g_vib_calls != 2 || g_last_vib.large_motor != 0u || g_last_vib.small_motor != 0u) {
+        fprintf(stderr, "rumble did not expire: calls=%d (%#x,%#x)\n",
+                g_vib_calls, g_last_vib.large_motor, g_last_vib.small_motor);
+        return 5;
+    }
+
+    /* Subsequent poll must NOT spam redundant zero-vibration calls */
+    (void)dkb_pad_poll();
+    if (g_vib_calls != 2) {
+        fprintf(stderr, "redundant vibration clear calls: %d\n", g_vib_calls);
+        return 6;
+    }
+
+    dkb_pad_shutdown();
+    printf("PASS rumble_timed_expiry calls=%d\n", g_vib_calls);
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+
+    exe = tmp_path / "test_pad_rumble"
+    compile_res = subprocess.run(
+        [
+            host_cc,
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fshort-wchar",
+            f"-I{PS5_DIR}",
+            str(harness_c),
+            "-pthread",
+            "-o",
+            str(exe),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert compile_res.returncode == 0, (
+        f"Host DualSense rumble test compile failed:\n{compile_res.stdout}\n{compile_res.stderr}"
+    )
+
+    run_res = subprocess.run([str(exe)], capture_output=True, text=True, check=False)
+    assert run_res.returncode == 0, (
+        f"Host DualSense rumble test failed (rc={run_res.returncode}):\n"
+        f"stdout:\n{run_res.stdout}\nstderr:\n{run_res.stderr}"
+    )
+    assert "PASS rumble_timed_expiry calls=3" in run_res.stdout
 
 
 def test_build_dkb_ps5_wires_ffmpeg_archives_for_vulkan() -> None:

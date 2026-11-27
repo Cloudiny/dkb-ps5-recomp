@@ -64,6 +64,7 @@ extern PFN_vkVoidFunction vk_icdGetInstanceProcAddr(VkInstance instance, const c
     __attribute__((weak));
 extern void rt_log(const char *fmt, ...) __attribute__((weak, format(printf, 1, 2)));
 extern const char *cfg_get(const char *name) __attribute__((weak));
+extern int dkb_watchdog_start(void) __attribute__((weak));
 
 static int g_width = 1920;
 static int g_height = 1080;
@@ -306,6 +307,9 @@ int wsys_open(void) {
     }
     want_display_size(&g_width, &g_height);
     g_opened = 1;
+    if (dkb_watchdog_start != NULL) {
+        (void)dkb_watchdog_start();
+    }
     if (rt_log != NULL) {
         rt_log("ps5_wsys: wsys_open OK (%dx%d)", g_width, g_height);
     }

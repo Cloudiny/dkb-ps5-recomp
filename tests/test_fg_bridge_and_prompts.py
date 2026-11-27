@@ -272,7 +272,7 @@ def test_gen_ps_prompts_cli_check_dry_run_and_missing_romfs(tmp_path: Path) -> N
 
     # 2. Missing RomFS directory produces clean error and non-zero exit (no traceback)
     missing_romfs = tmp_path / "does-not-exist"
-    out_dir = tmp_path / "romfs-patches-playstation"
+    out_dir = tmp_path / "romfs-patches-ps"
     missing_res = subprocess.run(
         [
             sys.executable,
@@ -294,12 +294,39 @@ def test_gen_ps_prompts_cli_check_dry_run_and_missing_romfs(tmp_path: Path) -> N
     assert "ERROR" in missing_res.stderr or "not found" in missing_res.stderr.lower()
 
     # 3. --dry-run on a mock loose RomFS Font tree succeeds without writing output files
+    #    and resolves upstream romfs.c:500-525 default output directories per layout.
     mock_romfs = tmp_path / "mock_romfs"
     (mock_romfs / "Font").mkdir(parents=True)
     (mock_romfs / "Font" / "Font.Nin_Ounce_NVN2.bfarc.zs").write_bytes(b"stub")
 
-    for layout, expected_upstream in (("western", "xbox"), ("nintendo", "nintendo")):
+    for layout, expected_upstream, expected_dir_name in (
+        ("western", "xbox", "romfs-patches-ps"),
+        ("nintendo", "nintendo", "romfs-patches-ps-nintendo"),
+    ):
         dry_res = subprocess.run(
+            [
+                sys.executable,
+                str(GEN_PS_PROMPTS_SCRIPT),
+                "--romfs-dir",
+                str(mock_romfs),
+                "--layout",
+                layout,
+                "--dry-run",
+            ],
+            cwd=PROJECT_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert dry_res.returncode == 0, (
+            f"--dry-run failed for layout={layout}:\nstdout:\n{dry_res.stdout}\nstderr:\n{dry_res.stderr}"
+        )
+        assert expected_upstream in dry_res.stdout
+        assert dry_res.stdout.strip().endswith(f"/{expected_dir_name}"), (
+            f"Expected default out dir ending in /{expected_dir_name}, got: {dry_res.stdout!r}"
+        )
+
+        dry_explicit = subprocess.run(
             [
                 sys.executable,
                 str(GEN_PS_PROMPTS_SCRIPT),
@@ -316,13 +343,14 @@ def test_gen_ps_prompts_cli_check_dry_run_and_missing_romfs(tmp_path: Path) -> N
             text=True,
             check=False,
         )
-        assert dry_res.returncode == 0, (
-            f"--dry-run failed for layout={layout}:\nstdout:\n{dry_res.stdout}\nstderr:\n{dry_res.stderr}"
-        )
-        assert expected_upstream in dry_res.stdout
+        assert dry_explicit.returncode == 0
         assert not out_dir.exists(), "--dry-run must not create --out-dir"
 
 
 def test_build_runtime_ps5_wires_fg_bridge_in_vulkan_mode() -> None:
     text = BUILD_RUNTIME_SCRIPT.read_text(encoding="utf-8")
     assert "dkb_fg_bridge.c" in text
+    display_text = (PS5_DIR / "dkb_display_ps5.c").read_text(encoding="utf-8")
+    assert "dkb_watchdog_start" in display_text
+    dispatch_text = (PS5_DIR / "dkb_vk_dispatch.c").read_text(encoding="utf-8")
+    assert "dkb_fg_bridge_note_frame" in dispatch_text

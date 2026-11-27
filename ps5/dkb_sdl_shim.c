@@ -35,6 +35,12 @@ extern int16_t dkb_pad_axis(int slot, int axis);
 extern int dkb_pad_set_motion(int slot, int enable);
 extern int dkb_pad_get_sensor(int slot, int is_gyro, float out[3]);
 extern int dkb_pad_set_rumble(int slot, uint16_t low_freq, uint16_t high_freq);
+extern int dkb_pad_set_rumble_timed(
+    int slot,
+    uint8_t low_motor,
+    uint8_t high_motor,
+    uint32_t duration_ms
+);
 
 typedef struct DkbAudioOutStream DkbAudioOutStream;
 typedef void (*DkbAudioPullFn)(void *userdata, void *stream_handle, int additional_bytes, int total_bytes);
@@ -611,11 +617,15 @@ bool SDLCALL SDL_RumbleGamepad(
     Uint16 high_frequency_rumble,
     Uint32 duration_ms
 ) {
-    (void)duration_ms;
     if (gamepad == NULL) {
         return false;
     }
-    return dkb_pad_set_rumble(gamepad->slot, low_frequency_rumble, high_frequency_rumble) != 0;
+    return dkb_pad_set_rumble_timed(
+               gamepad->slot,
+               (uint8_t)(low_frequency_rumble >> 8),
+               (uint8_t)(high_frequency_rumble >> 8),
+               (uint32_t)duration_ms
+           ) != 0;
 }
 
 bool SDLCALL SDL_RumbleGamepadTriggers(

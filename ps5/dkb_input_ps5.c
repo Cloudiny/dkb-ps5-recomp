@@ -12,10 +12,12 @@
 #include "dkb_plat_ps5.h"
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <time.h>
 
 /* ---- PS5 libSceUserService & libScePad ABI declarations (in exported.txt) ---- */
 
@@ -114,12 +116,23 @@ typedef struct DkbPadSlot {
     int32_t handle;
     int connected;
     int motion_enabled;
+    int rumble_active;
+    uint64_t rumble_end_ns;
     DkbPs5PadData state;
 } DkbPadSlot;
 
 static pthread_mutex_t g_pad_lock = PTHREAD_MUTEX_INITIALIZER;
-static int g_pad_initialized = 0;
+static _Atomic int g_pad_initialized = 0;
 static DkbPadSlot g_slots[DKB_PAD_MAX_PLAYERS];
+
+static uint64_t pad_now_ns(void) {
+    struct timespec ts;
+    memset(&ts, 0, sizeof(ts));
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0u;
+    }
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
 
 static void pad_slot_reset(DkbPadSlot *slot) {
     memset(slot, 0, sizeof(*slot));
@@ -240,7 +253,7 @@ int dkb_input_probe_init(void) {
 
 int dkb_pad_init(void) {
     pthread_mutex_lock(&g_pad_lock);
-    if (!g_pad_initialized) {
+    if (!atomic_load_explicit(&g_pad_initialized, memory_order_acquire)) {
         for (int s = 0; s < DKB_PAD_MAX_PLAYERS; ++s) {
             pad_slot_reset(&g_slots[s]);
         }
@@ -252,7 +265,7 @@ int dkb_pad_init(void) {
             (void)pad_open_slot_locked(0, initial_uid);
         }
         pad_rescan_locked();
-        g_pad_initialized = 1;
+        atomic_store_explicit(&g_pad_initialized, 1, memory_order_release);
     }
     const int ok = (g_slots[0].handle >= 0 || g_slots[1].handle >= 0) ? 1 : 0;
     pthread_mutex_unlock(&g_pad_lock);
@@ -261,7 +274,7 @@ int dkb_pad_init(void) {
 
 void dkb_pad_rescan(void) {
     pthread_mutex_lock(&g_pad_lock);
-    if (!g_pad_initialized) {
+    if (!atomic_load_explicit(&g_pad_initialized, memory_order_acquire)) {
         pthread_mutex_unlock(&g_pad_lock);
         (void)dkb_pad_init();
         return;
@@ -277,15 +290,24 @@ void dkb_pad_rescan(void) {
 }
 
 int dkb_pad_poll(void) {
-    if (!g_pad_initialized) {
+    if (!atomic_load_explicit(&g_pad_initialized, memory_order_acquire)) {
         (void)dkb_pad_init();
     }
 
+    const uint64_t now_ns = pad_now_ns();
     int connected_count = 0;
     pthread_mutex_lock(&g_pad_lock);
     for (int s = 0; s < DKB_PAD_MAX_PLAYERS; ++s) {
         if (g_slots[s].handle < 0) {
             continue;
+        }
+        if (g_slots[s].rumble_active &&
+            g_slots[s].rumble_end_ns != 0u &&
+            now_ns >= g_slots[s].rumble_end_ns) {
+            DkbPs5PadVibration zero = {0u, 0u};
+            (void)scePadSetVibration(g_slots[s].handle, &zero);
+            g_slots[s].rumble_active = 0;
+            g_slots[s].rumble_end_ns = 0u;
         }
         DkbPs5PadData data;
         memset(&data, 0, sizeof(data));
@@ -413,7 +435,12 @@ int dkb_pad_get_sensor(int slot, int is_gyro, float out[3]) {
     return ok;
 }
 
-int dkb_pad_set_rumble(int slot, uint16_t low_freq, uint16_t high_freq) {
+int dkb_pad_set_rumble_timed(
+    int slot,
+    uint8_t low_motor,
+    uint8_t high_motor,
+    uint32_t duration_ms
+) {
     if (slot < 0 || slot >= DKB_PAD_MAX_PLAYERS) {
         return 0;
     }
@@ -421,12 +448,35 @@ int dkb_pad_set_rumble(int slot, uint16_t low_freq, uint16_t high_freq) {
     int ok = 0;
     if (g_slots[slot].handle >= 0) {
         DkbPs5PadVibration vib;
-        vib.large_motor = (uint8_t)(low_freq >> 8);
-        vib.small_motor = (uint8_t)(high_freq >> 8);
+        vib.large_motor = low_motor;
+        vib.small_motor = high_motor;
         ok = (scePadSetVibration(g_slots[slot].handle, &vib) == 0) ? 1 : 0;
+        if (ok) {
+            if (low_motor != 0u || high_motor != 0u) {
+                g_slots[slot].rumble_active = 1;
+                if (duration_ms > 0u) {
+                    const uint64_t now_ns = pad_now_ns();
+                    g_slots[slot].rumble_end_ns = now_ns + (uint64_t)duration_ms * 1000000ULL;
+                } else {
+                    g_slots[slot].rumble_end_ns = 0u;
+                }
+            } else {
+                g_slots[slot].rumble_active = 0;
+                g_slots[slot].rumble_end_ns = 0u;
+            }
+        }
     }
     pthread_mutex_unlock(&g_pad_lock);
     return ok;
+}
+
+int dkb_pad_set_rumble(int slot, uint16_t low_freq, uint16_t high_freq) {
+    return dkb_pad_set_rumble_timed(
+        slot,
+        (uint8_t)(low_freq >> 8),
+        (uint8_t)(high_freq >> 8),
+        0u
+    );
 }
 
 int dkb_pad_menu_combo(int slot) {
@@ -444,6 +494,6 @@ void dkb_pad_shutdown(void) {
     for (int s = 0; s < DKB_PAD_MAX_PLAYERS; ++s) {
         pad_close_slot_locked(s);
     }
-    g_pad_initialized = 0;
+    atomic_store_explicit(&g_pad_initialized, 0, memory_order_release);
     pthread_mutex_unlock(&g_pad_lock);
 }
