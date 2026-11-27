@@ -28,9 +28,17 @@ _Static_assert(sizeof(wchar_t) == 2, "PS5 x86_64-sie-ps5 ABI requires 16-bit wch
 #define DKB_PS5_FMEM_BUDGET_MB 450u
 
 #define DKB_PS5_PAGE_SIZE 0x4000u
+#define DKB_PS5_DIRECT_UNIT 0x10000u
 #define DKB_PS5_GUEST_VA_LIMIT (1ULL << 39)
 #define DKB_PS5_HOST_STACK_B (2u << 20)
 #define DKB_PS5_GUEST_STACK_B (4u << 20)
+#define DKB_PS5_MIN_STACK_B (256u << 10)
+
+#define DKB_PS5_DATA_ROOT "/data/dkb-ps5"
+#define DKB_PS5_SAVES_ROOT "/data/dkb-ps5/saves"
+#define DKB_PS5_LOGS_DIR "/data/dkb-ps5/logs"
+#define DKB_PS5_LOG_PATH "/data/dkb-ps5/logs/dkb.log"
+#define DKB_PS5_TMP_DIR "/data/dkb-ps5/tmp"
 
 typedef struct DkbPs5Arena {
     uint64_t dmem_total_bytes;
@@ -42,8 +50,28 @@ typedef struct DkbPs5Arena {
     int floor_ok;
 } DkbPs5Arena;
 
+typedef struct DkbPs5HeapInfo {
+    uint64_t mapped_bytes;
+    uint64_t peak_bytes;
+    uint64_t in_use_bytes;
+    uint64_t libc_fallbacks;
+    uint32_t arenas;
+    uint32_t segments;
+} DkbPs5HeapInfo;
+
 int dkb_mem_query_arena(DkbPs5Arena *out);
 int dkb_mem_avail_floor_ok(const DkbPs5Arena *arena);
+int dkb_mem_query_heap(DkbPs5HeapInfo *out);
+
+void dkb_ps5_init_platform(void);
+void dkb_ps5_set_async_preempt(int enabled);
+int dkb_ps5_get_async_preempt(void);
+void dkb_ps5_set_demand_commit(int enabled);
+int dkb_ps5_get_demand_commit(void);
+size_t dkb_ps5_stack_cap_for_name(const char *name, size_t requested);
+int dkb_ps5_user_save_dir(char *out, size_t cap);
+void dkb_ps5_klog(const char *msg);
+
 int dkb_display_probe_init(void);
 int dkb_input_probe_init(void);
 int dkb_audio_probe_init(void);
