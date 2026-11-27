@@ -52,11 +52,19 @@
    ```bash
    pytest -v
    ```
-2. **Construir y verificar el AppImage autónomo en Linux / Build & verify standalone Linux AppImage:**
+2. **Construir y verificar el AppImage compacto en Linux / Build & verify compact Linux AppImage (`~7 MiB`):**
+   > **ES:** El AppImage compacto (`~7 MiB`, sin archivos del juego) utiliza el `python3` del sistema anfitrión (solo biblioteca estándar para la CLI; `PyQt6` del sistema para la GUI). En modo AppImage, las rutas mutables por defecto (`--title-dir`, `--prompts-dir`, `--shaders-dir`) se anclan al directorio de trabajo actual (`$PWD`) en lugar del montaje de solo lectura, y `--build` requiere `DKB_PS5_SDK_SRC` y `DKB_UPSTREAM_SRC` apuntando al SDK de PS5 y a `dkb-pc-recomp` (añade `--appimage-extract-and-run` si FUSE no está disponible):
+   >
+   > **EN:** The compact `~7 MiB` game-free AppImage uses the host `python3` interpreter (stdlib-only for CLI; host `PyQt6` for GUI). In AppImage mode, mutable default paths (`--title-dir`, `--prompts-dir`, `--shaders-dir`) anchor to the current working directory (`$PWD`) instead of the read-only mount, and `--build` uses external `DKB_PS5_SDK_SRC` and `DKB_UPSTREAM_SRC` (add `--appimage-extract-and-run` when FUSE is unavailable):
    ```bash
    python3 scripts/make_appimage.py
-   ./out/PS5DkbBuilder-v0.1.0-linux-x64.AppImage --appimage-extract-and-run --check
-   ./out/PS5DkbBuilder-v0.1.0-linux-x64.AppImage --appimage-extract-and-run --show-layout
+   ./out/PS5DkbBuilder-v0.1.0-linux-x64.AppImage --check --lang en
+   ./out/PS5DkbBuilder-v0.1.0-linux-x64.AppImage --show-layout
+   ./out/PS5DkbBuilder-v0.1.0-linux-x64.AppImage --gui --lang es
+   DKB_PS5_SDK_SRC=/path/to/ps5-sdk DKB_UPSTREAM_SRC=/path/to/dkb-pc-recomp \
+     ./out/PS5DkbBuilder-v0.1.0-linux-x64.AppImage --build --game-dir /path/to/dkb-dump --res 1920x1080 --hz 60 --frame-gen off --include-prompts
+   ./out/PS5DkbBuilder-v0.1.0-linux-x64.AppImage --deploy-ftp <PS5_IP> --port 2121 --dry-run
+   ./out/PS5DkbBuilder-v0.1.0-linux-x64.AppImage --deploy-ftp <PS5_IP> --port 2121 --include-prompts --include-shaders
    ```
 3. **Verificar entorno, SDK y artefactos con `PS5DkbBuilder` / Check readiness:**
    ```bash

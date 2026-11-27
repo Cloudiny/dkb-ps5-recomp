@@ -22,6 +22,7 @@ from builder.ftp_deploy import (
     DEFAULT_TITLE_DIR,
     default_prompts_dir,
     deploy_full_title,
+    prompts_dir_name_for_layout,
 )
 
 UPSTREAM_ROOT = PROJECT_ROOT.parent / "dkb-pc-recomp"
@@ -33,6 +34,50 @@ XLATE_BIN = PROJECT_ROOT / "build" / "xlate" / "dkb_xlate"
 VULKAN_EBOOT = PROJECT_ROOT / "out" / f"{TITLE_ID}-vulkan" / "eboot.bin"
 
 
+def is_appimage_mode() -> bool:
+    """Return True when running inside the PS5DkbBuilder AppImage."""
+    return bool(os.environ.get("DKB_APPIMAGE_ROOT", "").strip())
+
+
+def default_title_dir() -> Path:
+    """Return mutable default PPSA99200 output directory (cwd in AppImage mode)."""
+    if is_appimage_mode():
+        return Path.cwd() / "out" / f"{TITLE_ID}-vulkan"
+    return DEFAULT_TITLE_DIR
+
+
+def default_cli_prompts_dir(layout: str = "western") -> Path:
+    """Return mutable default PlayStation prompt overlay directory (cwd in AppImage mode)."""
+    if is_appimage_mode():
+        return Path.cwd() / "build" / prompts_dir_name_for_layout(layout)
+    return default_prompts_dir(layout)
+
+
+def default_shaders_dir() -> Path:
+    """Return mutable default PS5 shader cache directory (cwd in AppImage mode)."""
+    if is_appimage_mode():
+        return Path.cwd() / "build" / "shader-cache"
+    return DEFAULT_SHADER_CACHE_DIR
+
+
+def _is_valid_sdk(sdk_dir: Path) -> bool:
+    return all(
+        (sdk_dir / rel).is_file()
+        for rel in (
+            "kit/kit.json",
+            "tools/bin/clang",
+            "tools/bin/ld.lld",
+            "tools/bin/ps5-native-tool",
+        )
+    )
+
+
+def _is_valid_upstream(upstream_root: Path) -> bool:
+    return (upstream_root / "runtime").is_dir() and (
+        upstream_root / "tools" / "dkb_ps_prompts.py"
+    ).is_file()
+
+
 def resolve_sdk_dir() -> Path:
     """Resolve PS5 SDK directory via DKB_PS5_SDK_SRC, bundled path, or cwd in AppImage mode."""
     env_sdk = os.environ.get("DKB_PS5_SDK_SRC", "").strip()
@@ -40,7 +85,7 @@ def resolve_sdk_dir() -> Path:
         return Path(env_sdk).expanduser()
     if SDK_DIR.exists():
         return SDK_DIR
-    if os.environ.get("DKB_APPIMAGE_ROOT", "").strip():
+    if is_appimage_mode():
         cwd_sdk = Path.cwd() / "third_party" / "ps5-sdk"
         if cwd_sdk.exists():
             return cwd_sdk
@@ -54,7 +99,7 @@ def resolve_upstream_root() -> Path:
         return Path(env_upstream).expanduser()
     if UPSTREAM_ROOT.exists():
         return UPSTREAM_ROOT
-    if os.environ.get("DKB_APPIMAGE_ROOT", "").strip():
+    if is_appimage_mode():
         cwd_upstream = Path.cwd().parent / "dkb-pc-recomp"
         if cwd_upstream.exists():
             return cwd_upstream
@@ -80,6 +125,14 @@ MESSAGES: dict[str, dict[str, str]] = {
         "available": "AVAILABLE",
         "layout_header": f"PS5 Target Layout ({TITLE_ID}):",
         "need_game_dir": "ERROR: --game-dir (or DKB_GAME_DIR env var) is required for --build.",
+        "need_sdk_env": (
+            "ERROR: Valid PS5 SDK not found at {path}. "
+            "Set DKB_PS5_SDK_SRC=/path/to/ps5-sdk before running --build."
+        ),
+        "need_upstream_env": (
+            "ERROR: Valid upstream dkb-pc-recomp repo not found at {path}. "
+            "Set DKB_UPSTREAM_SRC=/path/to/dkb-pc-recomp before running --build."
+        ),
         "build_done": "Build + artwork + dkb.ini completed:",
         "deploy_done": "Deploy summary",
         "no_action": "Specify --check, --show-layout, --build, or --deploy-ftp <IP>. Use --help for options.",
@@ -103,6 +156,14 @@ MESSAGES: dict[str, dict[str, str]] = {
         "available": "DISPONIBLE",
         "layout_header": f"Estructura de Rutas en PS5 ({TITLE_ID}):",
         "need_game_dir": "ERROR: --game-dir (o la variable DKB_GAME_DIR) es obligatorio para --build.",
+        "need_sdk_env": (
+            "ERROR: No se encontró un SDK de PS5 válido en {path}. "
+            "Define DKB_PS5_SDK_SRC=/ruta/al/ps5-sdk antes de ejecutar --build."
+        ),
+        "need_upstream_env": (
+            "ERROR: No se encontró un repositorio dkb-pc-recomp válido en {path}. "
+            "Define DKB_UPSTREAM_SRC=/ruta/a/dkb-pc-recomp antes de ejecutar --build."
+        ),
         "build_done": "Compilación + arte + dkb.ini completados:",
         "deploy_done": "Resumen de despliegue",
         "no_action": "Indica --check, --show-layout, --build o --deploy-ftp <IP>. Usa --help para ver opciones.",
@@ -112,23 +173,18 @@ MESSAGES: dict[str, dict[str, str]] = {
 
 def collect_readiness() -> dict[str, Any]:
     """Probe local PS5 toolchain, isolated headers, upstream repo, and built artifacts."""
-    appimage_mode = bool(os.environ.get("DKB_APPIMAGE_ROOT", "").strip())
+    appimage_mode = is_appimage_mode()
     sdk_dir = resolve_sdk_dir()
     upstream_root = resolve_upstream_root()
 
-    kit_json = sdk_dir / "kit" / "kit.json"
-    clang_bin = sdk_dir / "tools" / "bin" / "clang"
-    lld_bin = sdk_dir / "tools" / "bin" / "ld.lld"
-    native_tool = sdk_dir / "tools" / "bin" / "ps5-native-tool"
-    sdk_ok = all(p.is_file() for p in (kit_json, clang_bin, lld_bin, native_tool))
+    sdk_ok = _is_valid_sdk(sdk_dir)
 
+    headers_bundled = HEADERS_DIR.exists()
     vma_hdr = HEADERS_DIR / "vma" / "vk_mem_alloc.h"
     zstd_hdr = HEADERS_DIR / "zstd.h"
     headers_ok = vma_hdr.is_file() and zstd_hdr.is_file()
 
-    upstream_rt = upstream_root / "runtime"
-    upstream_prompts = upstream_root / "tools" / "dkb_ps_prompts.py"
-    upstream_ok = upstream_rt.is_dir() and upstream_prompts.is_file()
+    upstream_ok = _is_valid_upstream(upstream_root)
 
     caps_ok = CAPS_PATH.is_file()
     caps_summary = ""
@@ -148,8 +204,9 @@ def collect_readiness() -> dict[str, Any]:
     xlate_ok = XLATE_BIN.is_file()
     xlate_size = XLATE_BIN.stat().st_size if xlate_ok else 0
 
-    eboot_ok = VULKAN_EBOOT.is_file()
-    eboot_size = VULKAN_EBOOT.stat().st_size if eboot_ok else 0
+    eboot_path = default_title_dir() / "eboot.bin"
+    eboot_ok = eboot_path.is_file()
+    eboot_size = eboot_path.stat().st_size if eboot_ok else 0
 
     dotnet_bin = shutil.which("dotnet")
     dotnet_version = ""
@@ -164,6 +221,7 @@ def collect_readiness() -> dict[str, Any]:
         "appimage_mode": appimage_mode,
         "sdk_dir": str(sdk_dir),
         "sdk_ok": sdk_ok,
+        "headers_bundled": headers_bundled,
         "headers_ok": headers_ok,
         "upstream_root": str(upstream_root),
         "upstream_ok": upstream_ok,
@@ -173,6 +231,7 @@ def collect_readiness() -> dict[str, Any]:
         "runtime_size": runtime_size,
         "xlate_ok": xlate_ok,
         "xlate_size": xlate_size,
+        "eboot_path": str(eboot_path),
         "eboot_ok": eboot_ok,
         "eboot_size": eboot_size,
         "dotnet_ok": bool(dotnet_version),
@@ -230,7 +289,7 @@ def format_check_report(info: dict[str, Any], lang: str = "en") -> tuple[str, in
         t["not_built"],
         f"{info['eboot_size']:,} B ({info['eboot_size'] / (1024 * 1024):.2f} MiB)"
         if info["eboot_ok"]
-        else str(VULKAN_EBOOT),
+        else info.get("eboot_path", str(VULKAN_EBOOT)),
     )
     _row(
         t["dotnet"],
@@ -242,7 +301,7 @@ def format_check_report(info: dict[str, Any], lang: str = "en") -> tuple[str, in
     _row(t["pyqt6"], info["pyqt6_ok"], t["available"], t["missing"])
 
     if appimage_mode:
-        headers_required = HEADERS_DIR.exists()
+        headers_required = bool(info.get("headers_bundled", False))
         core_ok = bool(info["caps_ok"]) and (bool(info["headers_ok"]) if headers_required else True)
     else:
         core_ok = info["sdk_ok"] and info["headers_ok"] and info["upstream_ok"] and info["caps_ok"]
@@ -294,7 +353,14 @@ def run_build_pipeline(
     jobs: int | None = None,
 ) -> Path:
     """Invoke build_dkb_ps5.py --mode vulkan, gen_ps5_dkb_ini.py, artwork, and optional prompts."""
-    resolved_prompts_dir = prompts_dir if prompts_dir is not None else default_prompts_dir(prompts_layout)
+    resolved_prompts_dir = (
+        prompts_dir if prompts_dir is not None else default_cli_prompts_dir(prompts_layout)
+    )
+    sub_cwd = Path.cwd() if is_appimage_mode() else PROJECT_ROOT
+    env = os.environ.copy()
+    env["DKB_PS5_SDK_SRC"] = str(resolve_sdk_dir())
+    env["DKB_UPSTREAM_SRC"] = str(resolve_upstream_root())
+
     build_cmd = [
         sys.executable,
         str(PROJECT_ROOT / "scripts" / "build_dkb_ps5.py"),
@@ -307,7 +373,7 @@ def run_build_pipeline(
     ]
     if jobs:
         build_cmd.extend(["--jobs", str(jobs)])
-    subprocess.run(build_cmd, cwd=PROJECT_ROOT, check=True)
+    subprocess.run(build_cmd, cwd=sub_cwd, env=env, check=True)
 
     ini_out = title_dir / "dkb.ini"
     ini_cmd = [
@@ -322,7 +388,7 @@ def run_build_pipeline(
         "--out",
         str(ini_out),
     ]
-    subprocess.run(ini_cmd, cwd=PROJECT_ROOT, check=True)
+    subprocess.run(ini_cmd, cwd=sub_cwd, env=env, check=True)
 
     generate_dkb_artwork(title_dir / "sce_sys")
 
@@ -337,7 +403,7 @@ def run_build_pipeline(
             "--layout",
             prompts_layout,
         ]
-        subprocess.run(prompts_cmd, cwd=PROJECT_ROOT, check=True)
+        subprocess.run(prompts_cmd, cwd=sub_cwd, env=env, check=True)
 
     return title_dir / "eboot.bin"
 
@@ -364,7 +430,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--prompts-layout", choices=("western", "nintendo"), default="western")
     parser.add_argument("--game-dir", type=Path, default=None, help="External read-only game dump directory.")
-    parser.add_argument("--title-dir", type=Path, default=DEFAULT_TITLE_DIR, help="Staged PPSA99200 directory.")
+    parser.add_argument(
+        "--title-dir",
+        type=Path,
+        default=None,
+        help="Staged PPSA99200 directory (default: out/PPSA99200-vulkan under repo or cwd in AppImage mode).",
+    )
+    parser.add_argument(
+        "--prompts-dir",
+        type=Path,
+        default=None,
+        help="PlayStation prompt overlay directory (default: build/romfs-patches-ps* under repo or cwd in AppImage mode).",
+    )
+    parser.add_argument(
+        "--shaders-dir",
+        type=Path,
+        default=None,
+        help="Prepared PS5 shader cache directory (default: build/shader-cache under repo or cwd in AppImage mode).",
+    )
     parser.add_argument("--res", choices=("1920x1080", "2560x1440"), default="1920x1080")
     parser.add_argument("--hz", type=int, choices=(60, 120), default=60)
     parser.add_argument("--frame-gen", choices=("off", "fsr3"), default="off")
@@ -376,6 +459,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     t = MESSAGES[args.lang]
+
+    title_dir = args.title_dir if args.title_dir is not None else default_title_dir()
+    prompts_dir = (
+        args.prompts_dir
+        if args.prompts_dir is not None
+        else default_cli_prompts_dir(args.prompts_layout)
+    )
+    shaders_dir = args.shaders_dir if args.shaders_dir is not None else default_shaders_dir()
 
     ran_action = False
     if args.check:
@@ -395,14 +486,27 @@ def main(argv: list[str] | None = None) -> int:
         if game_dir is None:
             print(t["need_game_dir"], file=sys.stderr)
             return 2
+        if is_appimage_mode():
+            missing_env = False
+            sdk_dir = resolve_sdk_dir()
+            upstream_root = resolve_upstream_root()
+            if not _is_valid_sdk(sdk_dir):
+                print(t["need_sdk_env"].format(path=sdk_dir), file=sys.stderr)
+                missing_env = True
+            if not _is_valid_upstream(upstream_root):
+                print(t["need_upstream_env"].format(path=upstream_root), file=sys.stderr)
+                missing_env = True
+            if missing_env:
+                return 2
         eboot = run_build_pipeline(
             game_dir=game_dir,
-            title_dir=args.title_dir,
+            title_dir=title_dir,
             res=args.res,
             hz=args.hz,
             frame_gen=args.frame_gen,
             include_prompts=args.include_prompts,
             prompts_layout=args.prompts_layout,
+            prompts_dir=prompts_dir,
             jobs=args.jobs,
         )
         print(f"{t['build_done']} {eboot}")
@@ -412,10 +516,10 @@ def main(argv: list[str] | None = None) -> int:
         result = deploy_full_title(
             host=args.deploy_ftp or "",
             port=args.port,
-            title_dir=args.title_dir,
-            prompts_dir=default_prompts_dir(args.prompts_layout),
+            title_dir=title_dir,
+            prompts_dir=prompts_dir,
             prompts_layout=args.prompts_layout,
-            shader_cache_dir=DEFAULT_SHADER_CACHE_DIR,
+            shader_cache_dir=shaders_dir,
             include_shaders=args.include_shaders,
             include_prompts=args.include_prompts,
             force=args.force,

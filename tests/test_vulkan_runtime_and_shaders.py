@@ -486,3 +486,87 @@ def test_gen_ps_prompts_manifest_structure_when_generated() -> None:
         assert Path(rel).name not in ("dkb_xlate", "dkb_xlate.exe", "dkb_xlate.id"), (
             f"Built translator artifact tracked in git: {rel}"
         )
+
+
+def test_verify_xlate_binary_requires_and_validates_id_file(tmp_path: Path) -> None:
+    mod = _import_prepare_shaders()
+    xlate_dir = tmp_path / "xlate"
+    xlate_dir.mkdir(parents=True)
+    exe = xlate_dir / mod.XLATE_EXE_NAME
+    exe.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "if '--probe-nvn2-c0' in sys.argv:\n"
+        "    print('probe-nvn2-c0: passed (stub)')\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    exe.chmod(0o755)
+
+    # Missing .id file must fail loudly with FileNotFoundError.
+    with pytest.raises(FileNotFoundError, match="Missing translator identity file"):
+        mod.verify_xlate_binary(xlate_dir, base_xlate_id="a" * 64)
+
+    # Mismatched .id file must fail with ValueError.
+    id_file = exe.with_suffix(".id")
+    id_file.write_text("b" * 64 + "\n", encoding="ascii")
+    with pytest.raises(ValueError, match="Translator identity mismatch"):
+        mod.verify_xlate_binary(xlate_dir, base_xlate_id="a" * 64)
+
+    # Matching .id file succeeds.
+    id_file.write_text("a" * 64 + "\n", encoding="ascii")
+    result = mod.verify_xlate_binary(xlate_dir, base_xlate_id="a" * 64)
+    assert result["verified"] is True
+    assert result["id_file"] == str(id_file)
+    assert result["xlate_id"] == "a" * 64
+
+
+def test_build_xlate_write_manifest_honors_out_dir_and_no_bytecode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    mod = _import_prepare_shaders()
+    recorded_xlate_dirs: list[Path | None] = []
+
+    def _fake_build_xlate(out_dir: Path | None = None, *, defined_float_minmax: bool = False) -> int:
+        recorded_xlate_dirs.append(out_dir)
+        return 0
+
+    monkeypatch.setattr(mod, "run_build_xlate", _fake_build_xlate)
+
+    custom_out = tmp_path / "custom-shader-cache"
+    rc = mod.main(
+        [
+            "--build-xlate",
+            "--write-manifest",
+            "--out-dir",
+            str(custom_out),
+            "--caps",
+            str(CAPS_JSON),
+        ]
+    )
+    assert rc == 0
+    assert recorded_xlate_dirs == [mod.DEFAULT_XLATE_DIR]
+    assert (custom_out / "dkb_xlate.id").is_file()
+    assert (custom_out / "ps5_shader_manifest.json").is_file()
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["xlate_id_file"] == str(custom_out / "dkb_xlate.id")
+
+    # Verify run_prepare_shaders invokes Python with -B and PYTHONDONTWRITEBYTECODE=1.
+    captured_calls: list[tuple[list[str], dict[str, str]]] = []
+
+    class _Done:
+        returncode = 0
+
+    def _fake_run(cmd: list[str], *, cwd: Path, env: dict[str, str], check: bool) -> _Done:
+        captured_calls.append((cmd, env))
+        return _Done()
+
+    monkeypatch.setattr(mod.subprocess, "run", _fake_run)
+    caps = mod.load_ps5_caps(CAPS_JSON)
+    assert mod.run_prepare_shaders(tmp_path / "pc-build", caps=caps, no_run=True) == 0
+    assert len(captured_calls) == 1
+    cmd, env = captured_calls[0]
+    assert cmd[1] == "-B"
+    assert env["PYTHONDONTWRITEBYTECODE"] == "1"

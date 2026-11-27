@@ -59,22 +59,23 @@ _LEGACY_PATTERN = re.compile(
 
 def _check_forbidden_relpath(rel_posix: str) -> str | None:
     parts = [p.lower() for p in Path(rel_posix).parts]
-    for d in parts[:-1]:
-        if d in FORBIDDEN_DIRS:
-            return f"forbidden directory '{d}' in {rel_posix}"
     for p in parts:
         if p in FORBIDDEN_DIRS:
             return f"forbidden directory '{p}' in {rel_posix}"
+        if p == "__pycache__":
+            return f"bytecode cache directory '__pycache__' in {rel_posix}"
     name_lower = Path(rel_posix).name.lower()
     if name_lower in FORBIDDEN_FILENAMES:
         return f"forbidden filename '{name_lower}' in {rel_posix}"
     if any(name_lower.endswith(ext) for ext in FORBIDDEN_EXTENSIONS):
         return f"forbidden extension in {rel_posix}"
+    if name_lower.endswith((".pyc", ".pyo")):
+        return f"bytecode file '{name_lower}' in {rel_posix}"
     return None
 
 
 def assert_appdir_clean(appdir: Path) -> None:
-    """Abort immediately if any game dump, key file, or legacy token exists in *appdir*."""
+    """Abort immediately if any game dump, key file, bytecode, or legacy token exists in *appdir*."""
     for root, dirnames, filenames in os.walk(appdir, followlinks=False):
         cur = Path(root)
         for d in dirnames:
@@ -89,8 +90,6 @@ def assert_appdir_clean(appdir: Path) -> None:
             reason = _check_forbidden_relpath(rel)
             if reason is not None:
                 raise RuntimeError(f"AppDir hygiene violation: {reason}")
-            if fname.lower().endswith(".pyc"):
-                raise RuntimeError(f"AppDir hygiene violation: bytecode file '{rel}'")
             if fpath.is_file() and not fpath.is_symlink():
                 try:
                     text = fpath.read_text(encoding="utf-8")
@@ -101,6 +100,14 @@ def assert_appdir_clean(appdir: Path) -> None:
                     raise RuntimeError(
                         f"AppDir hygiene violation: legacy token '{match.group(0)}' in {rel}"
                     )
+
+
+def _file_sha256(path: Path, chunk_size: int = 65536) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fp:
+        while chunk := fp.read(chunk_size):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def _copy_clean_tree(src: Path, dst: Path) -> None:
@@ -120,7 +127,12 @@ def _copy_isolated_headers(src_headers: Path, dst_headers: Path) -> None:
             continue
         dst = dst_headers / entry
         if src.is_dir():
-            shutil.copytree(src, dst, symlinks=False)
+            shutil.copytree(
+                src,
+                dst,
+                symlinks=False,
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+            )
         else:
             shutil.copy2(src, dst, follow_symlinks=True)
 
@@ -137,16 +149,20 @@ SHARE_ROOT="$APPDIR/usr/share/dkb-ps5-recomp"
 
 export PYTHONPATH="$SHARE_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONSAFEPATH=1
+export PYTHONDONTWRITEBYTECODE=1
 export DKB_APPIMAGE_ROOT="$SHARE_ROOT"
 
 if [ -z "${DKB_PS5_SDK_SRC:-}" ] && [ -d "$SHARE_ROOT/third_party/ps5-sdk" ]; then
     export DKB_PS5_SDK_SRC="$SHARE_ROOT/third_party/ps5-sdk"
 fi
 
-if [ "$#" -gt 0 ]; then
-    exec python3 -m builder.cli "$@"
-else
+if [ "$#" -eq 0 ]; then
     exec python3 -m builder.gui
+elif [ "$1" = "--gui" ]; then
+    shift
+    exec python3 -m builder.gui "$@"
+else
+    exec python3 -m builder.cli "$@"
 fi
 """,
         encoding="utf-8",
@@ -224,9 +240,17 @@ def stage_appdir(
 
     if bundle_sdk:
         sdk_src = PROJECT_ROOT / "third_party" / "ps5-sdk"
-        if sdk_src.is_dir():
-            (share_root / "third_party").mkdir(parents=True, exist_ok=True)
-            shutil.copytree(sdk_src, share_root / "third_party" / "ps5-sdk", symlinks=True)
+        if not sdk_src.is_dir():
+            raise FileNotFoundError(
+                f"Cannot bundle PS5 SDK (--bundle-sdk): directory not found at {sdk_src}"
+            )
+        (share_root / "third_party").mkdir(parents=True, exist_ok=True)
+        shutil.copytree(
+            sdk_src,
+            share_root / "third_party" / "ps5-sdk",
+            symlinks=True,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+        )
 
     _write_icon(appdir)
     _write_desktop(appdir)
@@ -337,7 +361,7 @@ def build_appimage(
             )
 
     out_path.chmod(0o755)
-    sha_hex = hashlib.sha256(out_path.read_bytes()).hexdigest()
+    sha_hex = _file_sha256(out_path)
     sha_path = Path(f"{out_path}.sha256")
     sha_path.write_text(f"{sha_hex}  {out_path.name}\n", encoding="utf-8")
 

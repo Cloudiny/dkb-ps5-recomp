@@ -20,13 +20,29 @@ import zlib
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-UPSTREAM_ROOT = PROJECT_ROOT.parent / "dkb-pc-recomp"
+
+
+def _resolve_upstream_root() -> Path:
+    env_upstream = os.environ.get("DKB_UPSTREAM_SRC", "").strip()
+    if env_upstream:
+        return Path(env_upstream).expanduser().resolve()
+    return PROJECT_ROOT.parent / "dkb-pc-recomp"
+
+
+def _resolve_sdk_dir() -> Path:
+    env_sdk = os.environ.get("DKB_PS5_SDK_SRC", "").strip()
+    if env_sdk:
+        return Path(env_sdk).expanduser().resolve()
+    return PROJECT_ROOT / "third_party" / "ps5-sdk"
+
+
+UPSTREAM_ROOT = _resolve_upstream_root()
 UPSTREAM_RECOMP = UPSTREAM_ROOT / "recomp"
 UPSTREAM_TOOLS = UPSTREAM_ROOT / "tools"
 UPSTREAM_RUNTIME = UPSTREAM_ROOT / "runtime"
 PS5_DIR = PROJECT_ROOT / "ps5"
 PS5_INCLUDE_DIR = PS5_DIR / "include"
-SDK_DIR = PROJECT_ROOT / "third_party" / "ps5-sdk"
+SDK_DIR = _resolve_sdk_dir()
 KIT_DIR = SDK_DIR / "kit"
 TOOLS_DIR = SDK_DIR / "tools" / "bin"
 STAGED_HEADERS_DIR = PROJECT_ROOT / "build" / "ps5-headers"
@@ -39,6 +55,13 @@ for _p in (SCRIPTS_DIR, UPSTREAM_TOOLS):
 import build_runtime_ps5  # noqa: E402
 import gen_ps5_dkb_ini  # noqa: E402
 import romfs_index  # noqa: E402
+
+if os.environ.get("DKB_UPSTREAM_SRC", "").strip():
+    build_runtime_ps5.UPSTREAM_RUNTIME = UPSTREAM_RUNTIME
+if os.environ.get("DKB_PS5_SDK_SRC", "").strip():
+    build_runtime_ps5.SDK_DIR = SDK_DIR
+    build_runtime_ps5.KIT_DIR = KIT_DIR
+    build_runtime_ps5.TOOLS_DIR = TOOLS_DIR
 
 TITLE_ID = "PPSA99200"
 TARGET_NAME = "dkb458752"
@@ -789,12 +812,13 @@ def build_dkb(
         raise FileNotFoundError("ninja not found on PATH")
 
     job_count = jobs if jobs and jobs > 0 else default_jobs()
-    build_dir = PROJECT_ROOT / "build" / TARGET_NAME
+    work_root = Path.cwd() if os.environ.get("DKB_APPIMAGE_ROOT", "").strip() else PROJECT_ROOT
+    build_dir = work_root / "build" / TARGET_NAME
     gen_dir = build_dir / "gen"
     resolved_out = (
         out_dir
         if out_dir is not None
-        else PROJECT_ROOT / "out" / (f"{TITLE_ID}-headless" if mode == "headless" else TITLE_ID)
+        else work_root / "out" / (f"{TITLE_ID}-headless" if mode == "headless" else TITLE_ID)
     )
 
     # 1. Validate ExeFS hashes
