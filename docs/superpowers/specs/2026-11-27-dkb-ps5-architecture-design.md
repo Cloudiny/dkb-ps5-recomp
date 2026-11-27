@@ -1,7 +1,7 @@
 # Especificación de Arquitectura Técnica: `dkb-ps5-recomp` (*Donkey Kong Bananza* para PS5 Fat/Slim)
 
 - **Proyecto:** `dkb-ps5-recomp`
-- **Base upstream auditada:** `/home/saul/Projects/dkb-pc-recomp` (v0.5.2, rama `bananza`, commit `06a12b7`)
+- **Base upstream auditada:** `../dkb-pc-recomp` (v0.5.2, rama `bananza`, commit `06a12b7`)
 - **SDK y toolchain objetivo:** `third_party/ps5-sdk/`, `clang 23.1.5`, target `x86_64-sie-ps5`, `-march=znver2`, Mesa RADV `NAVI21` estático (`libvulkan_radeon.ps5.a`)
 - **Title ID:** `PPSA99200`
 - **Parámetro de memoria (`param.json`):** `attribute3 = 0x140040` (`12,016 MiB` DMEM + `720 MiB` FMEM, `has_swap = 0`)
@@ -62,7 +62,7 @@ flowchart TD
 
 ## 2. Contratos de Símbolos Verificados en `dkb-pc-recomp`
 
-Todos los archivos, rangos de línea y símbolos enumerados en esta sección han sido verificados contra `/home/saul/Projects/dkb-pc-recomp` (v0.5.2, `06a12b7`).
+Todos los archivos, rangos de línea y símbolos enumerados en esta sección han sido verificados contra `../dkb-pc-recomp` (v0.5.2, `06a12b7`).
 
 ### 2.1 `runtime/platform/platform.h` (559 líneas — 9 grupos de API)
 

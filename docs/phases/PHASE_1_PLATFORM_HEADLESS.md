@@ -1,3 +1,5 @@
+> 🌐 **Idioma / Language:** **Español** | [English](PHASE_1_PLATFORM_HEADLESS.en.md)
+
 # Fase 1 — Capa Plataforma PS5, Gestor de Memoria y Arranque Headless de `nnMain`
 
 - **Criterio de entrada:** Fase 0 en verde (`phase-0-verified`) con la tupla `vk_caps` capturada y `plat_intr_stop` validado en consola real.

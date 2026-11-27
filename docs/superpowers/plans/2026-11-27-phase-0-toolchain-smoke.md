@@ -21,7 +21,7 @@ flowchart TD
 
 **Tech Stack:** Python 3.10+, `pytest`, `clang` (`x86_64-sie-ps5`, `-march=znver2`), `ld.lld`, `llvm-nm`, `ps5-native-tool`, Mesa RADV `NAVI21` estático (`libvulkan_radeon.ps5.a`), `libps5platform.a`, `ftplib` (FTP pasivo PS5).
 
-**Spec:** [2026-11-27-dkb-ps5-architecture-design.md](file:///home/saul/Projects/dkb-ps5-recomp/docs/superpowers/specs/2026-11-27-dkb-ps5-architecture-design.md) · [PHASE_0_TOOLCHAIN_SMOKE.md](file:///home/saul/Projects/dkb-ps5-recomp/docs/phases/PHASE_0_TOOLCHAIN_SMOKE.md) · [ARCHITECTURE.md](file:///home/saul/Projects/dkb-ps5-recomp/docs/ARCHITECTURE.md)
+**Spec:** [2026-11-27-dkb-ps5-architecture-design.md](../superpowers/specs/2026-11-27-dkb-ps5-architecture-design.md) · [PHASE_0_TOOLCHAIN_SMOKE.md](../phases/PHASE_0_TOOLCHAIN_SMOKE.md) · [ARCHITECTURE.md](../ARCHITECTURE.md)
 
 **Tier:** Tier 2 Coupled
 
@@ -29,7 +29,7 @@ flowchart TD
 
 - **Title ID único:** `PPSA99200` (`conceptId = "99200"`, `contentId = "UP9000-PPSA99200_00-PS5DKBRECOMP0001"`).
 - **Licencia uniforme:** `GPL-3.0-or-later` (`SPDX-License-Identifier: GPL-3.0-or-later`).
-- **Cero activos con copyright:** Ningún binario del juego, clave o dump (`.xci`, `.nsp`, `.nup`, `.keys`, `romfs/`, `exefs/`) puede existir ni rastrearse dentro de `/home/saul/Projects/dkb-ps5-recomp`.
+- **Cero activos con copyright:** Ningún binario del juego, clave o dump (`.xci`, `.nsp`, `.nup`, `.keys`, `romfs/`, `exefs/`) puede existir ni rastrearse dentro de `<repo-root>`.
 - **Higiene estricta de nombres:** Cero coincidencias por límite de palabra (`\b...\b`) de identificadores heredados ajenos a *Donkey Kong Bananza* en todo archivo rastreado (en `tests/test_naming_hygiene.py`, las cadenas prohibidas se ensamblan por concatenación literal para evitar falsos positivos en `grep`).
 - **Parámetros de memoria PS5 Fat/Slim:** `attribute3 = 0x140040` (`1310784`), `flexibleMemorySize = 754974720` (`720 MiB`), `DKB_PS5_DMEM_TOTAL_MB = 12016`, `DKB_PS5_MEM_FLOOR_MB = 220`, `DKB_PS5_FMEM_BUDGET_MB = 450`, `has_swap = 0`.
 - **ABI `x86_64-sie-ps5`:** `sizeof(wchar_t) == 2` (UTF-16), `-femulated-tls`, `-fno-plt`, `-fno-stack-protector`, `-fdenormal-fp-math=ieee`, `-ffp-contract=off`, páginas kernel de `16 KiB` (`0x4000`), espacio VA guest `< 2^39`.
@@ -41,17 +41,17 @@ flowchart TD
 ### Task 1: Guardia Automatizada de Higiene de Nombres, Restricciones Legales y `README.md`
 
 **Files:**
-- Create: `/home/saul/Projects/dkb-ps5-recomp/tests/test_naming_hygiene.py`
-- Create: `/home/saul/Projects/dkb-ps5-recomp/README.md`
-- Reference (read-only): `/home/saul/Projects/dkb-ps5-recomp/.gitignore`
+- Create: `tests/test_naming_hygiene.py`
+- Create: `README.md`
+- Reference (read-only): `.gitignore`
 
 **Interfaces:**
-- Consumes: Salida de `git ls-files -co --exclude-standard` en `/home/saul/Projects/dkb-ps5-recomp`.
+- Consumes: Salida de `git ls-files -co --exclude-standard` en `<repo-root>`.
 - Produces: `scan_repo_hygiene(root: Path) -> list[str]`, `LEGACY_TOKENS`, `FORBIDDEN_EXTENSIONS`, `FORBIDDEN_DIRS`, suite `pytest` en `tests/test_naming_hygiene.py`, y documentación raíz `README.md`.
 
 - [ ] **Step 1: Escribir el test fallido en `tests/test_naming_hygiene.py`**
 
-Crear `/home/saul/Projects/dkb-ps5-recomp/tests/test_naming_hygiene.py`:
+Crear `tests/test_naming_hygiene.py`:
 
 ```python
 from __future__ import annotations
@@ -187,7 +187,7 @@ Expected: FAIL en `test_readme_exists_with_title_id_and_license` con `AssertionE
 
 - [ ] **Step 3: Crear `README.md` limpio y bilingüe para `dkb-ps5-recomp`**
 
-Crear `/home/saul/Projects/dkb-ps5-recomp/README.md`:
+Crear `README.md`:
 
 ```markdown
 # dkb-ps5-recomp
@@ -245,16 +245,16 @@ git commit -m "chore: add naming hygiene guard and dkb-ps5-recomp README"
 ### Task 2: Bootstrap del SDK PS5 (`scripts/setup_ps5_sdk.py` + `tests/test_ps5_sdk.py`)
 
 **Files:**
-- Create: `/home/saul/Projects/dkb-ps5-recomp/scripts/setup_ps5_sdk.py`
-- Create: `/home/saul/Projects/dkb-ps5-recomp/tests/test_ps5_sdk.py`
+- Create: `scripts/setup_ps5_sdk.py`
+- Create: `tests/test_ps5_sdk.py`
 
 **Interfaces:**
 - Consumes: Argumento CLI `--sdk-src` o variable de entorno `DKB_PS5_SDK_SRC` apuntando a un árbol SDK precompilado con `tools/bin/` y `kit/`.
-- Produces: Enlace simbólico o copia limpia en `/home/saul/Projects/dkb-ps5-recomp/third_party/ps5-sdk/`, más funciones Python `resolve_sdk_source(sdk_src: Path | None, dest: Path) -> Path`, `stage_ps5_sdk(src: Path, dest: Path, mode: str = "symlink", force: bool = False) -> Path`, `verify_ps5_sdk(sdk_root: Path) -> dict[str, str]`.
+- Produces: Enlace simbólico o copia limpia en `third_party/ps5-sdk/`, más funciones Python `resolve_sdk_source(sdk_src: Path | None, dest: Path) -> Path`, `stage_ps5_sdk(src: Path, dest: Path, mode: str = "symlink", force: bool = False) -> Path`, `verify_ps5_sdk(sdk_root: Path) -> dict[str, str]`.
 
 - [ ] **Step 1: Escribir los tests fallidos en `tests/test_ps5_sdk.py`**
 
-Crear `/home/saul/Projects/dkb-ps5-recomp/tests/test_ps5_sdk.py`:
+Crear `tests/test_ps5_sdk.py`:
 
 ```python
 from __future__ import annotations
@@ -364,7 +364,7 @@ Expected: FAIL con `ModuleNotFoundError: No module named 'setup_ps5_sdk'`.
 
 - [ ] **Step 3: Implementar `scripts/setup_ps5_sdk.py`**
 
-Crear `/home/saul/Projects/dkb-ps5-recomp/scripts/setup_ps5_sdk.py`:
+Crear `scripts/setup_ps5_sdk.py`:
 
 ```python
 #!/usr/bin/env python3
@@ -518,7 +518,7 @@ Luego enlazar el SDK local real (fuera de git, pasando la ruta local del SDK PS5
 ```bash
 python3 scripts/setup_ps5_sdk.py --sdk-src <RUTA_LOCAL_SDK_PS5>
 ```
-Expected: `[ok] PS5 SDK ready at /home/saul/Projects/dkb-ps5-recomp/third_party/ps5-sdk` con verificación de `clang`, `ld.lld`, `llvm-nm`, `ps5-native-tool`, `kit.json`, `libvulkan_radeon.ps5.a`, `exported.txt` y `libc.prx`.
+Expected: `[ok] PS5 SDK ready at third_party/ps5-sdk` con verificación de `clang`, `ld.lld`, `llvm-nm`, `ps5-native-tool`, `kit.json`, `libvulkan_radeon.ps5.a`, `exported.txt` y `libc.prx`.
 
 - [ ] **Step 5: Commit atómico**
 
@@ -532,18 +532,18 @@ git commit -m "build: add PS5 SDK staging and verification script"
 ### Task 3: Auditoría Empírica del Upstream (`scripts/audit_dkb_port.py` + `tests/test_dkb_audit.py`)
 
 **Files:**
-- Create: `/home/saul/Projects/dkb-ps5-recomp/scripts/audit_dkb_port.py`
-- Create: `/home/saul/Projects/dkb-ps5-recomp/tests/test_dkb_audit.py`
-- Generated artifact: `/home/saul/Projects/dkb-ps5-recomp/docs/PORT_INVENTORY.md`
-- Generated artifact: `/home/saul/Projects/dkb-ps5-recomp/docs/port_inventory.json`
+- Create: `scripts/audit_dkb_port.py`
+- Create: `tests/test_dkb_audit.py`
+- Generated artifact: `docs/PORT_INVENTORY.md`
+- Generated artifact: `docs/port_inventory.json`
 
 **Interfaces:**
-- Consumes: `/home/saul/Projects/dkb-pc-recomp` (`DKB_UPSTREAM_SRC` o `../dkb-pc-recomp`), `third_party/ps5-sdk/kit/lib/libvulkan_radeon.ps5.a`, `third_party/ps5-sdk/tools/bin/llvm-nm`.
+- Consumes: `../dkb-pc-recomp` (`DKB_UPSTREAM_SRC` o `../dkb-pc-recomp`), `third_party/ps5-sdk/kit/lib/libvulkan_radeon.ps5.a`, `third_party/ps5-sdk/tools/bin/llvm-nm`.
 - Produces: `parse_required_vk_extensions(vk_device_text: str) -> list[str]`, `probe_archive_extensions(archive_path: Path, candidates: list[str]) -> dict[str, bool]`, `catalog_platform_apis(platform_h_text: str) -> dict[str, list[str]]`, `audit_upstream(...) -> dict`, `write_inventory(...) -> None`, más `docs/PORT_INVENTORY.md` y `docs/port_inventory.json`.
 
 - [ ] **Step 1: Escribir los tests fallidos en `tests/test_dkb_audit.py`**
 
-Crear `/home/saul/Projects/dkb-ps5-recomp/tests/test_dkb_audit.py`:
+Crear `tests/test_dkb_audit.py`:
 
 ```python
 from __future__ import annotations
@@ -663,7 +663,7 @@ Expected: FAIL con `ModuleNotFoundError: No module named 'audit_dkb_port'`.
 
 - [ ] **Step 3: Implementar `scripts/audit_dkb_port.py`**
 
-Crear `/home/saul/Projects/dkb-ps5-recomp/scripts/audit_dkb_port.py`:
+Crear `scripts/audit_dkb_port.py`:
 
 ```python
 #!/usr/bin/env python3
@@ -897,14 +897,14 @@ git commit -m "audit: verify dkb-pc-recomp Vulkan and platform contracts against
 ### Task 4: Scaffolding PS5 Fase 0 + Linker Script (`ps5/ps5-dkb.ld`, `ps5/dkb_*.{h,c}` + `tests/test_ps5_compile.py`)
 
 **Files:**
-- Create: `/home/saul/Projects/dkb-ps5-recomp/ps5/ps5-dkb.ld`
-- Create: `/home/saul/Projects/dkb-ps5-recomp/ps5/dkb_plat_ps5.h`
-- Create: `/home/saul/Projects/dkb-ps5-recomp/ps5/dkb_radv_fixes.h`
-- Create: `/home/saul/Projects/dkb-ps5-recomp/ps5/dkb_mem_ps5.c`
-- Create: `/home/saul/Projects/dkb-ps5-recomp/ps5/dkb_display_ps5.c`
-- Create: `/home/saul/Projects/dkb-ps5-recomp/ps5/dkb_input_ps5.c`
-- Create: `/home/saul/Projects/dkb-ps5-recomp/ps5/dkb_audio_ps5.c`
-- Create: `/home/saul/Projects/dkb-ps5-recomp/tests/test_ps5_compile.py`
+- Create: `ps5/ps5-dkb.ld`
+- Create: `ps5/dkb_plat_ps5.h`
+- Create: `ps5/dkb_radv_fixes.h`
+- Create: `ps5/dkb_mem_ps5.c`
+- Create: `ps5/dkb_display_ps5.c`
+- Create: `ps5/dkb_input_ps5.c`
+- Create: `ps5/dkb_audio_ps5.c`
+- Create: `tests/test_ps5_compile.py`
 
 **Interfaces:**
 - Consumes: `third_party/ps5-sdk/kit/kit.json`, `third_party/ps5-sdk/kit/link/native/ps5-pie.ld`, `<ps5platform/memory.h>`, `<ps5platform/kernel.h>`.
@@ -912,7 +912,7 @@ git commit -m "audit: verify dkb-pc-recomp Vulkan and platform contracts against
 
 - [ ] **Step 1: Escribir el test fallido en `tests/test_ps5_compile.py`**
 
-Crear `/home/saul/Projects/dkb-ps5-recomp/tests/test_ps5_compile.py`:
+Crear `tests/test_ps5_compile.py`:
 
 ```python
 from __future__ import annotations
@@ -1002,7 +1002,7 @@ Expected: FAIL con `AssertionError: Missing ps5/ scaffolding files: ['ps5-dkb.ld
 
 - [ ] **Step 3: Implementar `ps5/ps5-dkb.ld`, cabeceras `dkb_*.h` y módulos `ps5/dkb_*.c`**
 
-Crear `/home/saul/Projects/dkb-ps5-recomp/ps5/ps5-dkb.ld`:
+Crear `ps5/ps5-dkb.ld`:
 
 ```ld
 /*
@@ -1022,7 +1022,7 @@ PROVIDE(__eh_frame_hdr_end = ADDR(.eh_frame_hdr) + SIZEOF(.eh_frame_hdr));
 PROVIDE(__dkb_guest_va_limit = 0x8000000000);
 ```
 
-Crear `/home/saul/Projects/dkb-ps5-recomp/ps5/dkb_plat_ps5.h`:
+Crear `ps5/dkb_plat_ps5.h`:
 
 ```c
 /*
@@ -1079,7 +1079,7 @@ int dkb_audio_probe_init(void);
 #endif /* DKB_PLAT_PS5_H */
 ```
 
-Crear `/home/saul/Projects/dkb-ps5-recomp/ps5/dkb_radv_fixes.h`:
+Crear `ps5/dkb_radv_fixes.h`:
 
 ```c
 /*
@@ -1130,7 +1130,7 @@ static inline DkbRadvConfig dkb_radv_default_config(void) {
 #endif /* DKB_RADV_FIXES_H */
 ```
 
-Crear `/home/saul/Projects/dkb-ps5-recomp/ps5/dkb_mem_ps5.c`:
+Crear `ps5/dkb_mem_ps5.c`:
 
 ```c
 /*
@@ -1172,7 +1172,7 @@ int dkb_mem_avail_floor_ok(const DkbPs5Arena *arena) {
 }
 ```
 
-Crear `/home/saul/Projects/dkb-ps5-recomp/ps5/dkb_display_ps5.c`:
+Crear `ps5/dkb_display_ps5.c`:
 
 ```c
 /*
@@ -1188,7 +1188,7 @@ int dkb_display_probe_init(void) {
 }
 ```
 
-Crear `/home/saul/Projects/dkb-ps5-recomp/ps5/dkb_input_ps5.c`:
+Crear `ps5/dkb_input_ps5.c`:
 
 ```c
 /*
@@ -1202,7 +1202,7 @@ int dkb_input_probe_init(void) {
 }
 ```
 
-Crear `/home/saul/Projects/dkb-ps5-recomp/ps5/dkb_audio_ps5.c`:
+Crear `ps5/dkb_audio_ps5.c`:
 
 ```c
 /*
@@ -1233,9 +1233,9 @@ git commit -m "feat(ps5): add Phase 0 linker script and C scaffolding modules"
 ### Task 5: Smoke FSELF RADV / Memoria / `vk_caps` Fase 0 (`smoke/dkb_ps5_smoke.c`, `scripts/build_smoke_ps5.py`, `tests/test_smoke_build.py`)
 
 **Files:**
-- Create: `/home/saul/Projects/dkb-ps5-recomp/smoke/dkb_ps5_smoke.c`
-- Create: `/home/saul/Projects/dkb-ps5-recomp/scripts/build_smoke_ps5.py`
-- Create: `/home/saul/Projects/dkb-ps5-recomp/tests/test_smoke_build.py`
+- Create: `smoke/dkb_ps5_smoke.c`
+- Create: `scripts/build_smoke_ps5.py`
+- Create: `tests/test_smoke_build.py`
 
 **Interfaces:**
 - Consumes: `ps5/ps5-dkb.ld`, `ps5/dkb_plat_ps5.h`, `ps5/dkb_radv_fixes.h`, `ps5/dkb_*.c`, `third_party/ps5-sdk/kit/kit.json`, `third_party/ps5-sdk/kit/link/exported.txt`, `third_party/ps5-sdk/kit/title/sce_module/libc.prx`.
@@ -1243,7 +1243,7 @@ git commit -m "feat(ps5): add Phase 0 linker script and C scaffolding modules"
 
 - [ ] **Step 1: Escribir el test fallido en `tests/test_smoke_build.py`**
 
-Crear `/home/saul/Projects/dkb-ps5-recomp/tests/test_smoke_build.py`:
+Crear `tests/test_smoke_build.py`:
 
 ```python
 from __future__ import annotations
@@ -1308,7 +1308,7 @@ Expected: FAIL con `AssertionError: Missing build script: .../scripts/build_smok
 
 - [ ] **Step 3: Implementar `smoke/dkb_ps5_smoke.c` y `scripts/build_smoke_ps5.py`**
 
-Crear `/home/saul/Projects/dkb-ps5-recomp/smoke/dkb_ps5_smoke.c`:
+Crear `smoke/dkb_ps5_smoke.c`:
 
 ```c
 /*
@@ -1806,7 +1806,7 @@ int main(void) {
 }
 ```
 
-Crear `/home/saul/Projects/dkb-ps5-recomp/scripts/build_smoke_ps5.py`:
+Crear `scripts/build_smoke_ps5.py`:
 
 ```python
 #!/usr/bin/env python3
@@ -2080,8 +2080,8 @@ git commit -m "feat(smoke): build and sign Phase 0 RADV/DMEM/vk_caps smoke FSELF
 ### Task 6: Desplegador FTP Seguro PS5 y Verificación de Cierre Fase 0 (`scripts/deploy_ftp.py` + `tests/test_deploy_ftp.py`)
 
 **Files:**
-- Create: `/home/saul/Projects/dkb-ps5-recomp/scripts/deploy_ftp.py`
-- Create: `/home/saul/Projects/dkb-ps5-recomp/tests/test_deploy_ftp.py`
+- Create: `scripts/deploy_ftp.py`
+- Create: `tests/test_deploy_ftp.py`
 
 **Interfaces:**
 - Consumes: Salida empaquetada `out/PPSA99200/` (`eboot.bin`, `sce_module/libc.prx`, `sce_sys/param.json`, `sce_sys/icon0.png`).
@@ -2089,7 +2089,7 @@ git commit -m "feat(smoke): build and sign Phase 0 RADV/DMEM/vk_caps smoke FSELF
 
 - [ ] **Step 1: Escribir los tests fallidos en `tests/test_deploy_ftp.py`**
 
-Crear `/home/saul/Projects/dkb-ps5-recomp/tests/test_deploy_ftp.py`:
+Crear `tests/test_deploy_ftp.py`:
 
 ```python
 from __future__ import annotations
@@ -2194,7 +2194,7 @@ Expected: FAIL con `ModuleNotFoundError: No module named 'deploy_ftp'`.
 
 - [ ] **Step 3: Implementar `scripts/deploy_ftp.py`**
 
-Crear `/home/saul/Projects/dkb-ps5-recomp/scripts/deploy_ftp.py`:
+Crear `scripts/deploy_ftp.py`:
 
 ```python
 #!/usr/bin/env python3

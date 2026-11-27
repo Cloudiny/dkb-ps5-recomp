@@ -1,3 +1,5 @@
+> 🌐 **Idioma / Language:** **Español** | [English](ARCHITECTURE.en.md)
+
 # Arquitectura Maestra: `dkb-ps5-recomp` (PS5 Fat/Slim)
 
 - **Proyecto:** `dkb-ps5-recomp` (*Donkey Kong Bananza* nativo en PS5 Fat/Slim)

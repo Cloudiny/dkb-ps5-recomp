@@ -21,9 +21,9 @@ flowchart TD
 **Tech Stack:** `clang 23.1.5` (`-target x86_64-sie-ps5 -march=znver2`), `ld.lld`, `llvm-ar`, `llvm-nm`, `ps5-native-tool`, `ninja`, Python 3.12+ / `pytest`, `third_party/ps5-sdk/`, `../dkb-pc-recomp` (`v0.5.2` @ `06a12b7`).
 
 **Spec:**
-- `/home/saul/Projects/dkb-ps5-recomp/docs/superpowers/specs/2026-11-27-dkb-ps5-architecture-design.md`
-- `/home/saul/Projects/dkb-ps5-recomp/docs/phases/PHASE_1_PLATFORM_HEADLESS.md`
-- `/home/saul/Projects/dkb-ps5-recomp/docs/ps5_vk_caps.json` (`UMA_ZERO_COPY_OK`, `shadow_on = 0`, `align = 16384`)
+- `docs/superpowers/specs/2026-11-27-dkb-ps5-architecture-design.md`
+- `docs/phases/PHASE_1_PLATFORM_HEADLESS.md`
+- `docs/ps5_vk_caps.json` (`UMA_ZERO_COPY_OK`, `shadow_on = 0`, `align = 16384`)
 
 **Tier:** Tier 2 Coupled
 
@@ -32,7 +32,7 @@ flowchart TD
 1. **Branch & Rollback:** Execute all commits on branch `feat/phase-1-platform-headless` branched from `phase-0-verified`. Tag `phase-1-verified` only after Task 4 verification passes.
 2. **Hard Naming Hygiene:** Zero word-boundary occurrences of legacy non-DKB tokens banned by `tests/test_naming_hygiene.py`. Run `pytest tests/test_naming_hygiene.py -v` at every task gate.
 3. **Zero Host `/usr/include` Exposure:** Never pass `-I/usr/include` or `-isystem /usr/include` to `x86_64-sie-ps5` clang invocations. Stage only explicit headers under `build/ps5-headers/` and `ps5/include/`.
-4. **Zero Copyrighted Assets in Git:** External dump `/mnt/Games/Juegos/Switch 2/DonkeyKongBananza/` is read-only; all derived outputs (`build/dkb458752/`, `out/`) stay strictly inside `.gitignore`d directories.
+4. **Zero Copyrighted Assets in Git:** External dump `/path/to/dkb-dump/` is read-only; all derived outputs (`build/dkb458752/`, `out/`) stay strictly inside `.gitignore`d directories.
 5. **Memory & Stack Discipline:** Enforce `DKB_PS5_HOST_STACK_B = 2 MiB`, `DKB_PS5_GUEST_STACK_B = 4 MiB`, `DKB_PS5_MEM_FLOOR_MB = 220`, `has_swap = 0`, `16 KiB` hardware page alignment, and `--wrap` routing `>= 64 KiB` allocations to DMEM.
 6. **Zero Placeholders:** Every script, C/C++ unit, linker rule, and pytest assertion is concrete and runnable.
 
@@ -178,7 +178,7 @@ flowchart TD
 
 **Interfaces:**
 - **Consumes:**
-  - Read-only external dump `/mnt/Games/Juegos/Switch 2/DonkeyKongBananza/` (`base/`, `updates/458752/`, `dlc/040074a01bf13001/`)
+  - Read-only external dump `/path/to/dkb-dump/` (`base/`, `updates/458752/`, `dlc/040074a01bf13001/`)
   - `../dkb-pc-recomp/tools/data/expected-dkb458752.json` (`title_id: "040074A01BF12000"`, `display_version: "3.2.0"`, `exefs_sha256` for `main`, `sdk`, `rtld`, `main.npdm`)
   - `../dkb-pc-recomp/recomp/gen.py` and `../dkb-pc-recomp/tools/romfs_index.py`
   - `build/libdkbrt_headless_ps5.a`, `../dkb-pc-recomp/runtime/{romfs.c,patches.c,ov_zstd.c}`, `ps5/ps5-dkb.ld`, `third_party/ps5-sdk/kit/link/exported.txt`, `third_party/ps5-sdk/tools/bin/{clang,ld.lld,llvm-nm,ps5-native-tool}`
@@ -200,7 +200,7 @@ flowchart TD
 - [ ] **Step 3: Update `ps5/ps5-dkb.ld` and implement `scripts/build_dkb_ps5.py`**
   - In `ps5/ps5-dkb.ld`: preserve `dkb_ovr` and `dkb_obs` sections (`KEEP(*(dkb_ovr))`, `KEEP(*(dkb_obs))`) with `__start_dkb_ovr`/`__stop_dkb_ovr` and `__start_dkb_obs`/`__stop_dkb_obs` so `--gc-sections` retains `HOST_OVERRIDE` entries inside `libdkbrt_headless_ps5.a`.
   - In `scripts/build_dkb_ps5.py`:
-    1. Read `/mnt/Games/Juegos/Switch 2/DonkeyKongBananza/` (`base/`, `updates/458752/`, `dlc/040074a01bf13001/`) strictly read-only; stage/verify `exefs/` SHA-256 against `expected-dkb458752.json`; generate `romfs-index.bin` + `romfs_config.h` (base + update `458752` overlay manifest) and `aoc-0/aoc-index.bin` (DLC `040074a01bf13001`) into `build/dkb458752/`.
+    1. Read `/path/to/dkb-dump/` (`base/`, `updates/458752/`, `dlc/040074a01bf13001/`) strictly read-only; stage/verify `exefs/` SHA-256 against `expected-dkb458752.json`; generate `romfs-index.bin` + `romfs_config.h` (base + update `458752` overlay manifest) and `aoc-0/aoc-index.bin` (DLC `040074a01bf13001`) into `build/dkb458752/`.
     2. Invoke `../dkb-pc-recomp/recomp/gen.py --exefs build/dkb458752/exefs --out build/dkb458752/generated --modules main,sdk`.
     3. Emit `build/dkb458752/modules.c` (default console paths `/data/dkb-ps5/game/exefs`, `/data/dkb-ps5/game/romfs`, `/data/dkb-ps5/saves`, `rt_game_version = 0`, `rt_game_target = "dkb458752"`, `rt_game_display = "3.2.0"`) and `build/dkb458752/build.ninja`.
     4. Cross-compile all lifted `main` + `sdk` chunks (`-target x86_64-sie-ps5 -march=znver2 -O2 -fno-strict-aliasing -Wno-return-type -Wno-unused-label -fvisibility=hidden -femulated-tls -fno-plt -fno-stack-protector -fdenormal-fp-math=ieee -ffp-contract=off`) plus `romfs.c`, `patches.c`, `ov_zstd.c`, `modules.c` via `ninja`.
@@ -208,7 +208,7 @@ flowchart TD
     6. Run `ps5-native-tool link` → `ps5-native-tool self --sign --magic 0x1D3D154F` → `out/PPSA99200/eboot.bin` and verify with `ps5-native-tool self --inspect`.
 - [ ] **Step 4: Run full build, tests, and naming hygiene to verify GREEN**
   ```bash
-  python3 scripts/build_dkb_ps5.py --game-dir "/mnt/Games/Juegos/Switch 2/DonkeyKongBananza"
+  python3 scripts/build_dkb_ps5.py --game-dir "/path/to/dkb-dump"
   pytest tests/test_ps5_headers.py tests/test_dkb_platform_ps5.py tests/test_runtime_headless.py tests/test_dkb_headless_link.py tests/test_naming_hygiene.py -v
   ```
   Expected: `PASS` across all 5 test suites, `out/PPSA99200/eboot.bin` signed and `integrity: valid`.
@@ -228,4 +228,4 @@ flowchart TD
 | Task 1 | `python3 scripts/setup_ps5_headers.py --out build/ps5-headers && pytest tests/test_ps5_headers.py tests/test_naming_hygiene.py -v` | Only 5 allowed third-party entries in `build/ps5-headers/`, C + C++20 PS5 probe compiles with zero `/usr/include` exposure, zero hygiene violations |
 | Task 2 | `pytest tests/test_dkb_platform_ps5.py tests/test_naming_hygiene.py -v` | 147/147 non-common/non-inline `plat_*` symbols defined via `llvm-nm`, clean PS5 ELF link against `exported.txt` and `libps5platform.a` |
 | Task 3 | `python3 scripts/build_runtime_ps5.py && pytest tests/test_runtime_headless.py tests/test_naming_hygiene.py -v` | `build/libdkbrt_headless_ps5.a` builds with 0 errors, `nvn2_lower.cpp` + `gfx_null.c` + `platform/common.c` + PS5 platform symbols archived |
-| Task 4 | `python3 scripts/build_dkb_ps5.py --game-dir "/mnt/Games/Juegos/Switch 2/DonkeyKongBananza" && pytest tests/ -v` | ~180k `main` + `sdk` functions lifted & cross-compiled (`-O2`), RomFS + DLC indexed, 0 unexported `U` imports, `out/PPSA99200/eboot.bin` `integrity: valid` |
+| Task 4 | `python3 scripts/build_dkb_ps5.py --game-dir "/path/to/dkb-dump" && pytest tests/ -v` | ~180k `main` + `sdk` functions lifted & cross-compiled (`-O2`), RomFS + DLC indexed, 0 unexported `U` imports, `out/PPSA99200/eboot.bin` `integrity: valid` |

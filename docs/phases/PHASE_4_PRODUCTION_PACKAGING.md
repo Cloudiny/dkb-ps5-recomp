@@ -1,3 +1,5 @@
+> 🌐 **Idioma / Language:** **Español** | [English](PHASE_4_PRODUCTION_PACKAGING.en.md)
+
 # Fase 4 — Empaquetado de Producción (`PS5DkbBuilder` AppImage), Shaders y Despliegue PS5 Fat/Slim
 
 - **Criterio de entrada:** Fase 3 en verde (`phase-3-verified`) con runtime Vulkan/RADV completo (`127` TUs), periféricos DualSense/Audio/VP9, puente FG/FSR4 y paquete `builder/` verificados.

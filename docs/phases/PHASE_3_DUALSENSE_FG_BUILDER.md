@@ -1,3 +1,5 @@
+> 🌐 **Idioma / Language:** **Español** | [English](PHASE_3_DUALSENSE_FG_BUILDER.en.md)
+
 # Fase 3 — DualSense, Audio/Video, Frame Generation Avanzado y `PS5DkbBuilder`
 
 - **Criterio de entrada:** Fase 2 en verde (`phase-2-verified`) con línea base jugable estable, telemetría de frametime y DMEM `>= 220 MiB` libres.
