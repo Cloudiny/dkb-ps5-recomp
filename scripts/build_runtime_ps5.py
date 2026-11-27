@@ -189,6 +189,7 @@ def collect_sources(mode: str) -> tuple[list[tuple[Path, str]], list[dict[str, s
                 PS5_DIR / "dkb_vk_dispatch.c",
                 PS5_DIR / "dkb_video_ps5.c",
                 PS5_DIR / "dkb_sdl_shim.c",
+                PS5_DIR / "dkb_fg_bridge.c",
             ]
         )
     ps5_sources.append(PS5_DIR / "dkb_headless_stubs.c")
