@@ -84,8 +84,15 @@ class DkbFtpDeployer:
             return
         ftp = self._ftp_factory()
         ftp.connect(self.host, self.port, timeout=self.timeout)
-        ftp.login()
-        ftp.set_pasv(True)
+        try:
+            ftp.login()
+            ftp.set_pasv(True)
+        except Exception:
+            try:
+                ftp.close()
+            except Exception:
+                pass
+            raise
         self._ftp = ftp
 
     def __enter__(self) -> DkbFtpDeployer:
@@ -131,6 +138,9 @@ class DkbFtpDeployer:
             ftp.delete(safe)
         except ftplib.error_perm:
             pass
+        except ftplib.error_reply as exc:
+            if not str(exc).startswith("226"):
+                raise
 
     def chmod_777(self, remote_path: str) -> None:
         safe = assert_safe_remote(remote_path)
@@ -215,6 +225,7 @@ def deploy_phase0_smoke(
     with DkbFtpDeployer(host=host.strip(), port=port, ftp_factory=ftp_factory) as deployer:
         for remote_dir in safe_dirs:
             deployer.mkdir_p(remote_dir)
+            deployer.chmod_777(remote_dir)
         for local_path, remote_path in upload_plan:
             uploaded.append(deployer.upload_file(local_path, remote_path))
     return uploaded

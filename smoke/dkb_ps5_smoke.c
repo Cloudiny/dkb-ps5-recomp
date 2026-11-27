@@ -32,6 +32,15 @@ extern int32_t sceSystemServiceHideSplashScreen(void);
 extern int32_t sceKernelUsleep(uint32_t microseconds);
 extern PFN_vkVoidFunction vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName);
 
+static FILE *g_log_fp = NULL;
+
+static void close_log_file(void) {
+    if (g_log_fp != NULL) {
+        fclose(g_log_fp);
+        g_log_fp = NULL;
+    }
+}
+
 static void __attribute__((format(printf, 1, 2))) klog_printf(const char *fmt, ...) {
     char buf[1024];
     va_list ap;
@@ -39,6 +48,10 @@ static void __attribute__((format(printf, 1, 2))) klog_printf(const char *fmt, .
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
     sceKernelDebugOutText(0, buf);
+    if (g_log_fp != NULL) {
+        fputs(buf, g_log_fp);
+        fflush(g_log_fp);
+    }
 }
 
 static bool has_ext_name(const VkExtensionProperties *exts, uint32_t count, const char *name) {
@@ -180,6 +193,7 @@ static bool probe_external_memory_host_dmem(
         memset(&hp, 0, sizeof(hp));
         hp.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT;
 
+        const char *fail_step = "vkGetMemoryHostPointerPropertiesEXT";
         vr = pfn_host_props(dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, dmem_ptr, &hp);
         if (vr == VK_SUCCESS && hp.memoryTypeBits != 0) {
             VkExternalMemoryBufferCreateInfo ext_buf_ci;
@@ -195,7 +209,9 @@ static bool probe_external_memory_host_dmem(
             bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
             bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
-            if (pfn_create_buf(dev, &bci, NULL, &buf) == VK_SUCCESS) {
+            fail_step = "vkCreateBuffer";
+            vr = pfn_create_buf(dev, &bci, NULL, &buf);
+            if (vr == VK_SUCCESS) {
                 VkMemoryRequirements reqs;
                 pfn_buf_reqs(dev, buf, &reqs);
                 uint32_t mtype = pick_memory_type(reqs.memoryTypeBits & hp.memoryTypeBits);
@@ -213,19 +229,29 @@ static bool probe_external_memory_host_dmem(
                     mai.allocationSize = reqs.size;
                     mai.memoryTypeIndex = mtype;
 
-                    if (pfn_alloc_mem(dev, &mai, NULL, &mem) == VK_SUCCESS &&
-                        pfn_bind_buf(dev, buf, mem, 0) == VK_SUCCESS) {
-                        uma_ok = true;
-                        klog_printf(
-                            "[dkb-ps5] ext_mem_host probe: UMA_ZERO_COPY_OK (ptr=%p align=%llu mtype=%u typeBits=0x%x)\n",
-                            dmem_ptr, (unsigned long long)min_align, mtype, hp.memoryTypeBits
-                        );
+                    fail_step = "vkAllocateMemory";
+                    vr = pfn_alloc_mem(dev, &mai, NULL, &mem);
+                    if (vr == VK_SUCCESS) {
+                        fail_step = "vkBindBufferMemory";
+                        vr = pfn_bind_buf(dev, buf, mem, 0);
+                        if (vr == VK_SUCCESS) {
+                            uma_ok = true;
+                            klog_printf(
+                                "[dkb-ps5] ext_mem_host probe: UMA_ZERO_COPY_OK (ptr=%p align=%llu mtype=%u typeBits=0x%x)\n",
+                                dmem_ptr, (unsigned long long)min_align, mtype, hp.memoryTypeBits
+                            );
+                        }
                     }
+                } else {
+                    fail_step = "memory_type_or_size";
                 }
             }
         }
         if (!uma_ok) {
-            klog_printf("[dkb-ps5] ext_mem_host probe: FALLBACK_SHADOW_ON (vr=%d typeBits=0x%x)\n", (int)vr, hp.memoryTypeBits);
+            klog_printf(
+                "[dkb-ps5] ext_mem_host probe: FALLBACK_SHADOW_ON (step=%s vr=%d typeBits=0x%x)\n",
+                fail_step, (int)vr, hp.memoryTypeBits
+            );
         }
     } else {
         klog_printf("[dkb-ps5] ext_mem_host probe: FALLBACK_SHADOW_ON (device proc NULL)\n");
@@ -242,6 +268,7 @@ static bool probe_external_memory_host_dmem(
 int main(void) {
     (void)ps5_klog_capture_stderr("[dkb-ps5] ");
     (void)sceSystemServiceHideSplashScreen();
+    g_log_fp = fopen("/data/dkb-ps5/logs/dkb.log", "w");
 
     klog_printf("[dkb-ps5] ==========================================================\n");
     klog_printf("[dkb-ps5] dkb-ps5-recomp Phase 0 Hardware & RADV Smoke (%s)\n", DKB_PS5_TITLE_ID);
@@ -252,6 +279,7 @@ int main(void) {
     memset(&sw, 0, sizeof(sw));
     sw.size = sizeof(sw);
     if (sceKernelGetSystemSwVersion(&sw) == 0) {
+        sw.text[sizeof(sw.text) - 1] = '\0';
         klog_printf("[dkb-ps5] PS5 Firmware: %s (0x%08x)\n", sw.text, sw.version);
     }
 
@@ -292,6 +320,7 @@ int main(void) {
 
     if (!pfn_enum_inst_ext || !pfn_create_inst) {
         klog_printf("[dkb-ps5] FAIL: vk_icdGetInstanceProcAddr returned NULL\n");
+        close_log_file();
         sceKernelUsleep(2000000);
         return 1;
     }
@@ -340,6 +369,7 @@ int main(void) {
     if (vr != VK_SUCCESS || instance == VK_NULL_HANDLE) {
         klog_printf("[dkb-ps5] FAIL: vkCreateInstance failed (%d)\n", (int)vr);
         free(inst_exts);
+        close_log_file();
         sceKernelUsleep(2000000);
         return 2;
     }
@@ -447,6 +477,8 @@ int main(void) {
                 VK_AMD_BUFFER_MARKER_EXTENSION_NAME,
                 VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME,
                 VK_EXT_MEMORY_BUDGET_EXTENSION_NAME,
+                VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME,
+                VK_EXT_HDR_METADATA_EXTENSION_NAME,
                 VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME,
             };
 
@@ -493,6 +525,7 @@ int main(void) {
         klog_printf("[dkb-ps5] PHASE 0 SMOKE FAIL: missing_required=%d\n", missing_required);
     }
 
+    close_log_file();
     sceKernelUsleep(3000000);
     return missing_required == 0 ? 0 : 3;
 }

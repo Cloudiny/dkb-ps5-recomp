@@ -10,7 +10,8 @@ int dkb_mem_avail_floor_ok(const DkbPs5Arena *arena) {
     if (arena == NULL) {
         return 0;
     }
-    const uint64_t floor_bytes = (uint64_t)DKB_PS5_MEM_FLOOR_MB * 1024ULL * 1024ULL;
+    const uint32_t floor_mb = (arena->floor_mb > 0u) ? arena->floor_mb : DKB_PS5_MEM_FLOOR_MB;
+    const uint64_t floor_bytes = (uint64_t)floor_mb * 1024ULL * 1024ULL;
     return (arena->dmem_free_bytes >= floor_bytes) ? 1 : 0;
 }
 
