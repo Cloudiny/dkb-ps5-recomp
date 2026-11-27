@@ -40,6 +40,24 @@ KEY_OPTIONAL_EXTS: tuple[str, ...] = (
 
 API_GROUP_PREFIXES: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
+        "telemetry_child",
+        (
+            "plat_load_",
+            "plat_cpu_load",
+            "plat_gpu_load",
+            "plat_mem_info",
+            "plat_mem_avail",
+            "plat_mem_trim",
+            "plat_commit_info",
+            "plat_mem_walk",
+            "plat_mem_resident",
+            "plat_vm_stats",
+            "plat_self_cpu_ns",
+            "plat_op_",
+            "plat_child_",
+        ),
+    ),
+    (
         "threads",
         ("plat_thread_", "plat_cpu_", "plat_process_affinity", "plat_yield", "plat_pause"),
     ),
@@ -115,6 +133,7 @@ API_GROUP_PREFIXES: tuple[tuple[str, tuple[str, ...]], ...] = (
         "files_fs",
         (
             "plat_file_",
+            "plat_dir_",
             "plat_full_path",
             "plat_append_",
             "plat_fs_",
@@ -133,24 +152,6 @@ API_GROUP_PREFIXES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "plat_clipboard_set",
             "plat_open_folder",
             "plat_lib_",
-        ),
-    ),
-    (
-        "telemetry_child",
-        (
-            "plat_load_",
-            "plat_cpu_load",
-            "plat_gpu_load",
-            "plat_mem_info",
-            "plat_mem_avail",
-            "plat_mem_trim",
-            "plat_commit_info",
-            "plat_mem_walk",
-            "plat_mem_resident",
-            "plat_vm_stats",
-            "plat_self_cpu_ns",
-            "plat_op_",
-            "plat_child_",
         ),
     ),
 )
@@ -204,11 +205,11 @@ def parse_required_vk_extensions(vk_device_text: str) -> list[str]:
 
 
 def probe_archive_extensions(archive_path: Path, candidates: list[str]) -> dict[str, bool]:
-    """Check whether each candidate Vulkan extension string appears in *archive_path*."""
+    """Check whether each NUL-terminated Vulkan extension string appears in *archive_path*."""
     if not archive_path.is_file():
         raise FileNotFoundError(f"RADV archive not found: {archive_path}")
     blob = archive_path.read_bytes()
-    return {name: (name.encode("ascii") in blob) for name in candidates}
+    return {name: ((name.encode("ascii") + b"\x00") in blob) for name in candidates}
 
 
 def check_icd_symbol(archive_path: Path, llvm_nm: Path | None) -> bool:
@@ -260,8 +261,10 @@ def audit_upstream(
         raise FileNotFoundError(f"Expected runtime files missing under {upstream_root}")
 
     required_list = parse_required_vk_extensions(vk_device_path.read_text(encoding="utf-8"))
-    required_map = probe_archive_extensions(radeon_archive, required_list)
-    optional_map = probe_archive_extensions(radeon_archive, list(KEY_OPTIONAL_EXTS))
+    combined_candidates = list(dict.fromkeys([*required_list, *KEY_OPTIONAL_EXTS]))
+    probed = probe_archive_extensions(radeon_archive, combined_candidates)
+    required_map = {ext: probed[ext] for ext in required_list}
+    optional_map = {ext: probed[ext] for ext in KEY_OPTIONAL_EXTS}
     platform_groups = catalog_platform_apis(platform_h_path.read_text(encoding="utf-8"))
 
     return {
