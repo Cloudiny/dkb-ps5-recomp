@@ -21,11 +21,26 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 UPSTREAM_ROOT = PROJECT_ROOT.parent / "dkb-pc-recomp"
 UPSTREAM_TOOLS = UPSTREAM_ROOT / "tools"
 DEFAULT_CAPS_PATH = PROJECT_ROOT / "docs" / "ps5_vk_caps.json"
+DEFAULT_XLATE_DIR = PROJECT_ROOT / "build" / "xlate"
+DEFAULT_SHADER_CACHE_DIR = PROJECT_ROOT / "build" / "shader-cache"
+XLATE_EXE_NAME = "dkb_xlate.exe" if os.name == "nt" else "dkb_xlate"
 
 if str(UPSTREAM_TOOLS) not in sys.path:
     sys.path.insert(0, str(UPSTREAM_TOOLS))
 
 HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _import_upstream(module_name: str):
+    """Import an upstream tool module without writing bytecode into dkb-pc-recomp/tools."""
+    if str(UPSTREAM_TOOLS) not in sys.path:
+        sys.path.insert(0, str(UPSTREAM_TOOLS))
+    prev_dont_write = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        return __import__(module_name)
+    finally:
+        sys.dont_write_bytecode = prev_dont_write
 
 
 def _is_power_of_two(value: int) -> bool:
@@ -69,8 +84,7 @@ def load_ps5_caps(caps_path: Path = DEFAULT_CAPS_PATH) -> dict[str, Any]:
 
 def base_xlate_identity(*, defined_float_minmax: bool = False) -> str:
     """Compute the upstream dkb_xlate.id SHA-256 hex digest via dkb-pc-recomp/tools/build_xlate.py."""
-    import build_xlate  # noqa: PLC0415
-
+    build_xlate = _import_upstream("build_xlate")
     return build_xlate.identity(defined_float_minmax=defined_float_minmax)
 
 
@@ -163,6 +177,153 @@ def _file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def _resolve_base_id(
+    base_xlate_id: str | None = None,
+    *,
+    defined_float_minmax: bool = False,
+) -> str:
+    if base_xlate_id is not None:
+        return base_xlate_id.strip().lower()
+    return base_xlate_identity(defined_float_minmax=defined_float_minmax)
+
+
+def resolve_xlate_binary(xlate_dir: Path | None = None) -> Path:
+    """Return expected path to the built host dkb_xlate binary under build/xlate/."""
+    base_dir = (xlate_dir if xlate_dir is not None else DEFAULT_XLATE_DIR).resolve()
+    return base_dir / XLATE_EXE_NAME
+
+
+def verify_xlate_binary(
+    xlate_dir: Path | None = None,
+    *,
+    base_xlate_id: str | None = None,
+    defined_float_minmax: bool = False,
+) -> dict[str, Any]:
+    """Verify the built host dkb_xlate binary exists, matches base identity, and passes host probes."""
+    exe = resolve_xlate_binary(xlate_dir)
+    if not exe.is_file():
+        raise FileNotFoundError(f"Host dkb_xlate binary not found: {exe}")
+    if os.name != "nt" and not os.access(exe, os.X_OK):
+        raise PermissionError(f"Host dkb_xlate binary is not executable: {exe}")
+
+    expected_id = _resolve_base_id(base_xlate_id, defined_float_minmax=defined_float_minmax)
+    id_file = exe.with_suffix(".id")
+    if id_file.is_file():
+        recorded_id = id_file.read_text(encoding="ascii").strip().lower()
+        if recorded_id != expected_id:
+            raise ValueError(
+                f"Translator identity mismatch in {id_file}: expected {expected_id}, got {recorded_id}"
+            )
+
+    probe_res = subprocess.run(
+        [str(exe), "--probe-nvn2-c0"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if probe_res.returncode != 0 or "probe-nvn2-c0: passed" not in probe_res.stdout:
+        raise RuntimeError(
+            f"dkb_xlate --probe-nvn2-c0 failed (rc={probe_res.returncode}): "
+            f"stdout={probe_res.stdout!r} stderr={probe_res.stderr!r}"
+        )
+
+    serve_res = subprocess.run(
+        [str(exe), "--serve"],
+        input="",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if serve_res.returncode != 0:
+        raise RuntimeError(
+            f"dkb_xlate --serve EOF probe failed (rc={serve_res.returncode}): "
+            f"stdout={serve_res.stdout!r} stderr={serve_res.stderr!r}"
+        )
+
+    return {
+        "binary": str(exe),
+        "size_bytes": exe.stat().st_size,
+        "id_file": str(id_file) if id_file.is_file() else None,
+        "xlate_id": expected_id,
+        "probe_nvn2_c0": probe_res.stdout.strip(),
+        "probe_returncode": probe_res.returncode,
+        "serve_eof_returncode": serve_res.returncode,
+        "verified": True,
+    }
+
+
+def _write_id_and_manifest_files(
+    target_dir: Path,
+    caps: dict[str, Any],
+    base_id: str,
+    effective_id: str,
+    extra_fields: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    target_dir.mkdir(parents=True, exist_ok=True)
+    id_path = target_dir / "dkb_xlate.id"
+    id_path.write_text(base_id + "\n", encoding="ascii")
+
+    manifest: dict[str, Any] = {
+        "title_id": str(caps.get("title_id", "PPSA99200")),
+        "gpu": str(caps.get("gpu", "PlayStation 5 GPU (RADV NAVI21)")),
+        "vk_caps": caps["vk_caps"],
+        "host_env": ps5_host_caps_env(caps),
+        "base_xlate_id": base_id,
+        "effective_ps5_xlate_id": effective_id,
+        "xlate_id_file": str(id_path),
+    }
+    if extra_fields:
+        manifest.update(extra_fields)
+
+    (target_dir / "ps5_shader_manifest.json").write_text(
+        json.dumps(manifest, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return manifest
+
+
+def write_ps5_shader_id_and_manifest(
+    out_dir: Path = DEFAULT_SHADER_CACHE_DIR,
+    caps: dict[str, Any] | None = None,
+    base_xlate_id: str | None = None,
+    *,
+    xlate_dir: Path | None = None,
+    verify_xlate: bool = False,
+    defined_float_minmax: bool = False,
+) -> dict[str, Any]:
+    """Compute PS5 shader identity locked to docs/ps5_vk_caps.json and write dkb_xlate.id + manifest."""
+    resolved_caps = caps if caps is not None else load_ps5_caps(DEFAULT_CAPS_PATH)
+    base_id = _resolve_base_id(base_xlate_id, defined_float_minmax=defined_float_minmax)
+    effective_id = compute_ps5_xlate_id(
+        resolved_caps,
+        base_xlate_id=base_id,
+        defined_float_minmax=defined_float_minmax,
+    )
+
+    target_dir = out_dir.resolve()
+    extra: dict[str, Any] = {"defined_float_minmax": defined_float_minmax}
+    if verify_xlate:
+        extra["xlate_verification"] = verify_xlate_binary(
+            xlate_dir,
+            base_xlate_id=base_id,
+            defined_float_minmax=defined_float_minmax,
+        )
+
+    pack_path = target_dir / "shader-cache.pack"
+    if pack_path.is_file():
+        extra["pack_file"] = str(pack_path)
+        extra["pack_size_bytes"] = pack_path.stat().st_size
+        extra["pack_sha256"] = _file_sha256(pack_path)
+
+    return _write_id_and_manifest_files(
+        target_dir=target_dir,
+        caps=resolved_caps,
+        base_id=base_id,
+        effective_id=effective_id,
+        extra_fields=extra,
+    )
+
+
 def pack_ps5_shader_cache(
     cache_dir: Path,
     out_dir: Path | None = None,
@@ -173,18 +334,14 @@ def pack_ps5_shader_cache(
     defined_float_minmax: bool = False,
 ) -> dict[str, Any]:
     """Fold loose shader cache files into TKSPACK1 shader-cache.pack and emit dkb_xlate.id."""
-    import pack_shader_cache  # noqa: PLC0415
+    pack_shader_cache = _import_upstream("pack_shader_cache")
 
     resolved_cache = cache_dir.resolve()
     if not resolved_cache.is_dir():
         raise FileNotFoundError(f"Shader cache directory does not exist: {resolved_cache}")
 
     resolved_caps = caps if caps is not None else load_ps5_caps(DEFAULT_CAPS_PATH)
-    base_id = (
-        base_xlate_id.strip().lower()
-        if base_xlate_id is not None
-        else base_xlate_identity(defined_float_minmax=defined_float_minmax)
-    )
+    base_id = _resolve_base_id(base_xlate_id, defined_float_minmax=defined_float_minmax)
     effective_id = compute_ps5_xlate_id(
         resolved_caps,
         base_xlate_id=base_id,
@@ -203,40 +360,35 @@ def pack_ps5_shader_cache(
     if src_pack.is_file() and dst_pack != src_pack:
         shutil.copy2(src_pack, dst_pack)
 
-    id_path = target_dir / "dkb_xlate.id"
-    id_path.write_text(base_id + "\n", encoding="ascii")
-
     pack_sha = _file_sha256(dst_pack) if dst_pack.is_file() else ""
-    manifest = {
-        "title_id": str(resolved_caps.get("title_id", "PPSA99200")),
-        "vk_caps": resolved_caps["vk_caps"],
-        "base_xlate_id": base_id,
-        "effective_ps5_xlate_id": effective_id,
-        "pack_file": str(dst_pack),
-        "packed_count": packed_count,
-        "folded_new": folded_new,
-        "skipped_count": skipped_count,
-        "pack_size_bytes": pack_size,
-        "pack_sha256": pack_sha,
-    }
-    (target_dir / "ps5_shader_manifest.json").write_text(
-        json.dumps(manifest, indent=2) + "\n",
-        encoding="utf-8",
+    return _write_id_and_manifest_files(
+        target_dir=target_dir,
+        caps=resolved_caps,
+        base_id=base_id,
+        effective_id=effective_id,
+        extra_fields={
+            "pack_file": str(dst_pack),
+            "packed_count": packed_count,
+            "folded_new": folded_new,
+            "skipped_count": skipped_count,
+            "pack_size_bytes": pack_size,
+            "pack_sha256": pack_sha,
+        },
     )
-    return manifest
 
 
 def run_build_xlate(out_dir: Path | None = None, *, defined_float_minmax: bool = False) -> int:
-    """Invoke upstream dkb-pc-recomp/tools/build_xlate.py to build host dkb_xlate."""
+    """Invoke upstream dkb-pc-recomp/tools/build_xlate.py to build host dkb_xlate into build/xlate/."""
     dotnet_info = detect_dotnet()
     if not dotnet_info["available"]:
         print("ERROR: dotnet SDK not found on PATH; cannot run tools/build_xlate.py", file=sys.stderr)
         return 1
-    cmd = [sys.executable, str(UPSTREAM_TOOLS / "build_xlate.py")]
+    target_out = (out_dir if out_dir is not None else DEFAULT_XLATE_DIR).resolve()
+    target_out.mkdir(parents=True, exist_ok=True)
+    cmd = [sys.executable, "-B", str(UPSTREAM_TOOLS / "build_xlate.py")]
     if defined_float_minmax:
         cmd.append("--defined-float-minmax")
-    if out_dir is not None:
-        cmd.extend(["--out", str(out_dir.resolve())])
+    cmd.extend(["--out", str(target_out)])
     res = subprocess.run(cmd, cwd=UPSTREAM_ROOT, check=False)
     return res.returncode
 
@@ -280,7 +432,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--build-xlate",
         action="store_true",
-        help="Build host dkb_xlate via dkb-pc-recomp/tools/build_xlate.py.",
+        help="Build host dkb_xlate via dkb-pc-recomp/tools/build_xlate.py into build/xlate/ (or --xlate-dir).",
+    )
+    parser.add_argument(
+        "--verify-xlate",
+        action="store_true",
+        help="Probe the built host dkb_xlate binary (--probe-nvn2-c0 and --serve EOF) and verify its .id.",
+    )
+    parser.add_argument(
+        "--write-id",
+        action="store_true",
+        help="Compute PS5 shader identity locked to docs/ps5_vk_caps.json and write dkb_xlate.id + ps5_shader_manifest.json.",
+    )
+    parser.add_argument(
+        "--write-manifest",
+        action="store_true",
+        help="Alias for --write-id: write dkb_xlate.id + ps5_shader_manifest.json into build/shader-cache/ (or --out-dir).",
+    )
+    parser.add_argument(
+        "--xlate-dir",
+        type=Path,
+        default=None,
+        help=f"Directory containing host dkb_xlate binary (default: {DEFAULT_XLATE_DIR}).",
     )
     parser.add_argument(
         "--prepare-dir",
@@ -315,7 +488,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--out-dir",
         type=Path,
         default=None,
-        help="Output directory for --build-xlate or --pack-dir.",
+        help="Output directory for --write-id/--write-manifest, --pack-dir, or standalone --build-xlate.",
     )
     parser.add_argument(
         "--keep",
@@ -332,59 +505,96 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    caps = load_ps5_caps(args.caps)
-    did_action = False
+    try:
+        caps = load_ps5_caps(args.caps)
+        write_manifest = args.write_id or args.write_manifest
+        did_action = False
 
-    if args.check_caps or (not args.build_xlate and args.prepare_dir is None and args.pack_dir is None):
-        did_action = True
-        base_id = base_xlate_identity(defined_float_minmax=args.defined_float_minmax)
-        effective_id = compute_ps5_xlate_id(
-            caps,
-            base_xlate_id=base_id,
-            defined_float_minmax=args.defined_float_minmax,
-        )
-        summary = {
-            "caps_path": str(args.caps),
-            "title_id": caps.get("title_id", "PPSA99200"),
-            "gpu": caps.get("gpu", "PlayStation 5 GPU (RADV NAVI21)"),
-            "vk_caps": caps["vk_caps"],
-            "base_xlate_id": base_id,
-            "effective_ps5_xlate_id": effective_id,
-            "host_env": ps5_host_caps_env(caps),
-            "dotnet": detect_dotnet(),
-        }
-        print(json.dumps(summary, indent=2))
+        if args.check_caps or (
+            not args.build_xlate
+            and not args.verify_xlate
+            and not write_manifest
+            and args.prepare_dir is None
+            and args.pack_dir is None
+        ):
+            did_action = True
+            base_id = base_xlate_identity(defined_float_minmax=args.defined_float_minmax)
+            effective_id = compute_ps5_xlate_id(
+                caps,
+                base_xlate_id=base_id,
+                defined_float_minmax=args.defined_float_minmax,
+            )
+            summary = {
+                "caps_path": str(args.caps),
+                "title_id": caps.get("title_id", "PPSA99200"),
+                "gpu": caps.get("gpu", "PlayStation 5 GPU (RADV NAVI21)"),
+                "vk_caps": caps["vk_caps"],
+                "base_xlate_id": base_id,
+                "effective_ps5_xlate_id": effective_id,
+                "host_env": ps5_host_caps_env(caps),
+                "dotnet": detect_dotnet(),
+            }
+            print(json.dumps(summary, indent=2))
 
-    if args.build_xlate:
-        did_action = True
-        rc = run_build_xlate(args.out_dir, defined_float_minmax=args.defined_float_minmax)
-        if rc != 0:
-            return rc
+        xlate_dir = args.xlate_dir
+        if xlate_dir is None:
+            if args.build_xlate and args.out_dir is not None and not write_manifest and args.pack_dir is None:
+                xlate_dir = args.out_dir
+            else:
+                xlate_dir = DEFAULT_XLATE_DIR
 
-    if args.prepare_dir is not None:
-        did_action = True
-        rc = run_prepare_shaders(
-            args.prepare_dir,
-            caps=caps,
-            romfs=args.romfs,
-            exefs=args.exefs,
-            no_run=args.no_run,
-        )
-        if rc != 0:
-            return rc
+        if args.build_xlate:
+            did_action = True
+            rc = run_build_xlate(xlate_dir, defined_float_minmax=args.defined_float_minmax)
+            if rc != 0:
+                return rc
 
-    if args.pack_dir is not None:
-        did_action = True
-        manifest = pack_ps5_shader_cache(
-            cache_dir=args.pack_dir,
-            out_dir=args.out_dir,
-            keep=args.keep,
-            caps=caps,
-            defined_float_minmax=args.defined_float_minmax,
-        )
-        print(json.dumps(manifest, indent=2))
+        if write_manifest:
+            did_action = True
+            cache_out = args.out_dir if (args.out_dir is not None and not args.build_xlate) else DEFAULT_SHADER_CACHE_DIR
+            manifest = write_ps5_shader_id_and_manifest(
+                out_dir=cache_out,
+                caps=caps,
+                xlate_dir=xlate_dir,
+                verify_xlate=args.verify_xlate,
+                defined_float_minmax=args.defined_float_minmax,
+            )
+            print(json.dumps(manifest, indent=2))
+        elif args.verify_xlate:
+            did_action = True
+            probe = verify_xlate_binary(
+                xlate_dir,
+                defined_float_minmax=args.defined_float_minmax,
+            )
+            print(json.dumps(probe, indent=2))
 
-    return 0 if did_action else 1
+        if args.prepare_dir is not None:
+            did_action = True
+            rc = run_prepare_shaders(
+                args.prepare_dir,
+                caps=caps,
+                romfs=args.romfs,
+                exefs=args.exefs,
+                no_run=args.no_run,
+            )
+            if rc != 0:
+                return rc
+
+        if args.pack_dir is not None:
+            did_action = True
+            manifest = pack_ps5_shader_cache(
+                cache_dir=args.pack_dir,
+                out_dir=args.out_dir,
+                keep=args.keep,
+                caps=caps,
+                defined_float_minmax=args.defined_float_minmax,
+            )
+            print(json.dumps(manifest, indent=2))
+
+        return 0 if did_action else 1
+    except (FileNotFoundError, PermissionError, ValueError, RuntimeError, OSError, json.JSONDecodeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
