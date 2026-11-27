@@ -10,14 +10,14 @@ SECTIONS {
         PROVIDE_HIDDEN(__start_dkb_ovr = .);
         KEEP(*(dkb_ovr .dkb_ovr))
         PROVIDE_HIDDEN(__stop_dkb_ovr = .);
-    } : relro
+    } : data
 
     dkb_obs : {
         PROVIDE_HIDDEN(__start_dkb_obs = .);
         KEEP(*(dkb_obs .dkb_obs))
         PROVIDE_HIDDEN(__stop_dkb_obs = .);
-    } : relro
-} INSERT AFTER .data.rel.ro;
+    } : data
+} INSERT AFTER .data;
 
 PROVIDE(__eh_frame_start = ADDR(.eh_frame));
 PROVIDE(__eh_frame_end = ADDR(.eh_frame) + SIZEOF(.eh_frame));

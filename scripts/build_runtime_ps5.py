@@ -91,27 +91,40 @@ def ensure_staged_headers() -> Path:
     return setup_ps5_headers.stage_ps5_headers(STAGED_HEADERS_DIR)
 
 
-def generate_headless_headers(inc_dir: Path) -> None:
-    romfs_cfg = (
-        "// Phase 1 PS5 headless RomFS placeholder; do not edit.\n"
-        "#pragma once\n"
-        "#define ROMFS_IMAGE_SIZE 0ull\n"
-        '#define ROMFS_IMAGE_SHA256 "0000000000000000000000000000000000000000000000000000000000000000"\n'
-        '#define ROMFS_INDEX_SHA256 "0000000000000000000000000000000000000000000000000000000000000000"\n'
-        "#define ROMFS_FILE_COUNT 0ull\n"
-    )
-    layout_h = (
-        "// Phase 1 PS5 headless module layout placeholder; do not edit.\n"
-        "#pragma once\n"
-        "#define MOD_MAIN_BASE 0x7000000000ull\n"
-        "#define MOD_MAIN_SIZE 0x100000ull\n"
-        "#define MOD_SDK_BASE 0x7000100000ull\n"
-        "#define MOD_SDK_SIZE 0x100000ull\n"
-        "#define MOD_COUNT 16\n"
-        "#define MOD_LIST(X) X(main, MAIN) X(sdk, SDK)\n"
-    )
-    write_if_changed(inc_dir / "romfs_config.h", romfs_cfg)
-    write_if_changed(inc_dir / "layout.h", layout_h)
+def generate_headless_headers(
+    inc_dir: Path,
+    write_layout: bool = True,
+    write_romfs: bool = True,
+) -> None:
+    romfs_path = inc_dir / "romfs_config.h"
+    layout_path = inc_dir / "layout.h"
+    if write_romfs:
+        romfs_cfg = (
+            "// Phase 1 PS5 headless RomFS placeholder; do not edit.\n"
+            "#pragma once\n"
+            "#define ROMFS_IMAGE_SIZE 0ull\n"
+            '#define ROMFS_IMAGE_SHA256 "0000000000000000000000000000000000000000000000000000000000000000"\n'
+            '#define ROMFS_INDEX_SHA256 "0000000000000000000000000000000000000000000000000000000000000000"\n'
+            "#define ROMFS_FILE_COUNT 0ull\n"
+        )
+        write_if_changed(romfs_path, romfs_cfg)
+    else:
+        romfs_path.unlink(missing_ok=True)
+
+    if write_layout:
+        layout_h = (
+            "// Phase 1 PS5 headless module layout placeholder; do not edit.\n"
+            "#pragma once\n"
+            "#define MOD_MAIN_BASE 0x7000000000ull\n"
+            "#define MOD_MAIN_SIZE 0x100000ull\n"
+            "#define MOD_SDK_BASE 0x7000100000ull\n"
+            "#define MOD_SDK_SIZE 0x100000ull\n"
+            "#define MOD_COUNT 16\n"
+            "#define MOD_LIST(X) X(main, MAIN) X(sdk, SDK)\n"
+        )
+        write_if_changed(layout_path, layout_h)
+    else:
+        layout_path.unlink(missing_ok=True)
 
 
 def is_skipped_upstream(src: Path, mode: str) -> tuple[bool, str]:
@@ -199,7 +212,13 @@ def needs_rebuild(src: Path, obj: Path, dep: Path, cmd_sig: str, sig_path: Path)
     return False
 
 
-def build_runtime(mode: str, jobs: int, force: bool = False) -> Path:
+def build_runtime(
+    mode: str,
+    jobs: int,
+    force: bool = False,
+    gen_dir: Path | None = None,
+    romfs_config: Path | None = None,
+) -> Path:
     if mode != "headless":
         raise NotImplementedError(f"--mode {mode} is reserved for Phase 2; only --mode headless is supported in Phase 1")
 
@@ -211,6 +230,24 @@ def build_runtime(mode: str, jobs: int, force: bool = False) -> Path:
     if not kit_json_path.is_file():
         raise FileNotFoundError(f"Missing PS5 SDK kit.json: {kit_json_path}")
 
+    resolved_gen_dir: Path | None = None
+    if gen_dir is not None:
+        resolved_gen_dir = gen_dir.resolve()
+        if not (resolved_gen_dir / "layout.h").is_file():
+            raise FileNotFoundError(f"Missing layout.h in --gen-dir: {resolved_gen_dir}")
+
+    resolved_romfs_dir: Path | None = None
+    if romfs_config is not None:
+        p = romfs_config.resolve()
+        if p.is_dir():
+            if not (p / "romfs_config.h").is_file():
+                raise FileNotFoundError(f"Missing romfs_config.h in --romfs-config dir: {p}")
+            resolved_romfs_dir = p
+        elif p.is_file():
+            resolved_romfs_dir = p.parent
+        else:
+            raise FileNotFoundError(f"Missing --romfs-config path: {p}")
+
     ar = resolve_ar()
     staged_headers = ensure_staged_headers()
 
@@ -221,11 +258,21 @@ def build_runtime(mode: str, jobs: int, force: bool = False) -> Path:
     manifest_path = mode_dir / "runtime_manifest.json"
 
     obj_dir.mkdir(parents=True, exist_ok=True)
-    generate_headless_headers(inc_dir)
+    generate_headless_headers(
+        inc_dir,
+        write_layout=(resolved_gen_dir is None),
+        write_romfs=(resolved_romfs_dir is None),
+    )
 
     kit_data = json.loads(kit_json_path.read_text(encoding="utf-8"))
     place = lambda s: s.replace("{kit}", str(KIT_DIR))
     target_flags = [place(f) for f in kit_data["target_flags"]]
+
+    extra_inc_flags: list[str] = []
+    if resolved_gen_dir is not None:
+        extra_inc_flags.append(f"-I{resolved_gen_dir}")
+    if resolved_romfs_dir is not None and resolved_romfs_dir != resolved_gen_dir:
+        extra_inc_flags.append(f"-I{resolved_romfs_dir}")
 
     common_flags = [
         *target_flags,
@@ -243,6 +290,7 @@ def build_runtime(mode: str, jobs: int, force: bool = False) -> Path:
         f"-I{PS5_DIR}",
         f"-I{PS5_INCLUDE_DIR}",
         f"-I{UPSTREAM_RUNTIME}",
+        *extra_inc_flags,
         f"-I{inc_dir}",
     ]
     cpp_extra_flags = [
@@ -511,12 +559,30 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Verify PS5 PIE test-link with ld.lld and check exported.txt.",
     )
+    parser.add_argument(
+        "--gen-dir",
+        type=Path,
+        default=None,
+        help="Optional generated C directory containing real layout.h (and patches.h).",
+    )
+    parser.add_argument(
+        "--romfs-config",
+        type=Path,
+        default=None,
+        help="Optional path to real romfs_config.h (or directory containing it).",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    archive = build_runtime(args.mode, jobs=args.jobs, force=args.force)
+    archive = build_runtime(
+        args.mode,
+        jobs=args.jobs,
+        force=args.force,
+        gen_dir=args.gen_dir,
+        romfs_config=args.romfs_config,
+    )
     if args.link_check:
         run_link_check(args.mode, archive)
     return 0
