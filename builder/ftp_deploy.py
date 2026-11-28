@@ -47,6 +47,8 @@ PLANNED_REMOTE_DIRS: tuple[str, ...] = (
     f"{REMOTE_DATA_ROOT}/romfs-patches-ps",
     f"{REMOTE_DATA_ROOT}/romfs-patches-ps-nintendo",
     f"{REMOTE_DATA_ROOT}/game",
+    f"{REMOTE_DATA_ROOT}/game/exefs",
+    f"{REMOTE_DATA_ROOT}/game/romfs",
     f"{REMOTE_DATA_ROOT}/aoc-0",
     PROTECTED_SAVE_PREFIX,
     REMOTE_TITLE_ROOT,
@@ -155,7 +157,7 @@ class DkbFullFtpDeployer:
         self,
         host: str,
         port: int = 2121,
-        timeout: float = 60.0,
+        timeout: float = 300.0,
         ftp_factory: Callable[[], Any] | None = None,
     ) -> None:
         self.host = host
@@ -321,8 +323,9 @@ def _build_full_upload_plan(
     prompts_layout: str = "western",
     shader_cache_dir: Path | None = None,
     game_dir: Path | None = None,
-    include_shaders: bool = False,
+    include_shaders: bool = True,
     include_prompts: bool = True,
+    include_game: bool = True,
 ) -> tuple[list[str], list[tuple[Path, str]]]:
     """Build directory creation list and ordered upload plan with ``param.json`` strictly LAST."""
     eboot = title_dir / "eboot.bin"
@@ -339,7 +342,17 @@ def _build_full_upload_plan(
         (libc_prx, _assert_writable_remote(f"{REMOTE_TITLE_ROOT}/sce_module/libc.prx")),
     ]
 
-    for art_name in ("icon0.png", "pic0.png", "pic1.png", "pic0.dds", "pic1.dds"):
+    # PS5 shadowmount / ShellUI displays full-screen 4K covers reliably ONLY when sce_sys/
+    # has the exact 4-file layout (icon0.png, pic0.dds, pic1.dds, param.json) without PNG clashes.
+    has_dds_covers = (title_dir / "sce_sys" / "pic0.dds").is_file() and (
+        title_dir / "sce_sys" / "pic1.dds"
+    ).is_file()
+    art_names = (
+        ("icon0.png", "pic0.dds", "pic1.dds")
+        if has_dds_covers
+        else ("icon0.png", "pic0.png", "pic1.png", "pic0.dds", "pic1.dds")
+    )
+    for art_name in art_names:
         art_path = title_dir / "sce_sys" / art_name
         if art_path.is_file():
             plan.append((art_path, _assert_writable_remote(f"{REMOTE_TITLE_ROOT}/sce_sys/{art_name}")))
@@ -360,6 +373,11 @@ def _build_full_upload_plan(
     if aoc_idx.is_file():
         plan.append((aoc_idx, _assert_writable_remote(f"{REMOTE_DATA_ROOT}/aoc-0/aoc-index.bin")))
 
+    if include_game:
+        aoc_romfs_bin = title_dir / "aoc-0" / "romfs.bin"
+        if aoc_romfs_bin.is_file():
+            plan.append((aoc_romfs_bin, _assert_writable_remote(f"{REMOTE_DATA_ROOT}/aoc-0/romfs.bin")))
+
     if include_prompts and prompts_dir is not None and Path(prompts_dir).is_dir():
         resolved_prompts = Path(prompts_dir)
         remote_prompts_name = (
@@ -374,23 +392,65 @@ def _build_full_upload_plan(
         dirs.extend(extra_dirs)
         plan.extend(prompt_uploads)
 
-    if include_shaders and shader_cache_dir is not None and Path(shader_cache_dir).is_dir():
-        extra_dirs, shader_uploads = _collect_tree_uploads(
-            Path(shader_cache_dir),
-            f"{REMOTE_DATA_ROOT}/shader-cache",
-        )
-        dirs.extend(extra_dirs)
-        plan.extend(shader_uploads)
-
-    if game_dir is not None and Path(game_dir).is_dir():
-        romfs_sub = Path(game_dir) / "romfs"
-        if romfs_sub.is_dir():
-            extra_dirs, romfs_uploads = _collect_tree_uploads(
-                romfs_sub,
-                f"{REMOTE_DATA_ROOT}/game/romfs",
+    if include_shaders:
+        resolved_shaders: Path | None = None
+        if shader_cache_dir is not None and Path(shader_cache_dir).is_dir():
+            resolved_shaders = Path(shader_cache_dir)
+        title_shaders = title_dir / "shader-cache"
+        if (resolved_shaders is None or not (resolved_shaders / "shader-cache.pack").is_file()) and (
+            title_shaders / "shader-cache.pack"
+        ).is_file():
+            resolved_shaders = title_shaders
+        if resolved_shaders is not None and resolved_shaders.is_dir():
+            extra_dirs, shader_uploads = _collect_tree_uploads(
+                resolved_shaders,
+                f"{REMOTE_DATA_ROOT}/shader-cache",
             )
             dirs.extend(extra_dirs)
-            plan.extend(romfs_uploads)
+            plan.extend(shader_uploads)
+
+    if include_game:
+        staged_game = title_dir / "game"
+        staged_exefs = staged_game / "exefs"
+        staged_romfs_bin = staged_game / "romfs" / "romfs.bin"
+        if staged_exefs.is_dir():
+            extra_dirs, exefs_uploads = _collect_tree_uploads(
+                staged_exefs,
+                f"{REMOTE_DATA_ROOT}/game/exefs",
+            )
+            dirs.extend(extra_dirs)
+            plan.extend(exefs_uploads)
+        if staged_romfs_bin.is_file():
+            plan.append(
+                (staged_romfs_bin, _assert_writable_remote(f"{REMOTE_DATA_ROOT}/game/romfs/romfs.bin"))
+            )
+        elif game_dir is not None and Path(game_dir).is_dir():
+            gd = Path(game_dir)
+            exefs_sub = gd / "updates" / "458752" / "exefs"
+            if not exefs_sub.is_dir():
+                exefs_sub = gd / "exefs"
+            if not staged_exefs.is_dir() and exefs_sub.is_dir():
+                extra_dirs, exefs_uploads = _collect_tree_uploads(
+                    exefs_sub,
+                    f"{REMOTE_DATA_ROOT}/game/exefs",
+                )
+                dirs.extend(extra_dirs)
+                plan.extend(exefs_uploads)
+            romfs_sub = gd / "romfs"
+            if (romfs_sub / "romfs.bin").is_file():
+                plan.append(
+                    (
+                        romfs_sub / "romfs.bin",
+                        _assert_writable_remote(f"{REMOTE_DATA_ROOT}/game/romfs/romfs.bin"),
+                    )
+                )
+            elif romfs_sub.is_dir():
+                extra_dirs, romfs_uploads = _collect_tree_uploads(
+                    romfs_sub,
+                    f"{REMOTE_DATA_ROOT}/game/romfs",
+                )
+                dirs.extend(extra_dirs)
+                plan.extend(romfs_uploads)
 
     # param.json MUST be uploaded strictly LAST so the PS5 launcher only activates a complete bundle.
     plan.append((param_json, _assert_writable_remote(f"{REMOTE_TITLE_ROOT}/sce_sys/param.json")))
@@ -409,8 +469,9 @@ def deploy_full_title(
     prompts_layout: str = "western",
     shader_cache_dir: Path | None = DEFAULT_SHADER_CACHE_DIR,
     game_dir: Path | None = None,
-    include_shaders: bool = False,
+    include_shaders: bool = True,
     include_prompts: bool = True,
+    include_game: bool = True,
     force: bool = False,
     dry_run: bool = False,
     ftp_factory: Callable[[], Any] | None = None,
@@ -432,6 +493,7 @@ def deploy_full_title(
         game_dir=game_dir,
         include_shaders=include_shaders,
         include_prompts=include_prompts,
+        include_game=include_game,
     )
 
     if dry_run:
@@ -451,12 +513,20 @@ def deploy_full_title(
 
     uploaded: list[str] = []
     skipped: list[str] = []
+    has_dds_covers = (resolved_title / "sce_sys" / "pic0.dds").is_file() and (
+        resolved_title / "sce_sys" / "pic1.dds"
+    ).is_file()
 
     with DkbFullFtpDeployer(host=host.strip(), port=port, ftp_factory=ftp_factory) as deployer:
         for remote_dir in dirs:
             deployer.mkdir_p(remote_dir)
             deployer.chmod_777(remote_dir)
             _log(f"mkdir {remote_dir}")
+
+        if has_dds_covers:
+            # Remove stale PNG backgrounds so PS5 shadowmount/ShellUI renders 4K BC7 DDS cleanly.
+            for stale_png in ("pic0.png", "pic1.png"):
+                deployer.delete_quiet(f"{REMOTE_TITLE_ROOT}/sce_sys/{stale_png}")
 
         for local_path, remote_path in plan:
             local_size = local_path.stat().st_size
@@ -468,7 +538,7 @@ def deploy_full_title(
                     _log(f"skip (SIZE={local_size}): {remote_path}")
                     continue
             _log(f"upload ({local_size:,} B): {remote_path}")
-            uploaded.append(deployer.upload_file(local_path, remote_path))
+            uploaded.append(deployer.upload_file(local_path, remote_path, blocksize=1024 * 1024))
 
     return DeployResult(
         uploaded=uploaded,

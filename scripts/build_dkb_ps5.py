@@ -265,6 +265,214 @@ def run_lift(exefs_dir: Path, gen_dir: Path, modules: tuple[str, ...], jobs: int
         raise SystemExit(f"recomp/gen.py failed (rc={res.returncode})")
 
 
+def _scan_loose_tree_paths(root: Path) -> dict[str, tuple[Path, int]]:
+    """Return {relative_posix_path: (abs_path, file_size)} using os.scandir, skipping dotfiles."""
+    files: dict[str, tuple[Path, int]] = {}
+    root_str = str(root)
+    stack: list[str] = [root_str]
+    while stack:
+        cur = stack.pop()
+        with os.scandir(cur) as it:
+            for entry in it:
+                if entry.name.startswith("."):
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(entry.path)
+                elif entry.is_file(follow_symlinks=False):
+                    rel = os.path.relpath(entry.path, root_str).replace(os.sep, "/")
+                    files[rel] = (Path(entry.path), entry.stat(follow_symlinks=False).st_size)
+    return files
+
+
+def _pack_tree_to_romfs_bin(
+    file_paths: dict[str, tuple[Path, int]],
+    out_image: Path,
+    index_json_path: Path | None = None,
+) -> tuple[int, str, list[dict[str, object]]]:
+    """Stream-pack *file_paths* (16-byte aligned, UTF-8 path sorted) into *out_image*.
+
+    Reuses an existing *out_image* if its exact byte size and accompanying *index_json_path*
+    already match every expected path, offset, and size.
+    """
+    ordered = sorted(file_paths.items(), key=lambda item: item[0].encode("utf-8"))
+    entries: list[dict[str, object]] = []
+    off = 0
+    for rel, (_, size) in ordered:
+        off += -off % 16
+        entries.append({"path": rel, "offset": off, "size": size})
+        off += size
+    expected_size = off
+
+    if out_image.is_file() and out_image.stat().st_size == expected_size:
+        if index_json_path is not None and index_json_path.is_file():
+            try:
+                existing = json.loads(index_json_path.read_text(encoding="utf-8"))
+                if (
+                    existing.get("status") == "pass"
+                    and existing.get("romfs_size") == expected_size
+                    and len(existing.get("files", [])) == len(entries)
+                    and isinstance(existing.get("romfs_sha256"), str)
+                    and len(existing["romfs_sha256"]) == 64
+                ):
+                    print(
+                        f"[romfs] Reusing existing packed {out_image} "
+                        f"({len(entries):,} files, {expected_size / (1024**3):.2f} GiB)"
+                    )
+                    return expected_size, existing["romfs_sha256"], entries
+            except (OSError, ValueError):
+                pass
+        elif index_json_path is None:
+            print(
+                f"[romfs] Reusing existing packed {out_image} "
+                f"({len(entries):,} files, {expected_size / (1024**2):.1f} MiB)"
+            )
+            return expected_size, "", entries
+
+    out_image.parent.mkdir(parents=True, exist_ok=True)
+    tmp_image = out_image.with_name(out_image.name + ".tmp")
+    sha = hashlib.sha256()
+    t0 = time.monotonic()
+    chunk_size = 8 << 20
+    cur_off = 0
+    print(
+        f"[romfs] Packing {len(ordered):,} merged files ({expected_size / (1024**3):.2f} GiB) -> {out_image} ...",
+        flush=True,
+    )
+    try:
+        with open(tmp_image, "wb") as dst:
+            for idx, (rel, (src_path, size)) in enumerate(ordered):
+                pad = -cur_off % 16
+                if pad:
+                    zpad = b"\x00" * pad
+                    dst.write(zpad)
+                    sha.update(zpad)
+                    cur_off += pad
+                written = 0
+                with open(src_path, "rb") as src:
+                    while chunk := src.read(chunk_size):
+                        dst.write(chunk)
+                        sha.update(chunk)
+                        written += len(chunk)
+                if written != size:
+                    raise OSError(
+                        f"File size changed while packing {src_path}: expected {size}, wrote {written}"
+                    )
+                cur_off += written
+                if idx and idx % 20000 == 0:
+                    print(
+                        f"[romfs]   {idx:,}/{len(ordered):,} files ({cur_off / (1024**3):.2f} GiB)...",
+                        flush=True,
+                    )
+        os.replace(tmp_image, out_image)
+    except Exception:
+        tmp_image.unlink(missing_ok=True)
+        raise
+
+    digest = sha.hexdigest()
+    if index_json_path is not None:
+        index_json_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest = {
+            "status": "pass",
+            "source": "packed merged base+update RomFS by scripts/build_dkb_ps5.py",
+            "romfs_size": expected_size,
+            "romfs_sha256": digest,
+            "files": entries,
+        }
+        index_json_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    print(
+        f"[romfs] Packed {len(entries):,} files ({expected_size / (1024**3):.2f} GiB, "
+        f"sha256={digest[:16]}...) in {time.monotonic() - t0:.1f}s -> {out_image}",
+        flush=True,
+    )
+    return expected_size, digest, entries
+
+
+def stage_packed_game_files(
+    game_dir: Path,
+    out_dir: Path,
+    build_dir: Path,
+) -> dict[str, object]:
+    """Stage ExeFS + packed merged base+update romfs.bin (+ optional DLC aoc-0/romfs.bin) into *out_dir*."""
+    exefs_src = game_dir / "updates" / "458752" / "exefs"
+    if not exefs_src.is_dir():
+        exefs_src = game_dir / "exefs"
+    exefs_dst = out_dir / "game" / "exefs"
+    exefs_dst.mkdir(parents=True, exist_ok=True)
+    staged_exefs: list[str] = []
+    for name in ("main", "sdk", "rtld", "main.npdm"):
+        src = exefs_src / name
+        if src.is_file():
+            dst = exefs_dst / name
+            if not dst.is_file() or dst.stat().st_size != src.stat().st_size:
+                shutil.copy2(src, dst)
+            staged_exefs.append(name)
+
+    base_romfs = game_dir / "base" / "romfs"
+    upd_romfs = game_dir / "updates" / "458752" / "romfs"
+    flat_romfs = game_dir / "romfs"
+    merged: dict[str, tuple[Path, int]] = {}
+    if base_romfs.is_dir():
+        merged.update(_scan_loose_tree_paths(base_romfs))
+    if upd_romfs.is_dir():
+        merged.update(_scan_loose_tree_paths(upd_romfs))
+    if not merged and flat_romfs.is_dir():
+        merged.update(_scan_loose_tree_paths(flat_romfs))
+    if not merged:
+        raise SystemExit(f"Missing RomFS files to pack under {game_dir}")
+
+    romfs_out_dir = out_dir / "game" / "romfs"
+    romfs_bin = romfs_out_dir / "romfs.bin"
+    index_json = romfs_out_dir / "index.json"
+    packed_size, packed_sha, entries = _pack_tree_to_romfs_bin(
+        merged,
+        romfs_bin,
+        index_json_path=index_json,
+    )
+
+    # Keep romfs_config.h and romfs-index.bin aligned with the real packed romfs.bin SHA-256.
+    manifest = {
+        "status": "pass",
+        "romfs_size": packed_size,
+        "romfs_sha256": packed_sha,
+        "files": entries,
+    }
+    idx_bytes = romfs_index.build_index(manifest)
+    idx_sha = hashlib.sha256(idx_bytes).hexdigest()
+    build_dir.mkdir(parents=True, exist_ok=True)
+    write_bytes_if_changed(build_dir / "romfs-index.bin", idx_bytes)
+    cfg_text = (
+        "// RomFS image and index identity, generated by scripts/build_dkb_ps5.py; do not edit.\n"
+        "#pragma once\n"
+        f"#define ROMFS_IMAGE_SIZE {packed_size}ull\n"
+        f'#define ROMFS_IMAGE_SHA256 "{packed_sha}"\n'
+        f'#define ROMFS_INDEX_SHA256 "{idx_sha}"\n'
+        f"#define ROMFS_FILE_COUNT {len(entries)}ull\n"
+    )
+    write_if_changed(build_dir / "romfs_config.h", cfg_text)
+
+    # Pack DLC RomFS (aoc-0/romfs.bin) if present so aoc_romfs.c mounts add-on content automatically.
+    dlc_root = game_dir / "dlc" / "040074a01bf13001"
+    dlc_romfs = dlc_root / "0" / "romfs"
+    if not dlc_romfs.is_dir():
+        dlc_romfs = dlc_root / "romfs"
+    dlc_packed_bin: Path | None = None
+    if dlc_romfs.is_dir():
+        dlc_paths = _scan_loose_tree_paths(dlc_romfs)
+        if dlc_paths:
+            dlc_packed_bin = out_dir / "aoc-0" / "romfs.bin"
+            _pack_tree_to_romfs_bin(dlc_paths, dlc_packed_bin, index_json_path=None)
+
+    return {
+        "exefs_files": staged_exefs,
+        "romfs_bin": str(romfs_bin),
+        "romfs_size": packed_size,
+        "romfs_sha256": packed_sha,
+        "romfs_file_count": len(entries),
+        "dlc_romfs_bin": str(dlc_packed_bin) if dlc_packed_bin else None,
+    }
+
+
 def _scan_loose_tree(root: Path) -> dict[str, int]:
     """Return {relative_posix_path: file_size} using os.scandir, skipping dotfiles."""
     files: dict[str, int] = {}
@@ -306,10 +514,11 @@ def _build_loose_index_from_map(file_map: dict[str, int]) -> tuple[bytes, int, s
 
 
 def build_merged_romfs_index(game_dir: Path, build_dir: Path) -> dict[str, object]:
-    """Merge base/romfs + updates/458752/romfs and optional dlc/040074a01bf13001 into build_dir."""
+    """Merge base/romfs + updates/458752/romfs (or flat romfs/) and optional dlc/040074a01bf13001 into build_dir."""
     base_romfs = game_dir / "base" / "romfs"
     upd_romfs = game_dir / "updates" / "458752" / "romfs"
-    if not base_romfs.is_dir() and not upd_romfs.is_dir():
+    flat_romfs = game_dir / "romfs"
+    if not base_romfs.is_dir() and not upd_romfs.is_dir() and not flat_romfs.is_dir():
         raise SystemExit(f"Missing RomFS directories under {game_dir}")
 
     t0 = time.monotonic()
@@ -324,6 +533,10 @@ def build_merged_romfs_index(game_dir: Path, build_dir: Path) -> dict[str, objec
         upd_map = _scan_loose_tree(upd_romfs)
         upd_count = len(upd_map)
         merged.update(upd_map)
+    if not merged and flat_romfs.is_dir():
+        flat_map = _scan_loose_tree(flat_romfs)
+        base_count = len(flat_map)
+        merged.update(flat_map)
 
     idx_bytes, virtual_size, inv_sha, file_count = _build_loose_index_from_map(merged)
     idx_sha = hashlib.sha256(idx_bytes).hexdigest()
@@ -751,8 +964,9 @@ def link_and_package(
     suffix = " (Headless)" if mode == "headless" else ""
     param["localizedParameters"] = {
         "defaultLanguage": "en-US",
-        "en-US": {"titleName": f"Donkey Kong Bananza PS5{suffix}"},
-        "es-MX": {"titleName": f"Donkey Kong Bananza PS5{suffix}"},
+        "en-US": {"titleName": f"Donkey Kong Bananza{suffix}"},
+        "es-MX": {"titleName": f"Donkey Kong Bananza{suffix}"},
+        "es-ES": {"titleName": f"Donkey Kong Bananza{suffix}"},
     }
     write_if_changed(sce_sys_out / "param.json", json.dumps(param, indent=2) + "\n")
     write_dkb_placeholder_icon(sce_sys_out / "icon0.png", width=512, height=512)
@@ -787,6 +1001,7 @@ def build_dkb(
     jobs: int | None = None,
     force_lift: bool = False,
     skip_romfs_index: bool = False,
+    pack_romfs: bool | None = None,
 ) -> Path:
     t0 = time.monotonic()
     if mode not in ("headless", "vulkan"):
@@ -798,7 +1013,9 @@ def build_dkb(
 
     exefs_dir = resolved_game / "updates" / "458752" / "exefs"
     if not exefs_dir.is_dir():
-        raise SystemExit(f"Missing updates/458752/exefs under {resolved_game}")
+        exefs_dir = resolved_game / "exefs"
+    if not exefs_dir.is_dir():
+        raise SystemExit(f"Missing updates/458752/exefs or exefs under {resolved_game}")
 
     kit_json_path = KIT_DIR / "kit.json"
     if not kit_json_path.is_file():
@@ -850,6 +1067,10 @@ def build_dkb(
             print(f"[romfs] Reusing cached {idx_bin} ({prev.get('merged_file_count')} entries)")
         else:
             build_merged_romfs_index(resolved_game, build_dir)
+
+    should_pack_romfs = (mode == "vulkan") if pack_romfs is None else bool(pack_romfs)
+    if should_pack_romfs and not skip_romfs_index:
+        stage_packed_game_files(resolved_game, resolved_out, build_dir)
 
     # 4. Emit modules.c
     layout = read_layout(gen_dir)
@@ -950,6 +1171,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Skip scanning RomFS directories (reuse existing index or emit placeholder).",
     )
+    parser.add_argument(
+        "--pack-romfs",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Pack merged base+update RomFS into <out-dir>/game/romfs/romfs.bin + stage ExeFS (default: enabled in vulkan mode).",
+    )
     return parser.parse_args(argv)
 
 
@@ -965,6 +1192,7 @@ def main(argv: list[str] | None = None) -> int:
         jobs=args.jobs,
         force_lift=args.force_lift,
         skip_romfs_index=args.skip_romfs_index,
+        pack_romfs=args.pack_romfs,
     )
     return 0
 

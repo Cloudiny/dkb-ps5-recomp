@@ -20,11 +20,28 @@ VALID_HZ = (60, 120)
 VALID_FRAME_GEN = ("off", "fsr3")
 
 
+def _detect_default_xlate_id() -> str | None:
+    """Auto-read the 64-char hex dkb_xlate.id from build/xlate or build/shader-cache if present."""
+    candidates = (
+        PROJECT_ROOT / "build" / "xlate" / "dkb_xlate.id",
+        PROJECT_ROOT / "build" / "shader-cache" / "dkb_xlate.id",
+    )
+    for path in candidates:
+        if path.is_file():
+            raw = path.read_text(encoding="ascii", errors="ignore").strip().lower()
+            if len(raw) == 64 and all(c in "0123456789abcdef" for c in raw):
+                return raw
+    return None
+
+
 def generate_dkb_ini(
     caps: dict[str, Any],
     res: str = "1920x1080",
     hz: int = 60,
     frame_gen: str = "off",
+    *,
+    packed_romfs: bool = True,
+    xlate_id: str | None = None,
 ) -> str:
     """Render a PS5 Fat/Slim dkb.ini string whose keys are 100% known to cfg.c."""
     if res not in VALID_RES:
@@ -33,6 +50,12 @@ def generate_dkb_ini(
         raise ValueError(f"Unsupported --hz {hz!r}; expected one of {VALID_HZ}")
     if frame_gen not in VALID_FRAME_GEN:
         raise ValueError(f"Unsupported --frame-gen {frame_gen!r}; expected one of {VALID_FRAME_GEN}")
+
+    resolved_xlate_id = xlate_id.strip().lower() if isinstance(xlate_id, str) and xlate_id.strip() else _detect_default_xlate_id()
+    if resolved_xlate_id is not None and not (
+        len(resolved_xlate_id) == 64 and all(c in "0123456789abcdef" for c in resolved_xlate_id)
+    ):
+        raise ValueError(f"Invalid xlate_id {resolved_xlate_id!r}; expected 64-character hex SHA-256")
 
     ext_mem = caps.get("ext_mem_host", {})
     uma_status = str(ext_mem.get("status", "UNKNOWN"))
@@ -104,14 +127,24 @@ def generate_dkb_ini(
         f"memory = {memory_mode}",
         "mirror_budget = 1536",
         "mem_avail_reserve_mb = 220",
+        "vram_headroom = 0",
         "shader_cache = /data/dkb-ps5/shader-cache",
         "pipeline_cache = /data/dkb-ps5/pipeline-cache.bin",
+    ]
+    if resolved_xlate_id is not None:
+        lines.append(f"xlate_id = {resolved_xlate_id}")
+    lines += [
         "",
         "[input]",
         "pad_prompts = playstation",
         "",
         "[files]",
-        "romfs_dir = /data/dkb-ps5/game/romfs",
+        "# Packed RomFS image at /data/dkb-ps5/game/romfs/romfs.bin (fast, single-file deploy)."
+        if packed_romfs
+        else "# Loose RomFS directory mode (requires all merged base+update files extracted on PS5).",
+        "# romfs_dir = /data/dkb-ps5/game/romfs"
+        if packed_romfs
+        else "romfs_dir = /data/dkb-ps5/game/romfs",
         "romfs_mods = /data/dkb-ps5/mods",
         "",
     ]
@@ -153,6 +186,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=DEFAULT_OUT_PATH,
         help=f"Output dkb.ini path (default: {DEFAULT_OUT_PATH})",
     )
+    parser.add_argument(
+        "--packed-romfs",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use packed /data/dkb-ps5/game/romfs/romfs.bin (default: enabled; --no-packed-romfs for loose files).",
+    )
+    parser.add_argument(
+        "--xlate-id",
+        type=str,
+        default=None,
+        help="Optional 64-hex dkb_xlate.id to lock shader_cache identity (auto-detected if omitted).",
+    )
     return parser.parse_args(argv)
 
 
@@ -168,6 +213,8 @@ def main(argv: list[str] | None = None) -> int:
         res=args.res,
         hz=args.hz,
         frame_gen=args.frame_gen,
+        packed_romfs=args.packed_romfs,
+        xlate_id=args.xlate_id,
     )
 
     args.out.parent.mkdir(parents=True, exist_ok=True)

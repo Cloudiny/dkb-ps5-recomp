@@ -323,24 +323,28 @@ def format_layout(lang: str = "en") -> str:
             "├── eboot.bin",
             "├── sce_module/libc.prx",
             "├── sce_sys/icon0.png              (512x512)",
-            "├── sce_sys/pic0.png               (1920x1080)",
-            "├── sce_sys/pic1.png               (1920x1080)",
+            "├── sce_sys/pic0.dds               (3840x2160 4K BC7_UNORM; pic0.png fallback)",
+            "├── sce_sys/pic1.dds               (3840x2160 4K BC7_UNORM; pic1.png fallback)",
             "└── sce_sys/param.json             (uploaded strictly LAST)",
             "",
             f"{REMOTE_DATA_ROOT}/",
             "├── dkb.ini",
             "├── romfs-index.bin",
             "├── aoc-0/aoc-index.bin",
+            "├── aoc-0/romfs.bin",
             "├── romfs-patches-ps/              (western layout: Cross=A/South)",
             "│   └── Font/*.Nin_Ounce_NVN2.bfarc.zs",
             "├── romfs-patches-ps-nintendo/     (nintendo layout: Circle=A/East)",
             "├── shader-cache/",
             "│   ├── shader-cache.pack",
+            "│   ├── nvn2-origins.bin",
             "│   └── dkb_xlate.id",
             "├── mesa-cache/",
             "├── logs/",
             "├── saves/                         (PROTECTED: never overwritten/deleted)",
-            "└── game/                          (external read-only user dump)",
+            "└── game/                          (staged ExeFS + packed merged romfs.bin)",
+            "    ├── exefs/{main,sdk,rtld,main.npdm}",
+            "    └── romfs/romfs.bin",
         ]
     )
 
@@ -352,22 +356,29 @@ def run_build_pipeline(
     res: str = "1920x1080",
     hz: int = 60,
     frame_gen: str = "off",
-    include_prompts: bool = False,
+    include_prompts: bool = True,
     prompts_layout: str = "western",
     prompts_dir: Path | None = None,
+    include_shaders: bool = True,
+    shaders_dir: Path | None = None,
     jobs: int | None = None,
     artwork_options: ArtworkOptions | None = None,
     keys_path: Path | None = None,
     log_cb=None,
 ) -> Path:
-    """Invoke build_dkb_ps5.py --mode vulkan, gen_ps5_dkb_ini.py, artwork, and optional prompts.
+    """Invoke build_dkb_ps5.py --mode vulkan, offline PS5 shader prep, gen_ps5_dkb_ini.py, artwork, and prompts.
 
     *game_dir* may be either an extracted game dump directory OR a single container/archive file
     (``.nup``, ``.nx``, ``.xci``, ``.nsp``, ``.zip``, ``.7z``, ``.tar*``).
     """
+    def _log(msg: str) -> None:
+        if log_cb is not None:
+            log_cb(msg)
+
     resolved_prompts_dir = (
         prompts_dir if prompts_dir is not None else default_cli_prompts_dir(prompts_layout)
     )
+    resolved_shaders_dir = shaders_dir if shaders_dir is not None else default_shaders_dir()
     sub_cwd = Path.cwd() if is_appimage_mode() else PROJECT_ROOT
     upstream_root = resolve_upstream_root()
     env = os.environ.copy()
@@ -375,7 +386,9 @@ def run_build_pipeline(
     env["DKB_UPSTREAM_SRC"] = str(upstream_root)
 
     effective_game_dir = game_dir
-    if game_dir.is_file() or not (game_dir / "exefs").is_dir():
+    if game_dir.is_file() or (
+        not (game_dir / "exefs").is_dir() and not (game_dir / "updates" / "458752" / "exefs").is_dir()
+    ):
         extract_work = title_dir.parent / "extracted-dumps"
         effective_game_dir = resolve_game_source(
             game_dir,
@@ -392,12 +405,41 @@ def run_build_pipeline(
         str(effective_game_dir),
         "--mode",
         "vulkan",
+        "--pack-romfs",
         "--out-dir",
         str(title_dir),
     ]
     if jobs:
         build_cmd.extend(["--jobs", str(jobs)])
     subprocess.run(build_cmd, cwd=sub_cwd, env=env, check=True)
+
+    xlate_id_hex: str | None = None
+    packed_romfs_dir = title_dir / "game" / "romfs"
+    if include_shaders and (packed_romfs_dir / "romfs.bin").is_file() and (packed_romfs_dir / "index.json").is_file():
+        xlate_dir = XLATE_BIN.parent if XLATE_BIN.is_file() else (sub_cwd / "build" / "xlate")
+        _log(f"Preparing offline PS5 shader cache in {resolved_shaders_dir}...")
+        shader_cmd = [
+            sys.executable,
+            str(PROJECT_ROOT / "scripts" / "prepare_ps5_shaders.py"),
+            "--prepare-ps5-romfs",
+            str(packed_romfs_dir),
+            "--xlate-dir",
+            str(xlate_dir),
+            "--out-dir",
+            str(resolved_shaders_dir),
+        ]
+        subprocess.run(shader_cmd, cwd=sub_cwd, env=env, check=True)
+
+    for id_cand in (
+        resolved_shaders_dir / "dkb_xlate.id",
+        XLATE_BIN.with_suffix(".id"),
+        sub_cwd / "build" / "xlate" / "dkb_xlate.id",
+    ):
+        if id_cand.is_file():
+            raw_id = id_cand.read_text(encoding="ascii", errors="ignore").strip().lower()
+            if len(raw_id) == 64:
+                xlate_id_hex = raw_id
+                break
 
     ini_out = title_dir / "dkb.ini"
     ini_cmd = [
@@ -409,9 +451,12 @@ def run_build_pipeline(
         str(hz),
         "--frame-gen",
         frame_gen,
+        "--packed-romfs",
         "--out",
         str(ini_out),
     ]
+    if xlate_id_hex:
+        ini_cmd.extend(["--xlate-id", xlate_id_hex])
     subprocess.run(ini_cmd, cwd=sub_cwd, env=env, check=True)
 
     generate_dkb_artwork(title_dir / "sce_sys", options=artwork_options)
@@ -446,7 +491,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--port", type=int, default=2121, help="PS5 ftpsrv port (default: 2121).")
     parser.add_argument("--dry-run", action="store_true", help="Plan FTP deploy without opening any connection.")
     parser.add_argument("--force", action="store_true", help="Re-upload files even if remote SIZE matches.")
-    parser.add_argument("--include-shaders", action="store_true", help="Include build/shader-cache/ in FTP deploy.")
+    parser.add_argument(
+        "--include-shaders",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Build and deploy offline PS5 shader-cache/ (default: enabled).",
+    )
+    parser.add_argument(
+        "--include-game",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Deploy staged game/exefs + packed game/romfs/romfs.bin + aoc-0/romfs.bin (default: enabled).",
+    )
     parser.add_argument(
         "--include-prompts",
         action=argparse.BooleanOptionalAction,
@@ -584,6 +640,8 @@ def main(argv: list[str] | None = None) -> int:
             include_prompts=args.include_prompts,
             prompts_layout=args.prompts_layout,
             prompts_dir=prompts_dir,
+            include_shaders=args.include_shaders,
+            shaders_dir=shaders_dir,
             jobs=args.jobs,
             artwork_options=artwork_opts,
             keys_path=args.keys,
@@ -602,6 +660,7 @@ def main(argv: list[str] | None = None) -> int:
             shader_cache_dir=shaders_dir,
             include_shaders=args.include_shaders,
             include_prompts=args.include_prompts,
+            include_game=args.include_game,
             force=args.force,
             dry_run=args.dry_run,
             progress_cb=print,
