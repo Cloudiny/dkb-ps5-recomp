@@ -455,5 +455,86 @@ def test_gui_imports_gracefully_without_pyqt6_and_constructs_offscreen(
     win.set_language("es")
     es_title = win.windowTitle()
     assert es_title != en_title or "Constructor" in es_title or "PPSA99200" in es_title
+    assert win.chk_shaders.isChecked() is True
+    assert win.chk_prompts.isChecked() is True
+    assert win.chk_game.isChecked() is True
     win.close()
     app.processEvents()
+
+
+def test_turnkey_packed_romfs_dds_4file_and_game_deploy(tmp_path: Path) -> None:
+    """Verify packed romfs.bin + ExeFS staging, 4-file DDS shadowmount cleanup, and turnkey FTP deploy."""
+    sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
+    import build_dkb_ps5
+    import gen_ps5_dkb_ini
+    from builder.ftp_deploy import deploy_full_title
+
+    # 1. Stage a synthetic split base+update+dlc dump and pack it.
+    game_dir = tmp_path / "dump"
+    for p, data in (
+        (game_dir / "updates" / "458752" / "exefs" / "main", b"MAIN_EXEFS"),
+        (game_dir / "updates" / "458752" / "exefs" / "sdk", b"SDK_EXEFS"),
+        (game_dir / "updates" / "458752" / "exefs" / "rtld", b"RTLD_EXEFS"),
+        (game_dir / "updates" / "458752" / "exefs" / "main.npdm", b"NPDM_EXEFS"),
+        (game_dir / "base" / "romfs" / "A" / "keep.bin", b"BASE_ONLY_DATA"),
+        (game_dir / "base" / "romfs" / "B" / "override.bin", b"OLD"),
+        (game_dir / "updates" / "458752" / "romfs" / "B" / "override.bin", b"UPDATED_DATA_12345"),
+        (game_dir / "dlc" / "040074a01bf13001" / "0" / "romfs" / "dlc.bin", b"DLC_PAYLOAD"),
+    ):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+
+    out_dir = tmp_path / "out" / "PPSA99200"
+    build_dir = tmp_path / "build" / "dkb458752"
+    staged_meta = build_dkb_ps5.stage_packed_game_files(game_dir, out_dir, build_dir)
+    assert staged_meta["romfs_file_count"] == 2
+    assert (out_dir / "game" / "romfs" / "romfs.bin").is_file()
+    assert (out_dir / "game" / "romfs" / "index.json").is_file()
+    assert (out_dir / "game" / "exefs" / "main").read_bytes() == b"MAIN_EXEFS"
+    assert (out_dir / "aoc-0" / "romfs.bin").is_file()
+    assert (build_dir / "romfs-index.bin").is_file()
+    cfg_h = (build_dir / "romfs_config.h").read_text(encoding="utf-8")
+    assert f'#define ROMFS_IMAGE_SHA256 "{staged_meta["romfs_sha256"]}"' in cfg_h
+
+    # 2. Verify dkb.ini emits vram_headroom=0, xlate_id, and comments out romfs_dir in packed mode.
+    caps = __import__("json").loads((PROJECT_ROOT / "docs" / "ps5_vk_caps.json").read_text(encoding="utf-8"))
+    ini_text = gen_ps5_dkb_ini.generate_dkb_ini(caps=caps, packed_romfs=True, xlate_id="c" * 64)
+    assert "vram_headroom = 0" in ini_text
+    assert f"xlate_id = {'c' * 64}" in ini_text
+    assert "# romfs_dir = /data/dkb-ps5/game/romfs" in ini_text
+
+    # 3. Verify FTP deploy uploads 4-file DDS layout, deletes stale PNGs, and deploys game/ + aoc-0/romfs.bin.
+    staged = _stage_full_title(tmp_path / "ftp_stage")
+    tdir = staged["title_dir"]
+    (tdir / "sce_sys" / "pic0.dds").write_bytes(b"DDS_PIC0_4K")
+    (tdir / "sce_sys" / "pic1.dds").write_bytes(b"DDS_PIC1_4K")
+    (tdir / "game" / "exefs").mkdir(parents=True, exist_ok=True)
+    (tdir / "game" / "exefs" / "main").write_bytes(b"MAIN_BIN" * 10)
+    (tdir / "game" / "romfs").mkdir(parents=True, exist_ok=True)
+    (tdir / "game" / "romfs" / "romfs.bin").write_bytes(b"PACKED_ROMFS" * 10000)
+    (tdir / "game" / "romfs" / "index.json").write_text('{"status":"pass"}', encoding="utf-8")
+    (tdir / "aoc-0" / "romfs.bin").write_bytes(b"DLC_ROMFS" * 10000)
+
+    fake = _FakePhase3FTP(tolerate_226_delete=True)
+    fake.dirs.update({"/data/homebrew/PPSA99200", "/data/homebrew/PPSA99200/sce_sys"})
+    fake.files["/data/homebrew/PPSA99200/sce_sys/pic0.png"] = b"STALE_PNG0"
+    fake.files["/data/homebrew/PPSA99200/sce_sys/pic1.png"] = b"STALE_PNG1"
+
+    res = deploy_full_title(
+        host="192.168.1.50",
+        title_dir=tdir,
+        prompts_dir=staged["prompts_dir"],
+        shader_cache_dir=staged["shader_dir"],
+        ftp_factory=lambda: fake,
+    )
+    assert "/data/homebrew/PPSA99200/sce_sys/pic0.dds" in res.uploaded
+    assert "/data/homebrew/PPSA99200/sce_sys/pic1.dds" in res.uploaded
+    assert "/data/homebrew/PPSA99200/sce_sys/pic0.png" not in res.uploaded
+    assert "/data/homebrew/PPSA99200/sce_sys/pic1.png" not in res.uploaded
+    assert "/data/homebrew/PPSA99200/sce_sys/pic0.png" not in fake.files
+    assert "/data/homebrew/PPSA99200/sce_sys/pic1.png" not in fake.files
+    assert "/data/dkb-ps5/game/exefs/main" in res.uploaded
+    assert "/data/dkb-ps5/game/romfs/romfs.bin" in res.uploaded
+    assert "/data/dkb-ps5/game/romfs/index.json" not in res.uploaded
+    assert "/data/dkb-ps5/aoc-0/romfs.bin" in res.uploaded
+    assert res.uploaded[-1] == "/data/homebrew/PPSA99200/sce_sys/param.json"

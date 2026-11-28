@@ -64,8 +64,9 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "port": "FTP Port:",
         "dry_run": "Dry Run (no network)",
         "force": "Force re-upload (ignore SIZE)",
-        "inc_shaders": "Include shader-cache/",
+        "inc_shaders": "Include offline shader-cache/",
         "inc_prompts": "Include romfs-patches-ps/ (PlayStation prompts)",
+        "inc_game": "Include game data (exefs + packed romfs.bin)",
         "btn_check": "Check Environment",
         "btn_build": "Build PS5 Bundle",
         "btn_prompts": "Generate PS Prompts",
@@ -117,8 +118,9 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "port": "Puerto FTP:",
         "dry_run": "Simulación Dry Run (sin red)",
         "force": "Forzar reenvío (ignorar SIZE)",
-        "inc_shaders": "Incluir shader-cache/",
+        "inc_shaders": "Incluir shader-cache/ offline",
         "inc_prompts": "Incluir romfs-patches-ps/ (prompts PlayStation)",
+        "inc_game": "Incluir datos del juego (exefs + romfs.bin)",
         "btn_check": "Verificar Entorno",
         "btn_build": "Compilar Paquete PS5",
         "btn_prompts": "Generar Prompts PS",
@@ -654,8 +656,11 @@ class PS5DkbBuilderWindow(QMainWindow):
         self.chk_dry_run = QCheckBox()
         self.chk_force = QCheckBox()
         self.chk_shaders = QCheckBox()
+        self.chk_shaders.setChecked(True)
         self.chk_prompts = QCheckBox()
         self.chk_prompts.setChecked(True)
+        self.chk_game = QCheckBox()
+        self.chk_game.setChecked(True)
 
         ftp_grid.addWidget(self.lbl_host, 0, 0)
         ftp_grid.addWidget(self.txt_host, 0, 1)
@@ -665,6 +670,7 @@ class PS5DkbBuilderWindow(QMainWindow):
         ftp_grid.addWidget(self.chk_force, 1, 2, 1, 2)
         ftp_grid.addWidget(self.chk_shaders, 2, 0, 1, 2)
         ftp_grid.addWidget(self.chk_prompts, 2, 2, 1, 2)
+        ftp_grid.addWidget(self.chk_game, 3, 0, 1, 4)
         root.addWidget(self.grp_ftp)
 
         # Action buttons (always pinned and visible below cards)
@@ -751,6 +757,7 @@ class PS5DkbBuilderWindow(QMainWindow):
         self.chk_force.setText(t["force"])
         self.chk_shaders.setText(t["inc_shaders"])
         self.chk_prompts.setText(t["inc_prompts"])
+        self.chk_game.setText(t["inc_game"])
         self.btn_check.setText(t["btn_check"])
         self.btn_build.setText(t["btn_build"])
         self.btn_prompts.setText(t["btn_prompts"])
@@ -894,7 +901,10 @@ class PS5DkbBuilderWindow(QMainWindow):
         hz = int(self.cmb_hz.currentText())
         fg = self.cmb_fg.currentText()
         inc_prompts = self.chk_prompts.isChecked()
+        inc_shaders = self.chk_shaders.isChecked()
         prompts_layout = self.cmb_prompts_layout.currentText()
+        prompts_dir = default_cli_prompts_dir(prompts_layout)
+        shaders_dir = default_shaders_dir()
         artwork_opts = self._current_artwork_options()
 
         def _task(log: Callable[[str], None]) -> str:
@@ -907,6 +917,9 @@ class PS5DkbBuilderWindow(QMainWindow):
                 frame_gen=fg,
                 include_prompts=inc_prompts,
                 prompts_layout=prompts_layout,
+                prompts_dir=prompts_dir,
+                include_shaders=inc_shaders,
+                shaders_dir=shaders_dir,
                 artwork_options=artwork_opts,
                 keys_path=keys_path,
                 log_cb=log,
@@ -967,6 +980,7 @@ class PS5DkbBuilderWindow(QMainWindow):
         force = self.chk_force.isChecked()
         inc_shaders = self.chk_shaders.isChecked()
         inc_prompts = self.chk_prompts.isChecked()
+        inc_game = self.chk_game.isChecked()
         prompts_layout = self.cmb_prompts_layout.currentText()
         prompts_dir = default_cli_prompts_dir(prompts_layout)
         shaders_dir = default_shaders_dir()
@@ -981,6 +995,7 @@ class PS5DkbBuilderWindow(QMainWindow):
                 shader_cache_dir=shaders_dir,
                 include_shaders=inc_shaders,
                 include_prompts=inc_prompts,
+                include_game=inc_game,
                 force=force,
                 dry_run=dry_run,
                 progress_cb=log,
