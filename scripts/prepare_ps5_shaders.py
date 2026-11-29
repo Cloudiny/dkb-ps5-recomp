@@ -53,6 +53,25 @@ def _import_upstream(module_name: str):
         sys.dont_write_bytecode = prev_dont_write
 
 
+def _upstream_python_env(
+    tools_dir: Path,
+    base_env: dict[str, str] | None = None,
+    extra: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Build subprocess env so upstream scripts import sibling tools under PYTHONSAFEPATH=1."""
+    env = dict(base_env if base_env is not None else os.environ)
+    env.pop("PYTHONSAFEPATH", None)
+    tools_str = str(tools_dir.resolve())
+    existing = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
+    if tools_str not in existing:
+        existing.insert(0, tools_str)
+    env["PYTHONPATH"] = os.pathsep.join(existing)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if extra:
+        env.update(extra)
+    return env
+
+
 def _is_power_of_two(value: int) -> bool:
     return value > 0 and (value & (value - 1)) == 0
 
@@ -401,7 +420,7 @@ def run_build_xlate(out_dir: Path | None = None, *, defined_float_minmax: bool =
     if defined_float_minmax:
         cmd.append("--defined-float-minmax")
     cmd.extend(["--out", str(target_out)])
-    res = subprocess.run(cmd, cwd=UPSTREAM_ROOT, check=False)
+    res = subprocess.run(cmd, cwd=UPSTREAM_ROOT, env=_upstream_python_env(UPSTREAM_TOOLS), check=False)
     return res.returncode
 
 
@@ -413,9 +432,7 @@ def run_prepare_shaders(
     no_run: bool = False,
 ) -> int:
     """Invoke upstream dkb-pc-recomp/tools/prepare_shaders.py with PS5 caps environment."""
-    env = dict(os.environ)
-    env.update(ps5_host_caps_env(caps))
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env = _upstream_python_env(UPSTREAM_TOOLS, extra=ps5_host_caps_env(caps))
     cmd = [sys.executable, "-B", str(UPSTREAM_TOOLS / "prepare_shaders.py"), str(build_dir.resolve())]
     if romfs is not None:
         cmd.extend(["--romfs", str(romfs.resolve())])
@@ -1134,8 +1151,7 @@ def prepare_offline_ps5_shader_cache(
     if force or not seed_bin.is_file() or seed_bin.stat().st_size < 16 or not gs_bin.is_file():
         census_py = resolved_upstream / "tools" / "dkb_shader_census.py"
         _log(f"[shaders] Scanning NVN2 shaders from {resolved_romfs} -> {seed_bin}...")
-        census_env = os.environ.copy()
-        census_env["PYTHONDONTWRITEBYTECODE"] = "1"
+        census_env = _upstream_python_env(resolved_upstream / "tools")
         subprocess.run(
             [
                 sys.executable,
