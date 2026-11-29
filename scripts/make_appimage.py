@@ -396,21 +396,20 @@ def prepare_build_prerequisites(
                 cwd=PROJECT_ROOT,
                 check=True,
             )
-        if not (xlate_dir / "dkb_ps5_shader_prep").is_file():
-            print("[bootstrap] Building host dkb_ps5_shader_prep locked to docs/ps5_vk_caps.json...")
-            if str(scripts_dir) not in sys.path:
-                sys.path.insert(0, str(scripts_dir))
-            import prepare_ps5_shaders  # noqa: PLC0415
+        print("[bootstrap] Ensuring host dkb_ps5_shader_prep is up-to-date (locked to docs/ps5_vk_caps.json)...")
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import prepare_ps5_shaders  # noqa: PLC0415
 
-            caps = prepare_ps5_shaders.load_ps5_caps()
-            prepare_ps5_shaders.build_ps5_shader_prep_tool(caps=caps, xlate_dir=xlate_dir)
+        caps = prepare_ps5_shaders.load_ps5_caps()
+        prepare_ps5_shaders.build_ps5_shader_prep_tool(caps=caps, xlate_dir=xlate_dir)
 
-    if need_runtime_lib and not (PROJECT_ROOT / "build" / "libdkbrt_ps5.a").is_file():
+    if need_runtime_lib:
         sdk_dir = Path(os.environ.get("DKB_PS5_SDK_SRC", "").strip() or (PROJECT_ROOT / "third_party" / "ps5-sdk"))
         if not (sdk_dir / "kit" / "kit.json").is_file():
             print("[bootstrap] Setting up PS5 SDK into third_party/ps5-sdk/...")
             subprocess.run([sys.executable, str(scripts_dir / "setup_ps5_sdk.py")], cwd=PROJECT_ROOT, check=True)
-        print("[bootstrap] Cross-compiling static PS5 Vulkan runtime (build/libdkbrt_ps5.a)...")
+        print("[bootstrap] Ensuring static PS5 Vulkan runtime (build/libdkbrt_ps5.a) is up-to-date...")
         subprocess.run(
             [sys.executable, str(scripts_dir / "build_runtime_ps5.py"), "--mode", "vulkan"],
             cwd=PROJECT_ROOT,

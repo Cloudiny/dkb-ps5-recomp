@@ -360,7 +360,7 @@ def run_build_pipeline(
     *,
     game_dir: Path,
     title_dir: Path,
-    res: str = "1920x1080",
+    res: str = "2560x1440",
     hz: int = 60,
     frame_gen: str = "off",
     include_prompts: bool = True,
@@ -557,7 +557,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Prepared PS5 shader cache directory (default: build/shader-cache under repo or cwd in AppImage mode).",
     )
-    parser.add_argument("--res", choices=("1920x1080", "2560x1440"), default="1920x1080")
+    parser.add_argument("--res", choices=("1920x1080", "2560x1440"), default="2560x1440")
     parser.add_argument("--hz", type=int, choices=(60, 120), default=60)
     parser.add_argument("--frame-gen", choices=("off", "fsr3"), default="off")
     parser.add_argument("--jobs", type=int, default=None, help="Parallel compile jobs for --build.")

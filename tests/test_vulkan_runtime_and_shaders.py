@@ -95,9 +95,11 @@ def test_build_runtime_ps5_vulkan_compiles_and_link_checks_cleanly() -> None:
         "vk_astc_bc1.c",
         "vk_vma.cpp",
         "gfx_window.c",
-        "menu.cpp",
+        "dkb_menu_ps5.cpp",
+        "dkb_binds_ps5.cpp",
+        "dkb_splash_ps5.c",
+        "dkb_ui_text_ps5.c",
         "option_rows.cpp",
-        "binds_page.cpp",
         "perf_counter.cpp",
         "imgui.cpp",
         "imgui_draw.cpp",
@@ -110,6 +112,8 @@ def test_build_runtime_ps5_vulkan_compiles_and_link_checks_cleanly() -> None:
         "dkb_mem_ps5.c",
     ):
         assert required in compiled_names, f"Missing required Vulkan TU: {required}"
+    for replaced in ("menu.cpp", "binds_page.cpp", "vk_splash.c"):
+        assert replaced not in compiled_names, f"PC TU should be replaced on PS5: {replaced}"
 
     for forbidden in (
         "gfx_window_sdl.c",
@@ -570,3 +574,75 @@ def test_build_xlate_write_manifest_honors_out_dir_and_no_bytecode(
     cmd, env = captured_calls[0]
     assert cmd[1] == "-B"
     assert env["PYTHONDONTWRITEBYTECODE"] == "1"
+
+
+def test_ps5_bahs_ndsr_recovery_and_gs_stage_classification() -> None:
+    """Verify BAHS/NDSR shared-control dedup, raw Ampere compute SASS, and GS stage recovery."""
+    import struct
+
+    mod = _import_prepare_shaders()
+    census = mod._import_upstream("dkb_shader_census")
+
+    # 1. Stage classification: SPH version 4 graphics stages + raw Ampere compute SASS with low bits 1 or 2.
+    def _sph(ver: int, stype: int, hdr_type: int = 1) -> bytes:
+        w0 = (hdr_type & 31) | ((ver & 31) << 5) | ((stype & 15) << 10)
+        return struct.pack("<I", w0) + b"\x00" * 60
+
+    assert mod._ps5_stage_of_code(_sph(4, 1)) == "vs"
+    assert mod._ps5_stage_of_code(_sph(4, 4)) == "gs"
+    assert mod._ps5_stage_of_code(_sph(4, 5)) == "ps"
+    assert mod._ps5_stage_of_code(_sph(4, 2)) is None  # tessellation
+    assert mod._ps5_stage_of_code(_sph(4, 3)) is None  # tessellation
+    # Raw Ampere compute SASS whose first word ends in 0x01 or 0x02 with non-4 version MUST be 'cs' (not dropped!).
+    assert mod._ps5_stage_of_code(_sph(7, 0, hdr_type=1)) == "cs"
+    assert mod._ps5_stage_of_code(_sph(0, 5, hdr_type=2)) == "cs"
+    assert mod._ps5_stage_of_code(struct.pack("<I", 0x00007200) + b"\x00" * 60) == "cs"
+
+    # 2. Synthetic BAHS where TWO records share the SAME control_at with DIFFERENT code_off (ps + gs).
+    ctl = bytearray(0xD8)
+    ctl[0:8] = census.CONTROL_MAGIC
+    struct.pack_into("<I", ctl, 0x30, 0xD8)
+    struct.pack_into("<I", ctl, 0x38, 64)
+    struct.pack_into("<I", ctl, 0x44, 0)
+
+    start = 32
+    rec0_off = start
+    rec1_off = start + 16
+    ctl_off = start + 32
+    pool_off = ctl_off + len(ctl)
+    code0 = _sph(4, 5)  # ps at code_off=0
+    code1 = _sph(4, 4)  # gs at code_off=64
+    pool_bytes = code0 + code1
+
+    bahs = bytearray(pool_off + len(pool_bytes))
+    bahs[0:4] = b"BAHS"
+    struct.pack_into("<3I", bahs, 20, start, len(pool_bytes), pool_off)
+    struct.pack_into("<QIi", bahs, rec0_off, 0, len(ctl), ctl_off - rec0_off)
+    struct.pack_into("<QIi", bahs, rec1_off, len(code0), len(ctl), ctl_off - rec1_off)
+    bahs[ctl_off : ctl_off + len(ctl)] = ctl
+    bahs[pool_off : pool_off + len(pool_bytes)] = pool_bytes
+
+    recovered = list(mod._ps5_sharcb_stages(bytes(bahs), census))
+    assert len(recovered) == 2, f"Expected both shared-control BAHS stages, got {len(recovered)}"
+    assert [st for st, _, _ in recovered] == ["ps", "gs"]
+
+    # 3. Synthetic NDSR where TWO entries share the SAME control_at with DIFFERENT code_at.
+    ndsr = bytearray(12 + 32 + len(ctl) + len(pool_bytes))
+    ndsr[0:4] = b"NDSR"
+    ndsr_ctl = 12 + 32
+    ndsr_code0 = ndsr_ctl + len(ctl)
+    ndsr_code1 = ndsr_code0 + len(code0)
+    struct.pack_into("<III", ndsr, 12, ndsr_ctl, 0, ndsr_code0)
+    struct.pack_into("<III", ndsr, 28, ndsr_ctl, 0, ndsr_code1)
+    ndsr[ndsr_ctl : ndsr_ctl + len(ctl)] = ctl
+    ndsr[ndsr_code0 : ndsr_code0 + len(code0)] = code0
+    ndsr[ndsr_code1 : ndsr_code1 + len(code1)] = _sph(7, 0, hdr_type=1)  # compute SASS
+
+    recovered_ndsr = list(mod._ps5_ndsr_stages(bytes(ndsr), census))
+    assert len(recovered_ndsr) == 2
+    assert [st for st, _, _ in recovered_ndsr] == ["ps", "cs"]
+
+    # 4. Prep tool template includes GS pre-translation and manifest records ps5_shader_prep_version >= 2.
+    assert "prepare_nvn2_gs" in mod._PS5_SHADER_PREP_MAIN_TEMPLATE
+    assert "nvn_geometry_control_pack_lowered" in mod._PS5_SHADER_PREP_MAIN_TEMPLATE
+    assert mod._PS5_SHADER_PREP_VERSION >= 2

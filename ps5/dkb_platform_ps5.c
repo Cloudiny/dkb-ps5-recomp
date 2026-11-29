@@ -43,6 +43,7 @@ extern int32_t sceKernelClockGettime(clockid_t clock_id, struct timespec *tp);
 extern int32_t scePthreadGetprio(pthread_t thread, int *prio);
 extern int32_t scePthreadSetprio(pthread_t thread, int prio);
 extern int32_t sceSystemServiceHideSplashScreen(void);
+extern int32_t sceSystemServiceLoadExec(const char *path, const char *const *argv);
 extern int32_t sceSystemServiceParamGetInt(int32_t param_id, int32_t *value);
 extern int32_t sceUserServiceInitialize(const void *params);
 extern int32_t sceUserServiceGetInitialUser(int32_t *user_id);
@@ -1108,13 +1109,18 @@ _Noreturn void plat_exit(int code) {
     dkb_ps5_klog_signal_safe(msg);
     fflush(stdout);
     fflush(stderr);
+    if (code == 0) {
+        /* Clean exit through the PS5 shell so returning to Home never triggers CE-108255-1. */
+        (void)sceSystemServiceLoadExec("exit", NULL);
+    }
     _exit(code);
 }
 
 _Noreturn void plat_reexec(void) {
-    dkb_ps5_klog("[dkb-ps5] plat_reexec: process re-exec unsupported on PS5; exiting\n");
+    dkb_ps5_klog("[dkb-ps5] plat_reexec: relaunching /app0/eboot.bin\n");
     fflush(stdout);
     fflush(stderr);
+    (void)sceSystemServiceLoadExec("/app0/eboot.bin", NULL);
     _exit(70);
 }
 

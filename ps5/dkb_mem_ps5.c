@@ -429,6 +429,68 @@ int dkb_ps5_mem_back_range(uint64_t addr, uint64_t n, int require_rw) {
     return 1;
 }
 
+/* Back every 64 KiB DMEM unit overlapping an outward-aligned VK_EXT_external_memory_host
+ * import [addr, addr + n). Unlike dkb_ps5_mem_back_range(), this tolerates 4 KiB
+ * DKB_ST_RESERVED alignment padding introduced when vk_memory.c rounds a 4 KiB-aligned
+ * Switch pool outwards to PS5's 16 KiB minImportedHostPointerAlignment, without mutating
+ * the logical 4 KiB software page table. Every 16 KiB hardware page in [addr, addr + n)
+ * is guaranteed physically backed and at least RO/GPU-accessible before RADV pins it. */
+int dkb_ps5_mem_back_import(uint64_t addr, uint64_t n) {
+    if (n == 0 || addr >= DKB_PS5_GUEST_VA_LIMIT) {
+        return 1;
+    }
+    if (addr + n < addr) {
+        return 0;
+    }
+    vm_lock();
+    DkbReservedRange *r = find_range_locked(addr);
+    if (!r) {
+        vm_unlock();
+        return 1;
+    }
+    uint64_t lim = addr + n;
+    if (lim > r->base + r->size) {
+        vm_unlock();
+        return 0;
+    }
+
+    uint64_t u_lo = align_down_u64(addr, DKB_UNIT_64K);
+    uint64_t u_hi = align_up_u64(lim, DKB_UNIT_64K);
+    int backed_any = 0;
+    for (uint64_t u = u_lo; u < u_hi; u += DKB_UNIT_64K) {
+        DkbPageBlock *blk = pt_get_block_locked(u, 1);
+        uint32_t unit_idx = (uint32_t)((u >> 16) & (DKB_UNITS_PER_BLOCK - 1u));
+        if (!blk) {
+            vm_unlock();
+            return 0;
+        }
+        if (blk->dmem_off[unit_idx] < 0) {
+            if (!ensure_unit_backed_locked(u, blk)) {
+                vm_unlock();
+                return 0;
+            }
+            backed_any = 1;
+        }
+    }
+    if (backed_any) {
+        sync_hw_prot_locked(u_lo, u_hi);
+    }
+
+    /* Guarantee no 16 KiB hardware page inside [addr, lim) remains PROT_NONE when RADV pins it. */
+    uint64_t hp_lo = align_down_u64(addr, DKB_PG_16K);
+    uint64_t hp_hi = align_up_u64(lim, DKB_PG_16K);
+    for (uint64_t hp_addr = hp_lo; hp_addr < hp_hi; hp_addr += DKB_PG_16K) {
+        DkbPageBlock *blk = pt_get_block_locked(hp_addr, 0);
+        uint32_t hp = (uint32_t)((hp_addr >> 14) & 127u);
+        int prot = blk ? hw_prot_for_16k_locked(blk, hp) : 0;
+        if (prot == 0) {
+            (void)sceKernelMprotect((void *)(uintptr_t)hp_addr, (size_t)DKB_PG_16K, DKB_HW_PROT_RO);
+        }
+    }
+    vm_unlock();
+    return 1;
+}
+
 static void setup_alt_sigstack(void) {
     stack_t cur;
     if (sigaltstack(NULL, &cur) == 0 && !(cur.ss_flags & SS_DISABLE)) {
