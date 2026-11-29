@@ -22,9 +22,12 @@ from builder.ftp_deploy import (
     DEFAULT_PROMPTS_DIR,
     DEFAULT_SHADER_CACHE_DIR,
     DEFAULT_TITLE_DIR,
+    SUPPORTED_STORAGE_ROOTS,
     default_prompts_dir,
     deploy_full_title,
+    normalize_storage_root,
     prompts_dir_name_for_layout,
+    storage_paths,
 )
 
 UPSTREAM_ROOT = PROJECT_ROOT.parent / "dkb-pc-recomp"
@@ -323,21 +326,23 @@ def format_check_report(info: dict[str, Any], lang: str = "en") -> tuple[str, in
     return "\n".join(lines), (0 if core_ok else 1)
 
 
-def format_layout(lang: str = "en") -> str:
-    """Render exact PS5 installation tree under /data/homebrew/PPSA99200/ and /data/dkb-ps5/."""
+def format_layout(lang: str = "en", storage_root: str = "/data") -> str:
+    """Render exact PS5 installation tree under ``<storage>/homebrew/PPSA99200/`` and ``<storage>/dkb-ps5/``."""
     t = MESSAGES.get(lang, MESSAGES["en"])
+    title_root, data_root = storage_paths(storage_root)
     return "\n".join(
         [
             t["layout_header"],
-            f"{REMOTE_TITLE_ROOT}/",
+            f"{title_root}/",
             "├── eboot.bin",
+            "├── dkb_data_root.txt",
             "├── sce_module/libc.prx",
             "├── sce_sys/icon0.png              (512x512)",
             "├── sce_sys/pic0.dds               (3840x2160 4K BC7_UNORM; pic0.png fallback)",
             "├── sce_sys/pic1.dds               (3840x2160 4K BC7_UNORM; pic1.png fallback)",
             "└── sce_sys/param.json             (uploaded strictly LAST)",
             "",
-            f"{REMOTE_DATA_ROOT}/",
+            f"{data_root}/",
             "├── dkb.ini",
             "├── romfs-index.bin",
             "├── aoc-0/aoc-index.bin",
@@ -366,6 +371,7 @@ def run_build_pipeline(
     res: str = "2560x1440",
     hz: int = 60,
     frame_gen: str = "off",
+    storage_root: str = "/data",
     include_prompts: bool = True,
     prompts_layout: str = "western",
     prompts_dir: Path | None = None,
@@ -409,6 +415,7 @@ def run_build_pipeline(
             log_cb=log_cb,
         )
 
+    norm_storage = normalize_storage_root(storage_root)
     build_cmd = [
         sys.executable,
         str(PROJECT_ROOT / "scripts" / "build_dkb_ps5.py"),
@@ -417,6 +424,8 @@ def run_build_pipeline(
         "--mode",
         "vulkan",
         "--pack-romfs",
+        "--storage",
+        norm_storage,
         "--out-dir",
         str(title_dir),
     ]
@@ -465,6 +474,8 @@ def run_build_pipeline(
         str(hz),
         "--frame-gen",
         frame_gen,
+        "--storage",
+        norm_storage,
         "--packed-romfs",
         "--out",
         str(ini_out),
@@ -563,6 +574,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--res", choices=("1920x1080", "2560x1440"), default="2560x1440")
     parser.add_argument("--hz", type=int, choices=(60, 120), default=60)
     parser.add_argument("--frame-gen", choices=("off", "fsr3"), default="off")
+    parser.add_argument(
+        "--storage",
+        choices=SUPPORTED_STORAGE_ROOTS,
+        default="/data",
+        help="Target PS5 storage root: /data (Internal SSD), /mnt/ext1 (M.2 NVMe SSD), /mnt/ext0, or /mnt/usb0.",
+    )
     parser.add_argument("--jobs", type=int, default=None, help="Parallel compile jobs for --build.")
     parser.add_argument("--cover-image", type=Path, default=None, help="Optional user-supplied cover image (PNG/JPG/WEBP).")
     parser.add_argument("--logo-image", type=Path, default=None, help="Optional user-supplied transparent logo image (PNG/WEBP).")
@@ -621,7 +638,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.show_layout:
         ran_action = True
-        print(format_layout(lang=args.lang))
+        print(format_layout(lang=args.lang, storage_root=args.storage))
 
     if args.build:
         ran_action = True
@@ -651,6 +668,7 @@ def main(argv: list[str] | None = None) -> int:
             res=args.res,
             hz=args.hz,
             frame_gen=args.frame_gen,
+            storage_root=args.storage,
             include_prompts=args.include_prompts,
             prompts_layout=args.prompts_layout,
             prompts_dir=prompts_dir,
@@ -669,6 +687,7 @@ def main(argv: list[str] | None = None) -> int:
             host=args.deploy_ftp or "",
             port=args.port,
             title_dir=title_dir,
+            storage_root=args.storage,
             prompts_dir=prompts_dir,
             prompts_layout=args.prompts_layout,
             shader_cache_dir=shaders_dir,

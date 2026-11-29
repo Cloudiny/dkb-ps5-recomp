@@ -164,6 +164,12 @@ static uint32_t pad_parse_btn_token(const char *tok) {
     return (uint32_t)strtoul(tok, NULL, 0);
 }
 
+extern const char *dkb_ps5_data_root(void) __attribute__((weak));
+
+static const char *ps5_input_data_root(void) {
+    return dkb_ps5_data_root ? dkb_ps5_data_root() : DKB_PS5_DATA_ROOT;
+}
+
 static void pad_poll_cmd_input_locked(uint64_t now_ns) {
     if (g_inject_until_ns != 0u && now_ns >= g_inject_until_ns) {
         g_inject_buttons = 0u;
@@ -175,14 +181,16 @@ static void pad_poll_cmd_input_locked(uint64_t now_ns) {
         return;
     }
     g_inject_last_check_ns = now_ns;
-    int fd = open(DKB_PS5_DATA_ROOT "/cmd_input.txt", O_RDONLY);
+    char cmd_path[320];
+    snprintf(cmd_path, sizeof(cmd_path), "%s/cmd_input.txt", ps5_input_data_root());
+    int fd = open(cmd_path, O_RDONLY);
     if (fd < 0) {
         return;
     }
     char buf[128];
     ssize_t n = read(fd, buf, sizeof(buf) - 1u);
     (void)close(fd);
-    (void)unlink(DKB_PS5_DATA_ROOT "/cmd_input.txt");
+    (void)unlink(cmd_path);
     if (n <= 0) {
         return;
     }

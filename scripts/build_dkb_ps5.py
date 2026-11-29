@@ -81,12 +81,24 @@ DEFAULT_PS5_PATHS = {
 }
 
 
+def ps5_paths_for_storage(storage_root: str = "/data") -> dict[str, str]:
+    norm = gen_ps5_dkb_ini.normalize_storage_root(storage_root)
+    data_root = f"{norm}/dkb-ps5"
+    return {
+        "exefs": f"{data_root}/game/exefs",
+        "romfs": f"{data_root}/game/romfs",
+        "profile": f"{data_root}/saves",
+    }
+
+
 def _writable_work_root() -> Path:
     """Return writable workspace root (outside read-only SquashFS in AppImage mode)."""
     if os.environ.get("DKB_APPIMAGE_ROOT", "").strip():
         cwd = Path.cwd()
         if str(cwd).startswith("/tmp/.mount_") or not os.access(cwd, os.W_OK):
             return Path.home() / "PS5DkbBuilder-out"
+        if cwd.name == "out" and os.access(cwd.parent, os.W_OK):
+            return cwd.parent
         return cwd
     return PROJECT_ROOT
 
@@ -802,6 +814,8 @@ def link_and_package(
     runtime_lib: Path,
     obj_paths: list[Path],
     kit_data: dict,
+    *,
+    storage_root: str = "/data",
 ) -> Path:
     """Link lifted objects + runtime archive into PS5 ELF, convert, sign, inspect, and package."""
     lld = TOOLS_DIR / "ld.lld"
@@ -1000,9 +1014,10 @@ def link_and_package(
             res="2560x1440",
             hz=60,
             frame_gen="off",
+            storage_root=storage_root,
         )
         write_if_changed(out_dir / "dkb.ini", ini_text)
-        print(f"[ps5] Bundled {out_dir / 'dkb.ini'} from {caps_path.name}")
+        print(f"[ps5] Bundled {out_dir / 'dkb.ini'} from {caps_path.name} (storage={storage_root})")
 
     return eboot_bin
 
@@ -1016,6 +1031,7 @@ def build_dkb(
     skip_romfs_index: bool = False,
     pack_romfs: bool | None = None,
     include_dlc: bool = False,
+    storage_root: str = "/data",
 ) -> Path:
     t0 = time.monotonic()
     if mode not in ("headless", "vulkan"):
@@ -1090,13 +1106,14 @@ def build_dkb(
     layout = read_layout(gen_dir)
     mods = {m: chunk_files(gen_dir, m) for m in DEFAULT_MODULES}
     modules_c = build_dir / "modules.c"
+    ps5_paths = ps5_paths_for_storage(storage_root)
     write_if_changed(
         modules_c,
         generate_modules_c(
             layout=layout,
             linked=list(DEFAULT_MODULES),
             hashes=exefs_hashes,
-            paths=DEFAULT_PS5_PATHS,
+            paths=ps5_paths,
             target=TARGET_NAME,
             expected=expected_data,
         ),
@@ -1140,6 +1157,7 @@ def build_dkb(
         runtime_lib=runtime_lib,
         obj_paths=obj_paths,
         kit_data=kit_data,
+        storage_root=storage_root,
     )
     eboot_size = eboot_bin.stat().st_size
     eboot_sha = file_sha256(eboot_bin)
@@ -1197,6 +1215,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Also pack optional DLC RomFS into <out-dir>/aoc-0/romfs.bin (default: off to preserve PS5 FMEM margin).",
     )
+    parser.add_argument(
+        "--storage",
+        choices=gen_ps5_dkb_ini.VALID_STORAGE_ROOTS,
+        default="/data",
+        help="Target PS5 storage root (/data, /mnt/ext1, /mnt/ext0, /mnt/usb0). Default: /data.",
+    )
     return parser.parse_args(argv)
 
 
@@ -1214,6 +1238,7 @@ def main(argv: list[str] | None = None) -> int:
         skip_romfs_index=args.skip_romfs_index,
         pack_romfs=args.pack_romfs,
         include_dlc=args.include_dlc,
+        storage_root=args.storage,
     )
     return 0
 

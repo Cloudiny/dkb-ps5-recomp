@@ -24,7 +24,13 @@ from builder.cli import (
     resolve_upstream_root,
     run_build_pipeline,
 )
-from builder.ftp_deploy import deploy_full_title
+from builder.ftp_deploy import (
+    STORAGE_LABELS,
+    deploy_full_title,
+    discover_ps5_storages,
+    normalize_storage_root,
+    storage_paths,
+)
 from builder.game_source import resolve_game_source
 
 UI_STRINGS: dict[str, dict[str, str]] = {
@@ -61,12 +67,23 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "logo_img": "Logo Image (PNG):",
         "art_auto_note": "Auto-fitted internally for PS5 Home Screen (icon0.png, pic0, pic1 + 4K BC7 DDS).",
         "btn_artwork": "Apply Artwork",
-        "grp_ftp": "3. PS5 FTP Deployment (Protected: /data/dkb-ps5/saves/)",
+        "grp_ftp": "3. PS5 FTP Deployment (Protected: {data_root}/saves/)",
         "host": "PS5 IP / Host:",
         "port": "FTP Port:",
+        "storage": "PS5 Storage:",
+        "detect_storage": "Detect PS5 Drives...",
+        "conn_eyebrow": "PLAYSTATION 5  ·  FTPSRV",
+        "conn_title": "Connect to your PS5",
+        "conn_desc": "Start ftpsrv on your PS5 to detect M.2 NVMe / USB drives and deploy directly.",
+        "conn_pick_storage": "Storage detected — choose where to install game & saves:",
+        "conn_use_storage": "Use selected storage",
+        "conn_probe_btn": "Connect & Scan Drives",
+        "conn_scanning": "Probing PS5 FTP storage roots...",
+        "conn_found": "PS5 connected ({n} storage drives detected).",
+        "conn_cancel": "Cancel",
         "dry_run": "Dry Run (no network)",
         "force": "Force re-upload (ignore SIZE)",
-        "ftp_mandatory_note": "Mandatory bundle: always deploys eboot.bin, offline shader-cache/, PS prompts & game data (skips unchanged files by SIZE).",
+        "ftp_mandatory_note": "Mandatory bundle: deploys eboot.bin -> {title_root} and shader-cache/, PS prompts & game data -> {data_root} (skips unchanged files by SIZE).",
         "btn_check": "Check Environment",
         "btn_build": "Build PS5 Bundle",
         "btn_prompts": "Generate PS Prompts",
@@ -115,12 +132,23 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "logo_img": "Imagen de Logo (PNG):",
         "art_auto_note": "Ajuste y centrado automáticos internos para PS5 Home Screen (icon0.png, pic0, pic1 + DDS BC7 4K).",
         "btn_artwork": "Aplicar Portada/Logo",
-        "grp_ftp": "3. Despliegue FTP en PS5 (Protegido: /data/dkb-ps5/saves/)",
+        "grp_ftp": "3. Despliegue FTP en PS5 (Protegido: {data_root}/saves/)",
         "host": "IP / Host de PS5:",
         "port": "Puerto FTP:",
+        "storage": "Almacenamiento PS5:",
+        "detect_storage": "Detectar en PS5...",
+        "conn_eyebrow": "PLAYSTATION 5  ·  FTPSRV",
+        "conn_title": "Conectar a tu PS5",
+        "conn_desc": "Inicia ftpsrv en tu PS5 para detectar SSD M.2 / USB y desplegar directamente.",
+        "conn_pick_storage": "Almacenamiento detectado — elige dónde instalar juego y partidas:",
+        "conn_use_storage": "Usar este almacenamiento",
+        "conn_probe_btn": "Conectar y Escanear",
+        "conn_scanning": "Escaneando unidades FTP en PS5...",
+        "conn_found": "PS5 conectada ({n} unidades detectadas).",
+        "conn_cancel": "Cancelar",
         "dry_run": "Simulación Dry Run (sin red)",
         "force": "Forzar reenvío (ignorar SIZE)",
-        "ftp_mandatory_note": "Envío obligatorio: siempre incluye eboot.bin, shader-cache/, prompts PS y datos del juego (omite iguales por SIZE).",
+        "ftp_mandatory_note": "Envío obligatorio: instala eboot.bin -> {title_root} y shader-cache/, prompts PS y datos -> {data_root} (omite iguales por SIZE).",
         "btn_check": "Verificar Entorno",
         "btn_build": "Compilar Paquete PS5",
         "btn_prompts": "Generar Prompts PS",
@@ -373,6 +401,7 @@ try:
         QApplication,
         QCheckBox,
         QComboBox,
+        QDialog,
         QFileDialog,
         QFrame,
         QGridLayout,
@@ -393,6 +422,7 @@ try:
     _IMPORT_OK = True
 except ImportError:
     _IMPORT_OK = False
+    QDialog = object  # type: ignore[assignment,misc]
     QMainWindow = object  # type: ignore[assignment,misc]
     QThread = object  # type: ignore[assignment,misc]
     QWidget = object  # type: ignore[assignment,misc]
@@ -544,6 +574,159 @@ if _IMPORT_OK:
                 self.finished_ok.emit(summary)
             except Exception as exc:  # noqa: BLE001
                 self.finished_err.emit(str(exc))
+
+    class _ConnectPs5Dialog(QDialog):
+        """Obsidian & Gold dialog to probe ftpsrv and select PS5 target storage (/data, /mnt/ext1, USB)."""
+
+        def __init__(
+            self,
+            parent: QWidget | None = None,
+            *,
+            lang: str = "en",
+            initial_host: str = "",
+            initial_port: int = 2121,
+            initial_storage: str = "/data",
+            probe_fn: Callable[[str, int], list[tuple[str, str, str]]] | None = None,
+        ) -> None:
+            super().__init__(parent)
+            self._lang = lang if lang in UI_STRINGS else "en"
+            self._probe_fn = probe_fn or (lambda h, p: discover_ps5_storages(h, p, timeout=6.0))
+            self.selected_host = initial_host.strip()
+            self.selected_port = initial_port
+            self.selected_storage = normalize_storage_root(initial_storage)
+            self._detected: list[tuple[str, str, str]] = [("/data", *STORAGE_LABELS["/data"])]
+            self._probe_worker: _BuilderWorker | None = None
+            self._awaiting_confirm = False
+
+            t = UI_STRINGS[self._lang]
+            self.setWindowTitle(t["conn_title"])
+            self.setModal(True)
+            self.setMinimumWidth(480)
+            self.setStyleSheet(DKB_STYLESHEET)
+
+            outer = QVBoxLayout(self)
+            outer.setContentsMargins(16, 16, 16, 16)
+            card = QFrame()
+            card.setObjectName("BannerCard")
+            lay = QVBoxLayout(card)
+            lay.setContentsMargins(18, 16, 18, 16)
+            lay.setSpacing(10)
+
+            eyebrow = QLabel(t["conn_eyebrow"])
+            eyebrow.setStyleSheet("color: #f5c451; font-size: 11px; font-weight: 800; letter-spacing: 1px;")
+            lay.addWidget(eyebrow)
+
+            title = QLabel(t["conn_title"])
+            title.setObjectName("BannerTitle")
+            lay.addWidget(title)
+
+            desc = QLabel(t["conn_desc"])
+            desc.setObjectName("BannerSubtitle")
+            desc.setWordWrap(True)
+            lay.addWidget(desc)
+
+            row_grid = QGridLayout()
+            row_grid.setSpacing(8)
+            row_grid.addWidget(QLabel(t["host"]), 0, 0)
+            self.txt_ip = QLineEdit(initial_host.strip() or "192.168.1.50")
+            row_grid.addWidget(self.txt_ip, 1, 0)
+            row_grid.addWidget(QLabel(t["port"]), 0, 1)
+            self.spn_ftp_port = QSpinBox()
+            self.spn_ftp_port.setRange(1, 65535)
+            self.spn_ftp_port.setValue(initial_port)
+            self.spn_ftp_port.setFixedWidth(100)
+            row_grid.addWidget(self.spn_ftp_port, 1, 1)
+            row_grid.setColumnStretch(0, 1)
+            lay.addLayout(row_grid)
+
+            self.storage_panel = QWidget()
+            sp_lay = QVBoxLayout(self.storage_panel)
+            sp_lay.setContentsMargins(0, 4, 0, 0)
+            sp_lay.setSpacing(6)
+            lbl_pick = QLabel(t["conn_pick_storage"])
+            lbl_pick.setWordWrap(True)
+            sp_lay.addWidget(lbl_pick)
+            self.cmb_detected = QComboBox()
+            for storage_root, (lbl_es, lbl_en) in STORAGE_LABELS.items():
+                self.cmb_detected.addItem(lbl_es if self._lang == "es" else lbl_en, storage_root)
+            idx = self.cmb_detected.findData(self.selected_storage)
+            if idx >= 0:
+                self.cmb_detected.setCurrentIndex(idx)
+            sp_lay.addWidget(self.cmb_detected)
+            self.storage_panel.hide()
+            lay.addWidget(self.storage_panel)
+
+            self.lbl_status = QLabel("")
+            self.lbl_status.setWordWrap(True)
+            self.lbl_status.setStyleSheet("color: #f5c451; font-size: 12px;")
+            lay.addWidget(self.lbl_status)
+
+            btn_bar = QHBoxLayout()
+            btn_bar.setSpacing(10)
+            self.btn_cancel = QPushButton(t["conn_cancel"])
+            self.btn_cancel.clicked.connect(self.reject)
+            self.btn_go = QPushButton(t["conn_probe_btn"])
+            self.btn_go.setObjectName("primaryBtn")
+            self.btn_go.clicked.connect(self._on_go)
+            btn_bar.addWidget(self.btn_cancel)
+            btn_bar.addStretch(1)
+            btn_bar.addWidget(self.btn_go)
+            lay.addLayout(btn_bar)
+            outer.addWidget(card)
+
+        def _on_go(self) -> None:
+            if self._awaiting_confirm:
+                self.selected_host = self.txt_ip.text().strip()
+                self.selected_port = int(self.spn_ftp_port.value())
+                self.selected_storage = normalize_storage_root(str(self.cmb_detected.currentData() or "/data"))
+                self.accept()
+                return
+
+            host = self.txt_ip.text().strip()
+            port = int(self.spn_ftp_port.value())
+            if not host:
+                self.lbl_status.setText(UI_STRINGS[self._lang]["need_host"])
+                return
+
+            self.btn_go.setEnabled(False)
+            self.lbl_status.setStyleSheet("color: #f5c451; font-size: 12px;")
+            self.lbl_status.setText(UI_STRINGS[self._lang]["conn_scanning"])
+
+            def _scan(log: Callable[[str], None]) -> str:
+                del log
+                self._detected = self._probe_fn(host, port)
+                return str(len(self._detected))
+
+            worker = _BuilderWorker(_scan)
+            worker.finished_ok.connect(self._on_scan_ok)
+            worker.finished_err.connect(self._on_scan_err)
+            self._probe_worker = worker
+            worker.start()
+
+        def _on_scan_ok(self, count_str: str) -> None:
+            self.btn_go.setEnabled(True)
+            t = UI_STRINGS[self._lang]
+            self.cmb_detected.clear()
+            roots = [r for r, _, _ in self._detected]
+            for root, lbl_es, lbl_en in self._detected:
+                self.cmb_detected.addItem(lbl_es if self._lang == "es" else lbl_en, root)
+            prefer = (
+                self.selected_storage
+                if self.selected_storage in roots
+                else ("/mnt/ext1" if "/mnt/ext1" in roots else roots[0])
+            )
+            idx = self.cmb_detected.findData(prefer)
+            self.cmb_detected.setCurrentIndex(idx if idx >= 0 else 0)
+            self.storage_panel.show()
+            self._awaiting_confirm = True
+            self.btn_go.setText(t["conn_use_storage"])
+            self.lbl_status.setStyleSheet("color: #6ce89c; font-size: 12px; font-weight: 700;")
+            self.lbl_status.setText(t["conn_found"].format(n=count_str))
+
+        def _on_scan_err(self, err: str) -> None:
+            self.btn_go.setEnabled(True)
+            self.lbl_status.setStyleSheet("color: #f66c60; font-size: 12px;")
+            self.lbl_status.setText(f"{UI_STRINGS[self._lang]['failed']} {err}")
 
 
 class PS5DkbBuilderWindow(QMainWindow):
@@ -736,10 +919,10 @@ class PS5DkbBuilderWindow(QMainWindow):
         art_tab_lay.addWidget(self.grp_art)
         art_tab_lay.addStretch(1)
 
-        # 4. FTP group (shader-cache/, prompts & game data are always included cleanly)
+        # 4. FTP group (storage selector + mandatory bundle cleanly deployed with SIZE skip)
         self.grp_ftp = QGroupBox()
         ftp_grid = QGridLayout(self.grp_ftp)
-        ftp_grid.setHorizontalSpacing(12)
+        ftp_grid.setHorizontalSpacing(10)
         ftp_grid.setVerticalSpacing(8)
         ftp_grid.setColumnStretch(1, 2)
         ftp_grid.setColumnStretch(3, 1)
@@ -751,6 +934,14 @@ class PS5DkbBuilderWindow(QMainWindow):
         self.spn_port = QSpinBox()
         self.spn_port.setRange(1, 65535)
         self.spn_port.setValue(2121)
+        self.btn_detect_storage = QPushButton()
+        self.btn_detect_storage.clicked.connect(self._open_connect_dialog)
+
+        self.lbl_storage = QLabel()
+        self.cmb_storage = QComboBox()
+        for storage_root, (lbl_es, lbl_en) in STORAGE_LABELS.items():
+            self.cmb_storage.addItem(lbl_es if self._lang == "es" else lbl_en, storage_root)
+        self.cmb_storage.currentIndexChanged.connect(self._on_storage_changed)
 
         self.chk_dry_run = QCheckBox()
         self.chk_force = QCheckBox()
@@ -762,9 +953,12 @@ class PS5DkbBuilderWindow(QMainWindow):
         ftp_grid.addWidget(self.txt_host, 0, 1)
         ftp_grid.addWidget(self.lbl_port, 0, 2)
         ftp_grid.addWidget(self.spn_port, 0, 3)
-        ftp_grid.addWidget(self.chk_dry_run, 1, 0, 1, 2)
-        ftp_grid.addWidget(self.chk_force, 1, 2, 1, 2)
-        ftp_grid.addWidget(self.lbl_ftp_mandatory, 2, 0, 1, 4)
+        ftp_grid.addWidget(self.btn_detect_storage, 0, 4)
+        ftp_grid.addWidget(self.lbl_storage, 1, 0)
+        ftp_grid.addWidget(self.cmb_storage, 1, 1, 1, 4)
+        ftp_grid.addWidget(self.chk_dry_run, 2, 0, 1, 2)
+        ftp_grid.addWidget(self.chk_force, 2, 2, 1, 3)
+        ftp_grid.addWidget(self.lbl_ftp_mandatory, 3, 0, 1, 5)
         root.addWidget(self.grp_ftp)
 
         # Action buttons with PlayStation □ △ ○ ✕ icons (always pinned and visible below cards)
@@ -852,12 +1046,22 @@ class PS5DkbBuilderWindow(QMainWindow):
         self.btn_browse_logo.setText(t["browse"])
         self.lbl_art_auto.setText(t["art_auto_note"])
         self.btn_artwork.setText(t["btn_artwork"])
-        self.grp_ftp.setTitle(t["grp_ftp"])
+        title_root, data_root = storage_paths(self._current_storage_root())
+        self.grp_ftp.setTitle(t["grp_ftp"].format(data_root=data_root))
         self.lbl_host.setText(t["host"])
         self.lbl_port.setText(t["port"])
+        self.btn_detect_storage.setText(t["detect_storage"])
+        self.lbl_storage.setText(t["storage"])
+        cur_storage_idx = self.cmb_storage.currentIndex()
+        for i, (_, (lbl_es, lbl_en)) in enumerate(STORAGE_LABELS.items()):
+            self.cmb_storage.setItemText(i, lbl_es if self._lang == "es" else lbl_en)
+        if cur_storage_idx >= 0:
+            self.cmb_storage.setCurrentIndex(cur_storage_idx)
         self.chk_dry_run.setText(t["dry_run"])
         self.chk_force.setText(t["force"])
-        self.lbl_ftp_mandatory.setText(t["ftp_mandatory_note"])
+        self.lbl_ftp_mandatory.setText(
+            t["ftp_mandatory_note"].format(title_root=title_root, data_root=data_root)
+        )
         self.btn_check.setText(t["btn_check"])
         self.btn_build.setText(t["btn_build"])
         self.btn_prompts.setText(t["btn_prompts"])
@@ -956,6 +1160,34 @@ class PS5DkbBuilderWindow(QMainWindow):
         txt = self.txt_keys_file.text().strip()
         return Path(txt) if txt else None
 
+    def _current_storage_root(self) -> str:
+        return normalize_storage_root(str(self.cmb_storage.currentData() or "/data"))
+
+    def _on_storage_changed(self) -> None:
+        t = UI_STRINGS[self._lang]
+        title_root, data_root = storage_paths(self._current_storage_root())
+        self.grp_ftp.setTitle(t["grp_ftp"].format(data_root=data_root))
+        self.lbl_ftp_mandatory.setText(
+            t["ftp_mandatory_note"].format(title_root=title_root, data_root=data_root)
+        )
+
+    def _open_connect_dialog(self) -> None:
+        dlg = _ConnectPs5Dialog(
+            self,
+            lang=self._lang,
+            initial_host=self.txt_host.text().strip(),
+            initial_port=int(self.spn_port.value()),
+            initial_storage=self._current_storage_root(),
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            if dlg.selected_host:
+                self.txt_host.setText(dlg.selected_host)
+            self.spn_port.setValue(dlg.selected_port)
+            idx = self.cmb_storage.findData(dlg.selected_storage)
+            if idx >= 0:
+                self.cmb_storage.setCurrentIndex(idx)
+            self._on_storage_changed()
+
     def _run_artwork(self) -> None:
         title_dir = Path(self.txt_title_dir.text().strip() or str(default_title_dir()))
         opts = self._current_artwork_options()
@@ -995,19 +1227,21 @@ class PS5DkbBuilderWindow(QMainWindow):
         res = self.cmb_res.currentText()
         hz = int(self.cmb_hz.currentText())
         fg = str(self.cmb_fg.currentData() or "off")
+        storage_root = self._current_storage_root()
         prompts_layout = str(self.cmb_prompts_layout.currentData() or "western")
         prompts_dir = default_cli_prompts_dir(prompts_layout)
         shaders_dir = default_shaders_dir()
         artwork_opts = self._current_artwork_options()
 
         def _task(log: Callable[[str], None]) -> str:
-            log(f"Building {TITLE_ID} ({res} @ {hz}Hz, frame_gen={fg}) from {game_source.name}...")
+            log(f"Building {TITLE_ID} ({res} @ {hz}Hz, frame_gen={fg}, storage={storage_root}) from {game_source.name}...")
             eboot = run_build_pipeline(
                 game_dir=game_source,
                 title_dir=title_dir,
                 res=res,
                 hz=hz,
                 frame_gen=fg,
+                storage_root=storage_root,
                 include_prompts=True,
                 prompts_layout=prompts_layout,
                 prompts_dir=prompts_dir,
@@ -1071,6 +1305,7 @@ class PS5DkbBuilderWindow(QMainWindow):
         port = int(self.spn_port.value())
         title_dir = Path(self.txt_title_dir.text().strip() or str(default_title_dir()))
         force = self.chk_force.isChecked()
+        storage_root = self._current_storage_root()
         prompts_layout = str(self.cmb_prompts_layout.currentData() or "western")
         prompts_dir = default_cli_prompts_dir(prompts_layout)
         shaders_dir = default_shaders_dir()
@@ -1080,6 +1315,7 @@ class PS5DkbBuilderWindow(QMainWindow):
                 host=host,
                 port=port,
                 title_dir=title_dir,
+                storage_root=storage_root,
                 prompts_dir=prompts_dir,
                 prompts_layout=prompts_layout,
                 shader_cache_dir=shaders_dir,
