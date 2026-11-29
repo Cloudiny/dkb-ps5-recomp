@@ -249,6 +249,7 @@ def test_gen_ps5_dkb_ini_variants_are_valid_for_cfg_c(
 
     # Mandatory PS5 Fat/Slim RADV NAVI21 safety defaults
     assert kv["GPL"] == "0"
+    assert kv["PIPE_SYNC"] == "1"
     assert kv["FEEDBACK"] == "restart"
     assert kv["REPLAY_THREADS"] == "0"
     assert kv["ASTC_BC"] == "1"
@@ -257,6 +258,7 @@ def test_gen_ps5_dkb_ini_variants_are_valid_for_cfg_c(
     assert kv["MEMORY"] == "import"
     assert kv["MIRROR_BUDGET"] == "1536"
     assert kv["MEM_AVAIL_RESERVE_MB"] == "220"
+    assert kv["VRAM_HEADROOM"] == "0"
     assert kv["ASYNC_PREEMPT"] == "0"
 
     # Display, upscaler, and frame-gen checks
