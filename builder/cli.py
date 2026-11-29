@@ -456,16 +456,29 @@ def run_build_pipeline(
         if log_cb is not None:
             log_cb(msg)
 
-    resolved_prompts_dir = (
-        prompts_dir if prompts_dir is not None else default_cli_prompts_dir(prompts_layout)
-    )
-    resolved_shaders_dir = shaders_dir if shaders_dir is not None else default_shaders_dir()
-    sub_cwd = writable_work_root()
+    using_custom_title = title_dir.resolve() != default_title_dir().resolve()
+    sub_cwd = (title_dir / ".work") if using_custom_title else writable_work_root()
     sub_cwd.mkdir(parents=True, exist_ok=True)
+    resolved_prompts_dir = (
+        prompts_dir
+        if prompts_dir is not None
+        else (
+            (title_dir / prompts_dir_name_for_layout(prompts_layout))
+            if using_custom_title
+            else default_cli_prompts_dir(prompts_layout)
+        )
+    )
+    resolved_shaders_dir = (
+        shaders_dir
+        if shaders_dir is not None
+        else ((title_dir / "shader-cache") if using_custom_title else default_shaders_dir())
+    )
     upstream_root = resolve_upstream_root()
     env = os.environ.copy()
     env["DKB_PS5_SDK_SRC"] = str(resolve_sdk_dir())
     env["DKB_UPSTREAM_SRC"] = str(upstream_root)
+    if using_custom_title:
+        env["DKB_WORK_ROOT"] = str(sub_cwd)
 
     effective_game_dir = game_dir
     if game_dir.is_file() or (

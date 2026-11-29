@@ -92,7 +92,10 @@ def ps5_paths_for_storage(storage_root: str = "/data") -> dict[str, str]:
 
 
 def _writable_work_root() -> Path:
-    """Return writable workspace root (outside read-only SquashFS in AppImage mode)."""
+    """Return writable workspace root (honoring DKB_WORK_ROOT or avoiding SquashFS/$HOME clutter)."""
+    env_work = os.environ.get("DKB_WORK_ROOT", "").strip()
+    if env_work:
+        return Path(env_work).expanduser().resolve()
     if os.environ.get("DKB_APPIMAGE_ROOT", "").strip():
         cwd = Path.cwd()
         if str(cwd).startswith("/tmp/.mount_") or not os.access(cwd, os.W_OK):

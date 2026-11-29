@@ -32,6 +32,7 @@ from builder.ftp_deploy import (
     deploy_full_title,
     discover_ps5_storages,
     normalize_storage_root,
+    prompts_dir_name_for_layout,
     storage_paths,
 )
 from builder.game_source import resolve_game_source
@@ -1217,6 +1218,16 @@ class PS5DkbBuilderWindow(QMainWindow):
 
         self._start_worker(_task)
 
+    def _resolve_aux_dirs(self, title_dir: Path, prompts_layout: str) -> tuple[Path, Path]:
+        """Keep generated prompts & shader-cache inside *title_dir* when using a custom output path."""
+        custom = title_dir.resolve() != default_title_dir().resolve()
+        prompts_name = prompts_dir_name_for_layout(prompts_layout)
+        local_prompts = title_dir / prompts_name
+        local_shaders = title_dir / "shader-cache"
+        prompts_dir = local_prompts if (custom or local_prompts.is_dir()) else default_cli_prompts_dir(prompts_layout)
+        shaders_dir = local_shaders if (custom or (local_shaders / "shader-cache.pack").is_file()) else default_shaders_dir()
+        return prompts_dir, shaders_dir
+
     def _run_build(self) -> None:
         t = UI_STRINGS[self._lang]
         game_text = self.txt_game_dir.text().strip()
@@ -1232,8 +1243,7 @@ class PS5DkbBuilderWindow(QMainWindow):
         fg = str(self.cmb_fg.currentData() or "off")
         storage_root = self._current_storage_root()
         prompts_layout = str(self.cmb_prompts_layout.currentData() or "western")
-        prompts_dir = default_cli_prompts_dir(prompts_layout)
-        shaders_dir = default_shaders_dir()
+        prompts_dir, shaders_dir = self._resolve_aux_dirs(title_dir, prompts_layout)
         artwork_opts = self._current_artwork_options()
 
         def _task(log: Callable[[str], None]) -> str:
@@ -1268,7 +1278,7 @@ class PS5DkbBuilderWindow(QMainWindow):
         title_dir = Path(self.txt_title_dir.text().strip() or str(default_title_dir()))
         keys_path = self._current_keys_path()
         layout = str(self.cmb_prompts_layout.currentData() or "western")
-        out_dir = default_cli_prompts_dir(layout)
+        out_dir, _ = self._resolve_aux_dirs(title_dir, layout)
 
         def _task(log: Callable[[str], None]) -> str:
             upstream_root = resolve_upstream_root()
@@ -1312,8 +1322,7 @@ class PS5DkbBuilderWindow(QMainWindow):
         force = self.chk_force.isChecked()
         storage_root = self._current_storage_root()
         prompts_layout = str(self.cmb_prompts_layout.currentData() or "western")
-        prompts_dir = default_cli_prompts_dir(prompts_layout)
-        shaders_dir = default_shaders_dir()
+        prompts_dir, shaders_dir = self._resolve_aux_dirs(title_dir, prompts_layout)
 
         def _task(log: Callable[[str], None]) -> str:
             res = deploy_full_title(
