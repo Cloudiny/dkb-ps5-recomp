@@ -66,10 +66,11 @@ static const char *const kPs5TextEn[UI_TEXT_COUNT] = {
 
     [UI_MENU_FRAME_GEN] = "Frame generation",
     [UI_MENU_FRAME_GEN_DESC] =
-        "Generates intermediate frames with AMD FSR 3.1 interpolation.\n\n"
-        "Requires Mailbox sync to output interpolated frames.",
+        "Generates intermediate frames with AMD FSR 3.1 interpolation over PS5 FIFO.\n\n"
+        "On 60 Hz TVs caps real FPS to 30 for smooth 60 FPS output.\n"
+        "On 120 Hz TVs interpolates up to 60 -> 120 FPS (switch FPS Limit + restart).",
     [UI_MENU_FRAME_GEN_2X] = "2x (AMD FSR 3.1)",
-    [UI_MENU_FRAME_GEN_VSYNC] = "Switch Sync to Mailbox to activate",
+    [UI_MENU_FRAME_GEN_VSYNC] = "60 Hz active: 30 real -> 60 FPS (use 120 Hz + restart for 90-120 FPS)",
 
     [UI_MENU_PRESENT] = "Frame sync",
     [UI_MENU_PRESENT_DESC] =
@@ -283,10 +284,11 @@ static const char *const kPs5TextEs[UI_TEXT_COUNT] = {
 
     [UI_MENU_FRAME_GEN] = "Generación de cuadros",
     [UI_MENU_FRAME_GEN_DESC] =
-        "Genera cuadros intermedios con AMD FSR 3.1 para mayor fluidez.\n\n"
-        "Requiere Sincronización en modo Mailbox para activarse.",
+        "Genera cuadros intermedios con AMD FSR 3.1 sobre FIFO de PS5.\n\n"
+        "En TV de 60 Hz fija 30 FPS reales para mostrar 60 FPS fluidos.\n"
+        "En TV de 120 Hz interpola hasta 60 -> 120 FPS (sube el límite y reinicia).",
     [UI_MENU_FRAME_GEN_2X] = "2x (AMD FSR 3.1)",
-    [UI_MENU_FRAME_GEN_VSYNC] = "Cambia Sincronización a Mailbox para activar",
+    [UI_MENU_FRAME_GEN_VSYNC] = "60 Hz activo: 30 reales -> 60 FPS (usa 120 Hz + reiniciar para 90-120 FPS)",
 
     [UI_MENU_PRESENT] = "Sincronización vertical",
     [UI_MENU_PRESENT_DESC] =

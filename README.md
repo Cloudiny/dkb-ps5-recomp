@@ -55,7 +55,7 @@
 
 ## `PS5DkbBuilder` — Uso Rápido / Quickstart
 
-1. **Verificar higiene y suite completa / Run hygiene & full test suite (`112 passed`):**
+1. **Verificar higiene y suite completa / Run hygiene & full test suite:**
    ```bash
    python3 -m pytest -q
    ```
@@ -73,6 +73,29 @@
    python3 -m builder.cli --build --game-dir /path/to/dump_or_archive --cover-image /path/to/cover.jpg --logo-image /path/to/logo.png
    python3 -m builder.cli --deploy-ftp <PS5_IP> --port 2121 --include-prompts
    ```
+
+---
+
+## Generación de Cuadros 2x (AMD FSR 3.1) en PS5 / PS5 Frame Generation 2x Design
+
+- **ES — ¿Por qué PS5 necesita un modo especial sobre FIFO?**
+  - El subsistema de pantalla directo de PS5 (`wsi_common_videoout` vía `VK_KHR_display`) **solo expone `VK_PRESENT_MODE_FIFO_KHR`** (VSync por hardware); no existe `MAILBOX` ni `IMMEDIATE` en PS5.
+  - Aunque **AMD FSR 3.1 Frame Interpolation (`vk_fsr3fi.c`)** ya detecta y corre sobre RADV NAVI21 (copiando la escena limpia sin HUD con vectores de movimiento y profundidad), el runtime PC upstream (`dkb-pc-recomp/runtime/vk_framegen.c`) bloquea toda generación cuando el modo activo es `fifo` para evitar dividir a la mitad juegos limitados a 60 Hz en monitor de 60 Hz.
+  - En **Donkey Kong Bananza**, los ~46–56 FPS reales en PS5 están acotados por CPU (por lo que bajar de 1440p a 1080p casi no sube FPS reales). Aplicando la misma arquitectura FIFO + *swapchain* extendido verificada en consolas:
+    1. `scripts/build_runtime_ps5.py` (`stage_ps5_branded_source()`) aplica overrides limpios en *stage* sobre copias temporales de `vk_framegen.c` (habilitando el multiplicador `2x` con AMD FSR 3.1 sobre `fifo`, protegido por `fg_pace_over_refresh`) y `vk_present.c` (+1 imagen en el *swapchain* cuando `DKB_FRAME_GEN != off` para presentar el cuadro interpolado + el cuadro real sin bloqueos). El repositorio upstream `dkb-pc-recomp` permanece 100% sin modificar.
+    2. **`60 Hz` (`fps_limit = 30`):** Fija el juego a `30 FPS` reales (`33.3 ms`) e intercala 1 cuadro FSR 3.1 por cada par (`2 × 16.67 ms`) → **60 FPS mostrados** suaves.
+    3. **`120 Hz` (`119.88 Hz` HDMI, `dkb_display_ps5.c`):** Si el televisor soporta 120 Hz (`8.34 ms` por VBlank), `2` *flips* FIFO consumen `16.68 ms`, permitiendo interpolar `~46–56 FPS` reales a **`~92–112 FPS` mostrados** (hasta `60 → 120 FPS`).
+- **EN — Why PS5 uses FIFO + Extra Swapchain Headroom for 2x Frame Generation:**
+  - PS5's direct HDMI backend (`wsi_common_videoout` via `VK_KHR_display`) **only exposes `VK_PRESENT_MODE_FIFO_KHR`** (no `MAILBOX` or `IMMEDIATE`).
+  - Upstream `dkb-pc-recomp/runtime/vk_framegen.c` disables Frame Generation whenever `pmode == "fifo"`, even though `vk_fsr3fi.c` (AMD FSR 3.1 interpolation with HUDless scene capture) already works on RADV NAVI21.
+  - Because DKB's ~46–56 real FPS on PS5 are CPU-bound (`1080p` vs `1440p` shares the same CPU ceiling), **`scripts/build_runtime_ps5.py`** stages PS5-specific overrides at build time (leaving `dkb-pc-recomp` untouched):
+    1. Unlocks `2x` (`mode == 2`, AMD FSR 3.1) over `fifo`, still guarded by `fg_pace_over_refresh(S.interval, hz)`.
+    2. Allocates `+1` swapchain image (`caps.minImageCount + 2`) in staged `vk_present.c` while `DKB_FRAME_GEN != off`, preventing acquire stalls between interpolated and real FIFO flips over hardware VSync.
+    3. Updates `ps5/dkb_display_ps5.c` to prefer `119.88 Hz` HDMI when `DKB_FRAME_GEN=2x` is active without a `30 FPS` lock, yielding either **`30 real → 60 shown FPS` @ 60 Hz** or **up to `60 → 120 shown FPS` @ 120 Hz**.
+
+- **Disposición de Botones / Prompt Layout (`PS5DkbBuilder`):**
+  - **`western` (`Estándar PS5`):** **`✕` Confirmar / `○` Cancelar**, con iconos PlayStation en `Font/Font*.bfarc.zs`.
+  - **`nintendo` (`Estilo Nintendo`):** **`○` Confirmar / `✕` Cancelar**, manteniendo la posición original `A`/`B` con iconos DualSense `○`/`✕`.
 
 ---
 

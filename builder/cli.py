@@ -47,6 +47,9 @@ def writable_work_root() -> Path:
         cwd = Path.cwd()
         if str(cwd).startswith("/tmp/.mount_") or not os.access(cwd, os.W_OK):
             return Path.home() / "PS5DkbBuilder-out"
+        # Avoid .../out/out/PPSA99200-vulkan if launched from inside an `out/` directory.
+        if cwd.name == "out" and os.access(cwd.parent, os.W_OK):
+            return cwd.parent
         return cwd
     return PROJECT_ROOT
 

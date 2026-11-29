@@ -200,27 +200,82 @@ def is_skipped_upstream(src: Path, mode: str) -> tuple[bool, str]:
 
 
 def stage_ps5_branded_source(src: Path, rel: str, stage_dir: Path) -> Path:
-    """Return a PS5-adapted staged copy of ui_text.c without modifying upstream."""
-    if rel != "ui_text.c":
-        return src
-    text = src.read_text(encoding="utf-8")
-    text = text.replace('"DKB Recomp %s, game %s"', '"DKB PS5 Recomp %s, game %s"')
-    text = text.replace('"DKB Recomp %s, игра %s"', '"DKB PS5 Recomp %s, игра %s"')
-    text = text.replace("for a class of PC.", "for PlayStation 5.")
-    if "const char *menu_text(UiTextId id) {" in text:
+    """Return a PS5-adapted staged copy of specific upstream files without modifying dkb-pc-recomp."""
+    if rel == "ui_text.c":
+        text = src.read_text(encoding="utf-8")
+        text = text.replace('"DKB Recomp %s, game %s"', '"DKB PS5 Recomp %s, game %s"')
+        text = text.replace('"DKB Recomp %s, игра %s"', '"DKB PS5 Recomp %s, игра %s"')
+        text = text.replace("for a class of PC.", "for PlayStation 5.")
+        if "const char *menu_text(UiTextId id) {" in text:
+            text = text.replace(
+                "const char *menu_text(UiTextId id) {",
+                "const char *dkb_upstream_menu_text(UiTextId id) {",
+                1,
+            )
+            text += (
+                "\nextern const char *dkb_ps5_menu_text(UiTextId id);\n"
+                "const char *menu_text(UiTextId id) { return dkb_ps5_menu_text(id); }\n"
+            )
+        out = stage_dir / rel
+        out.parent.mkdir(parents=True, exist_ok=True)
+        write_if_changed(out, text)
+        return out
+
+    if rel == "vk_framegen.c":
+        text = src.read_text(encoding="utf-8")
+        old_fifo_check = 'else if (strcmp(pmode, "mailbox") && strcmp(pmode, "immediate"))'
+        if text.count(old_fifo_check) != 1:
+            raise RuntimeError(
+                f"Expected exact FIFO guard once in {src}, found {text.count(old_fifo_check)}"
+            )
+        # On PS5, wsi_common_videoout only exposes VK_PRESENT_MODE_FIFO_KHR. Allow 2x (AMD FSR 3.1
+        # via vk_fg_show) over FIFO, bounded by fg_pace_over_refresh(S.interval, hz) for 30->60 @ 60Hz
+        # and up to 60->120 @ 120Hz (same FIFO+extra-swapchain pattern used on native Linux/PS5).
         text = text.replace(
-            "const char *menu_text(UiTextId id) {",
-            "const char *dkb_upstream_menu_text(UiTextId id) {",
+            old_fifo_check,
+            'else if (mode != 2 && strcmp(pmode, "mailbox") && strcmp(pmode, "immediate"))',
             1,
         )
-        text += (
-            "\nextern const char *dkb_ps5_menu_text(UiTextId id);\n"
-            "const char *menu_text(UiTextId id) { return dkb_ps5_menu_text(id); }\n"
+        out = stage_dir / rel
+        out.parent.mkdir(parents=True, exist_ok=True)
+        write_if_changed(out, text)
+        return out
+
+    if rel == "vk_present.c":
+        text = src.read_text(encoding="utf-8")
+        old_count = "uint32_t count = caps.minImageCount + 1;"
+        if text.count(old_count) != 1:
+            raise RuntimeError(
+                f"Expected swapchain image count line once in {src}, found {text.count(old_count)}"
+            )
+        new_count = (
+            'const char *fg_cfg = cfg_value("DKB_FRAME_GEN");\n'
+            '    const int fg_on = fg_cfg && *fg_cfg && strcmp(fg_cfg, "off");\n'
+            "    uint32_t count = caps.minImageCount + 1 + (fg_on ? 1u : 0u);"
         )
-    out = stage_dir / rel
-    out.parent.mkdir(parents=True, exist_ok=True)
-    write_if_changed(out, text)
-    return out
+        text = text.replace(old_count, new_count, 1)
+
+        old_live = '    res_fov_live();\n    const char *e = cfg_value("DKB_VK_PRESENT");'
+        if text.count(old_live) != 1:
+            raise RuntimeError(
+                f"Expected DKB_VK_PRESENT watch block once in {src}, found {text.count(old_live)}"
+            )
+        new_live = (
+            "    res_fov_live();\n"
+            "    static int fg_was_on = -1;\n"
+            '    const char *fg_live = cfg_value("DKB_FRAME_GEN");\n'
+            '    int fg_now_on = fg_live && *fg_live && strcmp(fg_live, "off") ? 1 : 0;\n'
+            "    if (started && fg_was_on != -1 && fg_now_on != fg_was_on) gfx_window_mark_dirty();\n"
+            "    fg_was_on = fg_now_on;\n"
+            '    const char *e = cfg_value("DKB_VK_PRESENT");'
+        )
+        text = text.replace(old_live, new_live, 1)
+        out = stage_dir / rel
+        out.parent.mkdir(parents=True, exist_ok=True)
+        write_if_changed(out, text)
+        return out
+
+    return src
 
 
 def _default_build_root() -> Path:
@@ -229,7 +284,8 @@ def _default_build_root() -> Path:
         cwd = Path.cwd()
         if str(cwd).startswith("/tmp/.mount_") or not os.access(cwd, os.W_OK):
             return Path.home() / "PS5DkbBuilder-out" / "build"
-        return cwd / "build"
+        root = cwd.parent if cwd.name == "out" and os.access(cwd.parent, os.W_OK) else cwd
+        return root / "build"
     return PROJECT_ROOT / "build"
 
 

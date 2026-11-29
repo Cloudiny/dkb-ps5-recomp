@@ -452,12 +452,23 @@ def test_gui_imports_gracefully_without_pyqt6_and_constructs_offscreen(
     win = gui_mod.PS5DkbBuilderWindow(lang="en")
     assert "PPSA99200" in win.windowTitle()
     en_title = win.windowTitle()
+    assert win.cmb_prompts_layout.currentData() == "western"
+    assert win.cmb_fg.currentData() == "off"
+    assert not hasattr(win, "chk_shaders")
+    assert not hasattr(win, "chk_prompts")
+    assert not hasattr(win, "chk_game")
+    assert not hasattr(win, "cmb_art_fit")
+    assert not hasattr(win, "spn_art_zoom")
+    assert not hasattr(win, "spn_logo_scale")
+    assert hasattr(win, "bananas_crest")
+    for btn in (win.btn_check, win.btn_build, win.btn_prompts, win.btn_deploy):
+        assert not btn.icon().isNull()
+
     win.set_language("es")
     es_title = win.windowTitle()
     assert es_title != en_title or "Constructor" in es_title or "PPSA99200" in es_title
-    assert win.chk_shaders.isChecked() is True
-    assert win.chk_prompts.isChecked() is True
-    assert win.chk_game.isChecked() is True
+    assert win.cmb_prompts_layout.currentData() == "western"
+    assert "Estándar PS5" in win.cmb_prompts_layout.currentText()
     win.close()
     app.processEvents()
 
