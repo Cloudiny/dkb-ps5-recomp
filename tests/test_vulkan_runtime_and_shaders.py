@@ -646,3 +646,29 @@ def test_ps5_bahs_ndsr_recovery_and_gs_stage_classification() -> None:
     assert "prepare_nvn2_gs" in mod._PS5_SHADER_PREP_MAIN_TEMPLATE
     assert "nvn_geometry_control_pack_lowered" in mod._PS5_SHADER_PREP_MAIN_TEMPLATE
     assert mod._PS5_SHADER_PREP_VERSION >= 2
+
+
+def test_prepare_ps5_shaders_upstream_python_env_handles_safepath() -> None:
+    """Verify upstream tool subprocesses import sibling modules even when AppImage sets PYTHONSAFEPATH=1."""
+    mod = _import_prepare_shaders()
+    upstream_tools = mod.UPSTREAM_ROOT / "tools"
+    if not (upstream_tools / "dkb_shader_census.py").is_file():
+        pytest.skip(f"Upstream dkb_shader_census.py not found under {upstream_tools}")
+
+    env = mod._upstream_python_env(
+        upstream_tools,
+        base_env={"PATH": os.environ.get("PATH", ""), "PYTHONSAFEPATH": "1", "PYTHONPATH": "/tmp/appdir"},
+    )
+    assert "PYTHONSAFEPATH" not in env
+    assert env["PYTHONPATH"].split(os.pathsep)[0] == str(upstream_tools.resolve())
+    assert env["PYTHONDONTWRITEBYTECODE"] == "1"
+
+    proc = subprocess.run(
+        [sys.executable, "-B", str(upstream_tools / "dkb_shader_census.py"), "--help"],
+        cwd=mod.UPSTREAM_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"dkb_shader_census.py --help failed: {proc.stderr}"
