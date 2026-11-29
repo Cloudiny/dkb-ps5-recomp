@@ -17,10 +17,20 @@ import time
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-UPSTREAM_RUNTIME = PROJECT_ROOT.parent / "dkb-pc-recomp" / "runtime"
+_ENV_UPSTREAM = os.environ.get("DKB_UPSTREAM_SRC", "").strip()
+_ENV_SDK = os.environ.get("DKB_PS5_SDK_SRC", "").strip()
+UPSTREAM_RUNTIME = (
+    Path(_ENV_UPSTREAM).expanduser().resolve() / "runtime"
+    if _ENV_UPSTREAM
+    else PROJECT_ROOT.parent / "dkb-pc-recomp" / "runtime"
+)
 PS5_DIR = PROJECT_ROOT / "ps5"
 PS5_INCLUDE_DIR = PS5_DIR / "include"
-SDK_DIR = PROJECT_ROOT / "third_party" / "ps5-sdk"
+SDK_DIR = (
+    Path(_ENV_SDK).expanduser().resolve()
+    if _ENV_SDK
+    else PROJECT_ROOT / "third_party" / "ps5-sdk"
+)
 KIT_DIR = SDK_DIR / "kit"
 TOOLS_DIR = SDK_DIR / "tools" / "bin"
 STAGED_HEADERS_DIR = PROJECT_ROOT / "build" / "ps5-headers"
