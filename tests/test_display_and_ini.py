@@ -311,3 +311,59 @@ def test_gen_ps5_dkb_ini_cli_writes_file(tmp_path: Path) -> None:
     assert kv["WINDOW_SIZE"] == "2560x1440"
     assert kv["FRAME_GEN"] == "2x"
     assert kv["FRAME_GEN_BY"] == "fsr3"
+    assert kv["SPLASH"] == "0"
+
+
+def test_ps5_default_ini_is_1440p_no_splash_and_menu_has_no_pc_controls() -> None:
+    """Verify PS5 default dkb.ini uses 2560x1440 + splash=0 and PS5 menu strips PC-only UI."""
+    gen_ini = _import_gen_ini()
+    caps = json.loads(CAPS_JSON.read_text(encoding="utf-8"))
+    ini_text = gen_ini.generate_dkb_ini(caps=caps)
+    kv = _assert_valid_cfg_ini(ini_text)
+    assert kv["WINDOW_SIZE"] == "2560x1440"
+    assert kv["OUTPUT_RES"] == "2560x1440"
+    assert kv["SPLASH"] == "0"
+
+    menu_cpp = (PROJECT_ROOT / "ps5" / "dkb_menu_ps5.cpp").read_text(encoding="utf-8")
+    binds_cpp = (PROJECT_ROOT / "ps5" / "dkb_binds_ps5.cpp").read_text(encoding="utf-8")
+    text_c = (PROJECT_ROOT / "ps5" / "dkb_ui_text_ps5.c").read_text(encoding="utf-8")
+    splash_c = (PROJECT_ROOT / "ps5" / "dkb_splash_ps5.c").read_text(encoding="utf-8")
+
+    # Keeps DK bananas crest + PS5 branding + safe PS5 defaults reset + real embedded font check
+    assert "draw_bananas" in menu_cpp
+    assert "DONKEY KONG BANANZA" in menu_cpp
+    assert "reset_ps5_recommended_defaults" in menu_cpp
+    assert "static_assert(sizeof(roboto_ttf) > 100000" in menu_cpp
+    assert '"DKB_PIPE_SYNC", "1"' in menu_cpp
+    assert '"DKB_SPLASH", "0"' in menu_cpp
+
+    # Zero PC-only options in PS5 menu/binds/texts
+    for forbidden in (
+        "DKB_ULTRAWIDE",
+        "DKB_MOUSE_CAMERA",
+        "DKB_MOUSE_SENS",
+        "DKB_WINDOW_MODE\" ,",
+        "DKB_GPU_INDEX",
+        "DKB_CRT_FILTER",
+        "DKB_SWITCH2",
+        "UI_MENU_TAB_ADVANCED",
+        "UI_MENU_MOUSE_KEYBOARD",
+        "F11",
+        "Steam Deck",
+    ):
+        assert forbidden not in menu_cpp, f"PC-only token leaked into dkb_menu_ps5.cpp: {forbidden}"
+        assert forbidden not in binds_cpp, f"PC-only token leaked into dkb_binds_ps5.cpp: {forbidden}"
+        assert forbidden not in text_c, f"PC-only token leaked into dkb_ui_text_ps5.c: {forbidden}"
+
+    # No-op splash disables PC startup screen
+    assert "int vk_splash_up(void)" in splash_c
+    assert "int vk_splash_hold(" in splash_c
+    assert "return 0;" in splash_c
+
+    # Non-functional FIFO-only FrameGen / Mailbox UI toggles omitted from PS5 Display tab
+    assert "row_ps5_frame_gen" not in menu_cpp
+    assert 'opt_choice_list("DKB_VK_PRESENT"' not in menu_cpp
+
+    # Clean PS5 Shell exit via sceSystemServiceLoadExec("exit", NULL) avoids CE-108255-1
+    plat_c = (PROJECT_ROOT / "ps5" / "dkb_platform_ps5.c").read_text(encoding="utf-8")
+    assert 'sceSystemServiceLoadExec("exit", NULL)' in plat_c

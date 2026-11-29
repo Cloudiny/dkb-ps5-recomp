@@ -362,3 +362,142 @@ int main(void) {
     )
     run = subprocess.run([str(exe)], capture_output=True, text=True, check=False)
     assert run.returncode == 0, f"Host harness failed:\nstdout:\n{run.stdout}\nstderr:\n{run.stderr}"
+
+
+def test_host_memory_import_backs_and_blocks_unbacked_va(tmp_path: Path) -> None:
+    """Verify vkAllocateMemory & vkGetMemoryHostPointerPropertiesEXT gate RADV on dkb_ps5_mem_back_import."""
+    text = OUT_C.read_text(encoding="utf-8")
+    assert "dkb_ps5_mem_back_import" in text
+    assert "VK_ERROR_OUT_OF_HOST_MEMORY" in text
+    assert "VK_ERROR_INVALID_EXTERNAL_HANDLE" in text
+
+    mem_c = (PROJECT_ROOT / "ps5" / "dkb_mem_ps5.c").read_text(encoding="utf-8")
+    plat_h = (PROJECT_ROOT / "ps5" / "dkb_plat_ps5.h").read_text(encoding="utf-8")
+    assert "int dkb_ps5_mem_back_import(uint64_t addr, uint64_t n)" in plat_h
+    assert "int dkb_ps5_mem_back_import(uint64_t addr, uint64_t n)" in mem_c
+
+    host_cc = shutil.which("cc") or shutil.which("clang")
+    if not host_cc:
+        pytest.skip("No host C compiler available for host-import behavioral harness")
+
+    harness = tmp_path / "test_import_gate.c"
+    harness.write_text(
+        r"""
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+#include <vulkan/vulkan.h>
+
+void dkb_vk_dispatch_reset(void);
+
+static int g_back_result = 0;
+static int g_back_calls = 0;
+static uint64_t g_last_addr = 0;
+static uint64_t g_last_len = 0;
+static int g_icd_alloc_calls = 0;
+static int g_icd_props_calls = 0;
+
+int dkb_ps5_mem_back_import(uint64_t addr, uint64_t n) {
+    g_back_calls++;
+    g_last_addr = addr;
+    g_last_len = n;
+    return g_back_result;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL fake_alloc(
+    VkDevice dev, const VkMemoryAllocateInfo *ai, const VkAllocationCallbacks *alloc, VkDeviceMemory *mem) {
+    (void)dev; (void)ai; (void)alloc;
+    g_icd_alloc_calls++;
+    *mem = (VkDeviceMemory)(uintptr_t)0x9001;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL fake_props(
+    VkDevice dev, VkExternalMemoryHandleTypeFlagBits ht, const void *ptr, VkMemoryHostPointerPropertiesEXT *props) {
+    (void)dev; (void)ht; (void)ptr; (void)props;
+    g_icd_props_calls++;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL fake_create_instance(
+    const VkInstanceCreateInfo *ci, const VkAllocationCallbacks *alloc, VkInstance *out) {
+    (void)ci; (void)alloc;
+    *out = (VkInstance)(uintptr_t)0x1001;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL fake_create_device(
+    VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, const VkAllocationCallbacks *alloc, VkDevice *out) {
+    (void)pd; (void)ci; (void)alloc;
+    *out = (VkDevice)(uintptr_t)0x2001;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL fake_gdpa(VkDevice dev, const char *name) {
+    (void)dev;
+    if (strcmp(name, "vkAllocateMemory") == 0) return (PFN_vkVoidFunction)fake_alloc;
+    if (strcmp(name, "vkGetMemoryHostPointerPropertiesEXT") == 0) return (PFN_vkVoidFunction)fake_props;
+    return NULL;
+}
+
+PFN_vkVoidFunction vk_icdGetInstanceProcAddr(VkInstance inst, const char *name) {
+    (void)inst;
+    if (strcmp(name, "vkCreateInstance") == 0) return (PFN_vkVoidFunction)fake_create_instance;
+    if (strcmp(name, "vkCreateDevice") == 0) return (PFN_vkVoidFunction)fake_create_device;
+    if (strcmp(name, "vkGetDeviceProcAddr") == 0) return (PFN_vkVoidFunction)fake_gdpa;
+    return NULL;
+}
+
+int main(void) {
+    VkInstance inst = VK_NULL_HANDLE;
+    VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
+    assert(vkCreateInstance(&ici, NULL, &inst) == VK_SUCCESS);
+
+    VkDevice dev = VK_NULL_HANDLE;
+    VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
+    assert(vkCreateDevice((VkPhysicalDevice)(uintptr_t)0x3001, &dci, NULL, &dev) == VK_SUCCESS);
+
+    VkImportMemoryHostPointerInfoEXT imp = {
+        .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+        .pHostPointer = (void *)(uintptr_t)0x447bbc000ULL,
+    };
+    VkMemoryAllocateInfo ai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &imp,
+        .allocationSize = 0x44000ULL,
+    };
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+
+    /* Backing failure MUST abort before reaching RADV ICD (prevents PS5 kernel panic). */
+    g_back_result = 0;
+    assert(vkAllocateMemory(dev, &ai, NULL, &mem) == VK_ERROR_OUT_OF_HOST_MEMORY);
+    assert(g_back_calls == 1);
+    assert(g_last_addr == 0x447bbc000ULL && g_last_len == 0x44000ULL);
+    assert(g_icd_alloc_calls == 0);
+
+    VkMemoryHostPointerPropertiesEXT props = { .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT };
+    assert(vkGetMemoryHostPointerPropertiesEXT(dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+           (void *)(uintptr_t)0x447bbc000ULL, &props) == VK_ERROR_INVALID_EXTERNAL_HANDLE);
+    assert(g_icd_props_calls == 0);
+
+    /* Backing success proceeds into ICD normally. */
+    g_back_result = 1;
+    assert(vkAllocateMemory(dev, &ai, NULL, &mem) == VK_SUCCESS);
+    assert(g_icd_alloc_calls == 1);
+    assert(vkGetMemoryHostPointerPropertiesEXT(dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+           (void *)(uintptr_t)0x447bbc000ULL, &props) == VK_SUCCESS);
+    assert(g_icd_props_calls == 1);
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+    exe = tmp_path / "test_import_gate"
+    comp = subprocess.run(
+        [host_cc, "-O2", "-Wall", "-Wextra", "-Werror", "-isystem", str(STAGED_HEADERS_DIR),
+         str(OUT_C), str(harness), "-o", str(exe)],
+        capture_output=True, text=True, check=False,
+    )
+    assert comp.returncode == 0, f"Compile failed:\n{comp.stderr}"
+    run = subprocess.run([str(exe)], capture_output=True, text=True, check=False)
+    assert run.returncode == 0, f"Run failed:\n{run.stderr}"

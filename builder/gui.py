@@ -543,7 +543,7 @@ class PS5DkbBuilderWindow(QMainWindow):
 
         self.lbl_res = QLabel()
         self.cmb_res = QComboBox()
-        self.cmb_res.addItems(["1920x1080", "2560x1440"])
+        self.cmb_res.addItems(["2560x1440", "1920x1080"])
 
         self.lbl_hz = QLabel()
         self.cmb_hz = QComboBox()

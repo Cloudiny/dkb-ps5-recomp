@@ -36,7 +36,7 @@ def _detect_default_xlate_id() -> str | None:
 
 def generate_dkb_ini(
     caps: dict[str, Any],
-    res: str = "1920x1080",
+    res: str = "2560x1440",
     hz: int = 60,
     frame_gen: str = "off",
     *,
@@ -92,6 +92,7 @@ def generate_dkb_ini(
         "device_profile = desktop",
         "window_mode = fullscreen",
         "fullscreen = 1",
+        "splash = 0",
         "console = 0",
         f"window_size = {res}",
         f"output_res = {res}",
@@ -166,8 +167,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--res",
         choices=VALID_RES,
-        default="1920x1080",
-        help="Target display & output resolution (default: 1920x1080)",
+        default="2560x1440",
+        help="Target display & output resolution (default: 2560x1440)",
     )
     parser.add_argument(
         "--hz",

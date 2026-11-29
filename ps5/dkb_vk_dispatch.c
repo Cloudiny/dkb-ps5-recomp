@@ -11,7 +11,7 @@
 
 extern PFN_vkVoidFunction vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName);
 extern void dkb_fg_bridge_note_frame(uint64_t frame_count) __attribute__((weak));
-extern int dkb_ps5_mem_back_range(uint64_t addr, uint64_t n, int require_rw) __attribute__((weak));
+extern int dkb_ps5_mem_back_import(uint64_t addr, uint64_t n) __attribute__((weak));
 
 static VkInstance g_dkb_vk_instance = VK_NULL_HANDLE;
 static VkDevice g_dkb_vk_device = VK_NULL_HANDLE;
@@ -537,12 +537,14 @@ VKAPI_ATTR VkResult VKAPI_CALL vkAllocateDescriptorSets(VkDevice device, const V
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* pAllocateInfo, const VkAllocationCallbacks* pAllocator, VkDeviceMemory* pMemory) {
-    if (dkb_ps5_mem_back_range && pAllocateInfo) {
+    if (dkb_ps5_mem_back_import && pAllocateInfo) {
         for (const VkBaseInStructure *ext = (const VkBaseInStructure *)pAllocateInfo->pNext; ext; ext = ext->pNext) {
             if (ext->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT) {
                 const VkImportMemoryHostPointerInfoEXT *imp = (const VkImportMemoryHostPointerInfoEXT *)ext;
                 if (imp->pHostPointer) {
-                    (void)dkb_ps5_mem_back_range((uint64_t)(uintptr_t)imp->pHostPointer, (uint64_t)pAllocateInfo->allocationSize, 0);
+                    if (!dkb_ps5_mem_back_import((uint64_t)(uintptr_t)imp->pHostPointer, (uint64_t)pAllocateInfo->allocationSize)) {
+                        return VK_ERROR_OUT_OF_HOST_MEMORY;
+                    }
                 }
             }
         }
@@ -2979,8 +2981,10 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instan
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkGetMemoryHostPointerPropertiesEXT(VkDevice device, VkExternalMemoryHandleTypeFlagBits handleType, const void* pHostPointer, VkMemoryHostPointerPropertiesEXT* pMemoryHostPointerProperties) {
-    if (dkb_ps5_mem_back_range && pHostPointer) {
-        (void)dkb_ps5_mem_back_range((uint64_t)(uintptr_t)pHostPointer, 0x10000ULL, 0);
+    if (dkb_ps5_mem_back_import && pHostPointer) {
+        if (!dkb_ps5_mem_back_import((uint64_t)(uintptr_t)pHostPointer, 0x10000ULL)) {
+            return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+        }
     }
     uint64_t cur_gen = __atomic_load_n(&g_dkb_vk_dev_gen, __ATOMIC_ACQUIRE);
     uint64_t cached_gen = __atomic_load_n(&s_gen_vkGetMemoryHostPointerPropertiesEXT, __ATOMIC_ACQUIRE);

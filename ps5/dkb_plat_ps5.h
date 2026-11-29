@@ -70,6 +70,7 @@ int dkb_ps5_get_async_preempt(void);
 void dkb_ps5_set_demand_commit(int enabled);
 int dkb_ps5_get_demand_commit(void);
 int dkb_ps5_mem_back_range(uint64_t addr, uint64_t n, int require_rw);
+int dkb_ps5_mem_back_import(uint64_t addr, uint64_t n);
 size_t dkb_ps5_stack_cap_for_name(const char *name, size_t requested);
 int dkb_ps5_user_save_dir(char *out, size_t cap);
 void dkb_ps5_klog(const char *msg);

@@ -101,6 +101,37 @@ def ensure_staged_headers() -> Path:
     return setup_ps5_headers.stage_ps5_headers(STAGED_HEADERS_DIR)
 
 
+def generate_menu_font_header(inc_dir: Path) -> Path:
+    """Emit standard C byte array header for Roboto-Medium.ttf (avoids clang #embed quirks)."""
+    font_path = UPSTREAM_RUNTIME / "ui" / "fonts" / "Roboto-Medium.ttf"
+    if not font_path.is_file():
+        raise FileNotFoundError(f"Missing upstream menu font: {font_path}")
+    raw = font_path.read_bytes()
+    if len(raw) < 100_000:
+        raise ValueError(f"Unexpectedly small menu font {font_path}: {len(raw)} bytes")
+    out = inc_dir / "dkb_menu_font_data.h"
+    # Fast check: only regenerate if missing or size header comment differs
+    header_tag = f"/* dkb-ps5-recomp generated font header: Roboto-Medium.ttf ({len(raw)} bytes) */\n"
+    if out.is_file():
+        try:
+            with out.open("r", encoding="ascii") as f:
+                if f.readline() == header_tag:
+                    return out
+        except OSError:
+            pass
+    lines = [
+        header_tag,
+        "#pragma once\n",
+        f"static const unsigned char roboto_ttf[{len(raw)}] = {{\n",
+    ]
+    for i in range(0, len(raw), 16):
+        chunk = raw[i : i + 16]
+        lines.append("    " + ",".join(f"0x{b:02x}" for b in chunk) + ",\n")
+    lines.append("};\n")
+    write_if_changed(out, "".join(lines))
+    return out
+
+
 def generate_headless_headers(
     inc_dir: Path,
     write_layout: bool = True,
@@ -137,6 +168,15 @@ def generate_headless_headers(
         layout_path.unlink(missing_ok=True)
 
 
+PS5_VULKAN_REPLACED_FILES = {
+    "menu.cpp",
+    "binds_page.cpp",
+    "vk_splash.c",
+    "splash_model.c",
+    "splash_text.c",
+}
+
+
 def is_skipped_upstream(src: Path, mode: str) -> tuple[bool, str]:
     name = src.name
     stem = src.stem
@@ -153,25 +193,30 @@ def is_skipped_upstream(src: Path, mode: str) -> tuple[bool, str]:
     if mode == "headless":
         if name.startswith("vk_") or name in HEADLESS_SKIP_FILES:
             return True, "vulkan/window excluded in headless mode"
+    elif mode == "vulkan":
+        if name in PS5_VULKAN_REPLACED_FILES:
+            return True, "replaced by PS5-native menu/splash implementation"
     return False, ""
 
 
 def stage_ps5_branded_source(src: Path, rel: str, stage_dir: Path) -> Path:
-    """Return a PS5-branded staged copy of menu.cpp / ui_text.c without modifying upstream."""
-    if rel not in ("ui/menu.cpp", "ui_text.c"):
+    """Return a PS5-adapted staged copy of ui_text.c without modifying upstream."""
+    if rel != "ui_text.c":
         return src
     text = src.read_text(encoding="utf-8")
-    if rel == "ui/menu.cpp":
-        font_abs = (UPSTREAM_RUNTIME / "ui/fonts/Roboto-Medium.ttf").as_posix()
-        text = text.replace('#embed "fonts/Roboto-Medium.ttf"', f'#embed "{font_abs}"')
+    text = text.replace('"DKB Recomp %s, game %s"', '"DKB PS5 Recomp %s, game %s"')
+    text = text.replace('"DKB Recomp %s, игра %s"', '"DKB PS5 Recomp %s, игра %s"')
+    text = text.replace("for a class of PC.", "for PlayStation 5.")
+    if "const char *menu_text(UiTextId id) {" in text:
         text = text.replace(
-            '"DONKEY KONG BANANZA  \\xC2\\xB7  PC RECOMP"',
-            '"DONKEY KONG BANANZA  \\xC2\\xB7  PS5 RECOMP"',
+            "const char *menu_text(UiTextId id) {",
+            "const char *dkb_upstream_menu_text(UiTextId id) {",
+            1,
         )
-    elif rel == "ui_text.c":
-        text = text.replace('"DKB Recomp %s, game %s"', '"DKB PS5 Recomp %s, game %s"')
-        text = text.replace('"DKB Recomp %s, игра %s"', '"DKB PS5 Recomp %s, игра %s"')
-        text = text.replace("for a class of PC.", "for PlayStation 5.")
+        text += (
+            "\nextern const char *dkb_ps5_menu_text(UiTextId id);\n"
+            "const char *menu_text(UiTextId id) { return dkb_ps5_menu_text(id); }\n"
+        )
     out = stage_dir / rel
     out.parent.mkdir(parents=True, exist_ok=True)
     write_if_changed(out, text)
@@ -238,6 +283,10 @@ def collect_sources(
                 PS5_DIR / "dkb_video_ps5.c",
                 PS5_DIR / "dkb_sdl_shim.c",
                 PS5_DIR / "dkb_fg_bridge.c",
+                PS5_DIR / "dkb_splash_ps5.c",
+                PS5_DIR / "dkb_ui_text_ps5.c",
+                PS5_DIR / "dkb_binds_ps5.cpp",
+                PS5_DIR / "dkb_menu_ps5.cpp",
             ]
         )
     ps5_sources.append(PS5_DIR / "dkb_headless_stubs.c")
@@ -335,6 +384,8 @@ def build_runtime(
         write_layout=(resolved_gen_dir is None),
         write_romfs=(resolved_romfs_dir is None),
     )
+    if mode == "vulkan":
+        generate_menu_font_header(inc_dir)
 
     kit_data = json.loads(kit_json_path.read_text(encoding="utf-8"))
     place = lambda s: s.replace("{kit}", str(KIT_DIR))
@@ -373,6 +424,7 @@ def build_runtime(
         f"-I{PS5_DIR}",
         f"-I{PS5_INCLUDE_DIR}",
         f"-I{UPSTREAM_RUNTIME}",
+        f"-I{UPSTREAM_RUNTIME / 'ui'}",
         *(
             [f"-I{UPSTREAM_RUNTIME / 'third_party' / 'imgui'}"]
             if mode == "vulkan"
@@ -400,6 +452,11 @@ def build_runtime(
         cmd = [str(clang), *flags, "-MD", "-MF", str(dep), "-c", str(src), "-o", str(obj)]
         cmd_sig = "\n".join(cmd)
         tasks.append((src, label, obj, dep, sig, cmd, cmd_sig))
+
+    expected_artifacts = {p for _, _, obj, dep, sig, _, _ in tasks for p in (obj, dep, sig)}
+    for stale in obj_dir.iterdir():
+        if stale.is_file() and stale.suffix in (".o", ".d", ".sig") and stale not in expected_artifacts:
+            stale.unlink(missing_ok=True)
 
     rebuilt = 0
     failures: list[dict[str, str]] = []
@@ -531,6 +588,7 @@ const char rt_port_version[] = "0.1.0-ps5";
         f"-I{PS5_DIR}",
         f"-I{PS5_INCLUDE_DIR}",
         f"-I{UPSTREAM_RUNTIME}",
+        f"-I{UPSTREAM_RUNTIME / 'ui'}",
         f"-I{inc_dir}",
         "-c",
         str(modules_c),
