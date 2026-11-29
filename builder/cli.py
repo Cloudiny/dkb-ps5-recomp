@@ -50,6 +50,15 @@ def writable_work_root() -> Path:
         cwd = Path.cwd()
         if str(cwd).startswith("/tmp/.mount_") or not os.access(cwd, os.W_OK):
             return Path.home() / "PS5DkbBuilder-out"
+        # Avoid dumping build/ directly in $HOME when launched from a desktop file manager;
+        # prefer the repo workspace containing $APPIMAGE if present, else ~/PS5DkbBuilder-out.
+        if cwd == Path.home():
+            appimage_bin = os.environ.get("APPIMAGE", "").strip()
+            if appimage_bin:
+                for parent in Path(appimage_bin).resolve().parents:
+                    if (parent / "third_party" / "ps5-sdk").is_dir() and os.access(parent, os.W_OK):
+                        return parent
+            return Path.home() / "PS5DkbBuilder-out"
         # Avoid .../out/out/PPSA99200-vulkan if launched from inside an `out/` directory.
         if cwd.name == "out" and os.access(cwd.parent, os.W_OK):
             return cwd.parent
@@ -96,31 +105,50 @@ def _is_valid_upstream(upstream_root: Path) -> bool:
     ).is_file()
 
 
+def _appimage_search_roots() -> list[Path]:
+    """Return candidate directories near cwd or the launching $APPIMAGE binary."""
+    roots: list[Path] = []
+    cwd = Path.cwd()
+    for base in (cwd, cwd.parent, writable_work_root()):
+        if base not in roots:
+            roots.append(base)
+    appimage_bin = os.environ.get("APPIMAGE", "").strip()
+    if appimage_bin:
+        for parent in Path(appimage_bin).resolve().parents:
+            if parent not in roots:
+                roots.append(parent)
+            if len(roots) >= 10:
+                break
+    return roots
+
+
 def resolve_sdk_dir() -> Path:
-    """Resolve PS5 SDK directory via DKB_PS5_SDK_SRC, bundled path, or cwd in AppImage mode."""
+    """Resolve PS5 SDK directory via DKB_PS5_SDK_SRC, bundled path, or AppImage ancestor dirs."""
     env_sdk = os.environ.get("DKB_PS5_SDK_SRC", "").strip()
     if env_sdk:
         return Path(env_sdk).expanduser()
     if SDK_DIR.exists():
         return SDK_DIR
     if is_appimage_mode():
-        cwd_sdk = Path.cwd() / "third_party" / "ps5-sdk"
-        if cwd_sdk.exists():
-            return cwd_sdk
+        for root in _appimage_search_roots():
+            cand = root / "third_party" / "ps5-sdk"
+            if _is_valid_sdk(cand) or cand.exists():
+                return cand
     return SDK_DIR
 
 
 def resolve_upstream_root() -> Path:
-    """Resolve upstream dkb-pc-recomp via DKB_UPSTREAM_SRC, sibling path, or cwd in AppImage mode."""
+    """Resolve upstream dkb-pc-recomp via DKB_UPSTREAM_SRC, sibling path, or AppImage ancestor dirs."""
     env_upstream = os.environ.get("DKB_UPSTREAM_SRC", "").strip()
     if env_upstream:
         return Path(env_upstream).expanduser()
     if UPSTREAM_ROOT.exists():
         return UPSTREAM_ROOT
     if is_appimage_mode():
-        cwd_upstream = Path.cwd().parent / "dkb-pc-recomp"
-        if cwd_upstream.exists():
-            return cwd_upstream
+        for root in _appimage_search_roots():
+            for cand in (root / "dkb-pc-recomp", root.parent / "dkb-pc-recomp"):
+                if _is_valid_upstream(cand) or cand.exists():
+                    return cand
     return UPSTREAM_ROOT
 
 MESSAGES: dict[str, dict[str, str]] = {
@@ -364,6 +392,43 @@ def format_layout(lang: str = "en", storage_root: str = "/data") -> str:
     )
 
 
+def _run_logged(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    log_cb=None,
+) -> None:
+    """Execute *cmd* streaming combined stdout/stderr to *log_cb* (or stdout) and surface errors."""
+    tail: list[str] = []
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+    )
+    assert proc.stdout is not None
+    for raw in proc.stdout:
+        line = raw.rstrip("\r\n")
+        if line:
+            tail.append(line)
+            if len(tail) > 15:
+                tail.pop(0)
+            if log_cb is not None:
+                log_cb(line)
+            else:
+                print(line)
+    rc = proc.wait()
+    if rc != 0:
+        detail = "\n".join(tail[-10:]) if tail else f"exit status {rc}"
+        raise RuntimeError(f"{Path(cmd[1]).name if len(cmd) > 1 else cmd[0]} failed (rc={rc}):\n{detail}")
+
+
 def run_build_pipeline(
     *,
     game_dir: Path,
@@ -431,7 +496,7 @@ def run_build_pipeline(
     ]
     if jobs:
         build_cmd.extend(["--jobs", str(jobs)])
-    subprocess.run(build_cmd, cwd=sub_cwd, env=env, check=True)
+    _run_logged(build_cmd, cwd=sub_cwd, env=env, log_cb=log_cb)
 
     xlate_id_hex: str | None = None
     packed_romfs_dir = title_dir / "game" / "romfs"
@@ -451,7 +516,7 @@ def run_build_pipeline(
         ]
         if staged_exefs_dir.is_dir():
             shader_cmd.extend(["--exefs", str(staged_exefs_dir)])
-        subprocess.run(shader_cmd, cwd=sub_cwd, env=env, check=True)
+        _run_logged(shader_cmd, cwd=sub_cwd, env=env, log_cb=log_cb)
 
     for id_cand in (
         resolved_shaders_dir / "dkb_xlate.id",
@@ -482,7 +547,7 @@ def run_build_pipeline(
     ]
     if xlate_id_hex:
         ini_cmd.extend(["--xlate-id", xlate_id_hex])
-    subprocess.run(ini_cmd, cwd=sub_cwd, env=env, check=True)
+    _run_logged(ini_cmd, cwd=sub_cwd, env=env, log_cb=log_cb)
 
     generate_dkb_artwork(title_dir / "sce_sys", options=artwork_options)
     generate_ps5_home_dds(title_dir / "sce_sys", options=artwork_options)
@@ -498,7 +563,7 @@ def run_build_pipeline(
             "--layout",
             prompts_layout,
         ]
-        subprocess.run(prompts_cmd, cwd=sub_cwd, env=env, check=True)
+        _run_logged(prompts_cmd, cwd=sub_cwd, env=env, log_cb=log_cb)
 
     return title_dir / "eboot.bin"
 

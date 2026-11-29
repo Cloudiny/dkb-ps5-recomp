@@ -266,6 +266,31 @@ def test_builder_cli_appimage_mode_purity_cwd_anchoring_and_env_errors(
     out_cwd.mkdir(parents=True, exist_ok=True)
     monkeypatch.chdir(out_cwd)
     assert builder_cli.default_title_dir() == tmp_path / "out" / "PPSA99200-vulkan"
+
+    # $APPIMAGE ancestor lookup finds third_party/ps5-sdk and sibling dkb-pc-recomp from out/ or $HOME.
+    fake_ws = tmp_path / "ws"
+    fake_repo = fake_ws / "dkb-ps5-recomp"
+    fake_sdk = fake_repo / "third_party" / "ps5-sdk"
+    for rel in ("kit/kit.json", "tools/bin/clang", "tools/bin/ld.lld", "tools/bin/ps5-native-tool"):
+        p = fake_sdk / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("x", encoding="utf-8")
+    fake_up = fake_ws / "dkb-pc-recomp"
+    (fake_up / "runtime").mkdir(parents=True, exist_ok=True)
+    (fake_up / "tools").mkdir(parents=True, exist_ok=True)
+    (fake_up / "tools" / "dkb_ps_prompts.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+    fake_img = fake_repo / "out" / "PS5DkbBuilder.AppImage"
+    fake_img.parent.mkdir(parents=True, exist_ok=True)
+    fake_img.write_text("img", encoding="utf-8")
+
+    monkeypatch.setattr(builder_cli, "SDK_DIR", tmp_path / "missing-sdk")
+    monkeypatch.setattr(builder_cli, "UPSTREAM_ROOT", tmp_path / "missing-upstream")
+    monkeypatch.delenv("DKB_PS5_SDK_SRC", raising=False)
+    monkeypatch.delenv("DKB_UPSTREAM_SRC", raising=False)
+    monkeypatch.setenv("APPIMAGE", str(fake_img))
+    assert builder_cli.resolve_sdk_dir() == fake_sdk
+    assert builder_cli.resolve_upstream_root() == fake_up
+    monkeypatch.delenv("APPIMAGE", raising=False)
     monkeypatch.chdir(tmp_path)
 
     # --dry-run in AppImage mode reads staged artifacts from Path.cwd().

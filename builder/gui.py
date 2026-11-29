@@ -16,13 +16,16 @@ from builder import PROJECT_ROOT, TITLE_ID, __version__
 from builder.artwork import ArtworkOptions, generate_dkb_artwork
 from builder.bc7_dds import generate_ps5_home_dds
 from builder.cli import (
+    _run_logged,
     collect_readiness,
     default_cli_prompts_dir,
     default_shaders_dir,
     default_title_dir,
     format_check_report,
+    resolve_sdk_dir,
     resolve_upstream_root,
     run_build_pipeline,
+    writable_work_root,
 )
 from builder.ftp_deploy import (
     STORAGE_LABELS,
@@ -1268,15 +1271,19 @@ class PS5DkbBuilderWindow(QMainWindow):
         out_dir = default_cli_prompts_dir(layout)
 
         def _task(log: Callable[[str], None]) -> str:
+            upstream_root = resolve_upstream_root()
             effective = game_source
             if effective.is_file() or not (effective / "exefs").is_dir():
                 effective = resolve_game_source(
                     effective,
                     work_dir=title_dir.parent / "extracted-dumps",
-                    upstream_root=resolve_upstream_root(),
+                    upstream_root=upstream_root,
                     keys_path=keys_path,
                     log_cb=log,
                 )
+            env = os.environ.copy()
+            env["DKB_PS5_SDK_SRC"] = str(resolve_sdk_dir())
+            env["DKB_UPSTREAM_SRC"] = str(upstream_root)
             cmd = [
                 sys.executable,
                 str(PROJECT_ROOT / "scripts" / "gen_ps_prompts.py"),
@@ -1287,9 +1294,7 @@ class PS5DkbBuilderWindow(QMainWindow):
                 "--layout",
                 layout,
             ]
-            proc = subprocess.run(cmd, cwd=PROJECT_ROOT, capture_output=True, text=True, check=True)
-            if proc.stdout.strip():
-                log(proc.stdout.strip())
+            _run_logged(cmd, cwd=writable_work_root(), env=env, log_cb=log)
             return str(out_dir)
 
         self._start_worker(_task)
