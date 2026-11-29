@@ -41,27 +41,34 @@ def is_appimage_mode() -> bool:
     return bool(os.environ.get("DKB_APPIMAGE_ROOT", "").strip())
 
 
-def default_title_dir() -> Path:
-    """Return mutable default PPSA99200 output directory (writable path in AppImage mode)."""
+def writable_work_root() -> Path:
+    """Return a guaranteed writable workspace root (outside read-only SquashFS in AppImage mode)."""
     if is_appimage_mode():
         cwd = Path.cwd()
         if str(cwd).startswith("/tmp/.mount_") or not os.access(cwd, os.W_OK):
-            return Path.home() / "PS5DkbBuilder-out" / f"{TITLE_ID}-vulkan"
-        return cwd / "out" / f"{TITLE_ID}-vulkan"
+            return Path.home() / "PS5DkbBuilder-out"
+        return cwd
+    return PROJECT_ROOT
+
+
+def default_title_dir() -> Path:
+    """Return mutable default PPSA99200 output directory (writable path in AppImage mode)."""
+    if is_appimage_mode():
+        return writable_work_root() / "out" / f"{TITLE_ID}-vulkan"
     return DEFAULT_TITLE_DIR
 
 
 def default_cli_prompts_dir(layout: str = "western") -> Path:
-    """Return mutable default PlayStation prompt overlay directory (cwd in AppImage mode)."""
+    """Return mutable default PlayStation prompt overlay directory (writable path in AppImage mode)."""
     if is_appimage_mode():
-        return Path.cwd() / "build" / prompts_dir_name_for_layout(layout)
+        return writable_work_root() / "build" / prompts_dir_name_for_layout(layout)
     return default_prompts_dir(layout)
 
 
 def default_shaders_dir() -> Path:
-    """Return mutable default PS5 shader cache directory (cwd in AppImage mode)."""
+    """Return mutable default PS5 shader cache directory (writable path in AppImage mode)."""
     if is_appimage_mode():
-        return Path.cwd() / "build" / "shader-cache"
+        return writable_work_root() / "build" / "shader-cache"
     return DEFAULT_SHADER_CACHE_DIR
 
 
@@ -379,7 +386,8 @@ def run_build_pipeline(
         prompts_dir if prompts_dir is not None else default_cli_prompts_dir(prompts_layout)
     )
     resolved_shaders_dir = shaders_dir if shaders_dir is not None else default_shaders_dir()
-    sub_cwd = Path.cwd() if is_appimage_mode() else PROJECT_ROOT
+    sub_cwd = writable_work_root()
+    sub_cwd.mkdir(parents=True, exist_ok=True)
     upstream_root = resolve_upstream_root()
     env = os.environ.copy()
     env["DKB_PS5_SDK_SRC"] = str(resolve_sdk_dir())
@@ -415,6 +423,7 @@ def run_build_pipeline(
 
     xlate_id_hex: str | None = None
     packed_romfs_dir = title_dir / "game" / "romfs"
+    staged_exefs_dir = title_dir / "game" / "exefs"
     if include_shaders and (packed_romfs_dir / "romfs.bin").is_file() and (packed_romfs_dir / "index.json").is_file():
         xlate_dir = XLATE_BIN.parent if XLATE_BIN.is_file() else (sub_cwd / "build" / "xlate")
         _log(f"Preparing offline PS5 shader cache in {resolved_shaders_dir}...")
@@ -428,6 +437,8 @@ def run_build_pipeline(
             "--out-dir",
             str(resolved_shaders_dir),
         ]
+        if staged_exefs_dir.is_dir():
+            shader_cmd.extend(["--exefs", str(staged_exefs_dir)])
         subprocess.run(shader_cmd, cwd=sub_cwd, env=env, check=True)
 
     for id_cand in (

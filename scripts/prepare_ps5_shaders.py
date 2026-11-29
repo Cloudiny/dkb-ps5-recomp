@@ -492,15 +492,12 @@ def build_ps5_shader_prep_tool(
     xlate_dir: Path | None = None,
     upstream_root: Path | None = None,
     *,
+    work_dir: Path | None = None,
     force: bool = False,
 ) -> Path:
-    """Compile host native Linux ``dkb_ps5_shader_prep`` locked to *caps*."""
+    """Compile (or reuse pre-bundled) host native Linux ``dkb_ps5_shader_prep`` locked to *caps*."""
     resolved_xlate_dir = (xlate_dir if xlate_dir is not None else DEFAULT_XLATE_DIR).resolve()
-    resolved_upstream = (upstream_root if upstream_root is not None else _resolve_upstream_root()).resolve()
-    up_runtime = resolved_upstream / "runtime"
-    egl_dir = up_runtime / "third_party" / "eglantine"
-    if not (up_runtime / "gfx_shader.c").is_file() or not egl_dir.is_dir():
-        raise FileNotFoundError(f"Missing upstream runtime/eglantine under {resolved_upstream}")
+    bundled_bin = resolved_xlate_dir / "dkb_ps5_shader_prep"
 
     vk_caps = caps["vk_caps"] if "vk_caps" in caps else caps
     vs_sg, fs_sg, cs_sg, gs_sg = (int(x) for x in vk_caps["subgroup"])
@@ -515,9 +512,33 @@ def build_ps5_shader_prep_tool(
         .replace("__GATHER_BITS__", str(int(vk_caps["gather_bits"])))
     )
 
-    resolved_xlate_dir.mkdir(parents=True, exist_ok=True)
-    out_bin = resolved_xlate_dir / "dkb_ps5_shader_prep"
-    stub_c = resolved_xlate_dir / "ps5_shader_prep_main.c"
+    # In AppImage mode, resolved_xlate_dir lives inside a read-only SquashFS mount.
+    # Reuse a pre-bundled executable dkb_ps5_shader_prep immediately when available.
+    xlate_writable = resolved_xlate_dir.is_dir() and os.access(resolved_xlate_dir, os.W_OK)
+    if not force and bundled_bin.is_file() and os.access(bundled_bin, os.X_OK):
+        stub_in_xlate = resolved_xlate_dir / "ps5_shader_prep_main.c"
+        if not xlate_writable or (
+            stub_in_xlate.is_file() and stub_in_xlate.read_text(encoding="utf-8") == src_text
+        ):
+            return bundled_bin
+
+    # Choose a guaranteed writable build directory for compiling dkb_ps5_shader_prep.
+    if work_dir is not None:
+        build_dir = work_dir.resolve()
+    elif xlate_writable or (not resolved_xlate_dir.exists() and os.access(resolved_xlate_dir.parent, os.W_OK)):
+        build_dir = resolved_xlate_dir
+    else:
+        build_dir = Path.home() / "PS5DkbBuilder-out" / "build" / "xlate-prep"
+
+    resolved_upstream = (upstream_root if upstream_root is not None else _resolve_upstream_root()).resolve()
+    up_runtime = resolved_upstream / "runtime"
+    egl_dir = up_runtime / "third_party" / "eglantine"
+    if not (up_runtime / "gfx_shader.c").is_file() or not egl_dir.is_dir():
+        raise FileNotFoundError(f"Missing upstream runtime/eglantine under {resolved_upstream}")
+
+    build_dir.mkdir(parents=True, exist_ok=True)
+    out_bin = build_dir / "dkb_ps5_shader_prep"
+    stub_c = build_dir / "ps5_shader_prep_main.c"
     if (
         not force
         and out_bin.is_file()
@@ -533,7 +554,7 @@ def build_ps5_shader_prep_tool(
         raise FileNotFoundError("Host C/C++ compiler (clang/clang++ or gcc/g++) is required to build dkb_ps5_shader_prep")
 
     stub_c.write_text(src_text, encoding="utf-8", newline="\n")
-    obj_dir = resolved_xlate_dir / "prep_obj"
+    obj_dir = build_dir / "prep_obj"
     obj_dir.mkdir(parents=True, exist_ok=True)
 
     c_srcs = [
@@ -568,11 +589,93 @@ def build_ps5_shader_prep_tool(
     return out_bin
 
 
+def _augment_seed_nvn2_with_exefs_and_sead(
+    seed_bin: Path,
+    romfs_dir: Path,
+    exefs_dir: Path | None,
+    upstream_root: Path,
+    log_cb: Callable[[str], None],
+) -> int:
+    """Append embedded ExeFS NSO0 shaders and bare sead primitive_drawer NVN2 stages into *seed_bin*."""
+    import collections
+
+    tools_dir = str(upstream_root / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    census = _import_upstream("dkb_shader_census")
+    sc = _import_upstream("shader_census")
+    romfs_idx = _import_upstream("romfs_index")
+
+    extra: dict[bytes, tuple[str, bytes, bytes, str]] = {}
+    errs: collections.Counter[str] = collections.Counter()
+
+    # 1. Scan decompressed ExeFS NSO0 modules (main, sdk) for embedded BNSH/NDSR shaders.
+    if exefs_dir is not None and exefs_dir.is_dir():
+        for mod_name in ("main", "sdk"):
+            mod_path = exefs_dir / mod_name
+            if not mod_path.is_file():
+                continue
+            try:
+                blob = sc.nso_image(mod_path)
+                census.walk(blob, f"exefs/{mod_name}", extra, errs)
+            except Exception as exc:
+                log_cb(f"[shaders] note: skipping exefs/{mod_name} scan ({exc})")
+
+    # 2. Extract bare sead primitive_drawer_nvn2_shader.bin (2 stages: VS + FS) from packed romfs.bin.
+    index_json = romfs_dir / "index.json"
+    if index_json.is_file():
+        try:
+            index = json.loads(index_json.read_text(encoding="utf-8"))
+            for row in index.get("files", []):
+                if row.get("path") == "Lib/sead/primitive_renderer/primitive_drawer_nvn2_shader.bin":
+                    with romfs_idx.open_image(romfs_dir, index) as stream:
+                        stream.seek(row["offset"])
+                        raw = stream.read(row["size"])
+                    if len(raw) >= 16:
+                        vs_ctl, fs_ctl, vs_code, fs_code = struct.unpack_from("<4I", raw, 0)
+                        for st_name, ctl_off, code_off in (("vs", vs_ctl, vs_code), ("ps", fs_ctl, fs_code)):
+                            if ctl_off + 0x48 <= len(raw) and raw[ctl_off : ctl_off + 8] == census.CONTROL_MAGIC:
+                                ctl_sz, code_len = census.stage_sizes(raw[ctl_off : ctl_off + 0xD8])
+                                if ctl_off + ctl_sz <= len(raw) and code_off + code_len <= len(raw):
+                                    ctl = raw[ctl_off : ctl_off + ctl_sz]
+                                    code = raw[code_off : code_off + code_len]
+                                    extra.setdefault(
+                                        hashlib.md5(ctl + code).digest(),
+                                        (st_name, ctl, code, "sead/primitive_drawer"),
+                                    )
+                    break
+        except Exception as exc:
+            log_cb(f"[shaders] note: skipping sead primitive_drawer scan ({exc})")
+
+    if not extra:
+        return 0
+
+    existing = bytearray(seed_bin.read_bytes())
+    if len(existing) < 12 or existing[:8] != b"DKBN2SD1":
+        return 0
+    old_count = struct.unpack_from("<I", existing, 8)[0]
+    pad4 = lambda b: b + bytes(-len(b) % 4)
+    added = 0
+    for key in sorted(extra):
+        st_name, ctl, code, _ = extra[key]
+        st_id = census.STAGE_IDS.get(st_name)
+        if st_id is None:
+            continue
+        existing += struct.pack("<III", st_id, len(ctl), len(code)) + pad4(ctl) + pad4(code)
+        added += 1
+    if added:
+        struct.pack_into("<I", existing, 8, old_count + added)
+        seed_bin.write_bytes(existing)
+        log_cb(f"[shaders] Augmented seed-nvn2.bin with +{added} ExeFS/sead stages (total={old_count + added})")
+    return added
+
+
 def prepare_offline_ps5_shader_cache(
     romfs_dir: Path,
     out_dir: Path = DEFAULT_SHADER_CACHE_DIR,
     caps: dict[str, Any] | None = None,
     *,
+    exefs_dir: Path | None = None,
     xlate_dir: Path | None = None,
     upstream_root: Path | None = None,
     threads: int | None = None,
@@ -595,8 +698,11 @@ def prepare_offline_ps5_shader_cache(
 
     xlate_exe = resolve_xlate_binary(resolved_xlate_dir)
     if not xlate_exe.is_file():
-        _log(f"[shaders] Building host dkb_xlate into {resolved_xlate_dir}...")
-        rc = run_build_xlate(resolved_xlate_dir)
+        writable_xlate = target_dir.parent / "xlate"
+        _log(f"[shaders] Building host dkb_xlate into {writable_xlate}...")
+        rc = run_build_xlate(writable_xlate)
+        xlate_exe = resolve_xlate_binary(writable_xlate)
+        resolved_xlate_dir = writable_xlate
         if rc != 0 or not xlate_exe.is_file():
             raise RuntimeError(f"Failed to build host dkb_xlate (rc={rc})")
 
@@ -654,12 +760,20 @@ def prepare_offline_ps5_shader_cache(
             env=census_env,
             check=True,
         )
+        _augment_seed_nvn2_with_exefs_and_sead(
+            seed_bin=seed_bin,
+            romfs_dir=resolved_romfs,
+            exefs_dir=exefs_dir,
+            upstream_root=resolved_upstream,
+            log_cb=_log,
+        )
 
-    _log("[shaders] Building host PS5 shader pre-translator (locked to docs/ps5_vk_caps.json)...")
+    _log("[shaders] Preparing host PS5 shader pre-translator (locked to docs/ps5_vk_caps.json)...")
     prep_bin = build_ps5_shader_prep_tool(
         caps=resolved_caps,
         xlate_dir=resolved_xlate_dir,
         upstream_root=resolved_upstream,
+        work_dir=target_dir.parent / "xlate-prep",
         force=force,
     )
 
@@ -880,6 +994,7 @@ def main(argv: list[str] | None = None) -> int:
                 romfs_dir=args.prepare_ps5_romfs,
                 out_dir=cache_out,
                 caps=caps,
+                exefs_dir=args.exefs,
                 xlate_dir=xlate_dir,
                 force=args.force,
             )
