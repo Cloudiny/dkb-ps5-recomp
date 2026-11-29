@@ -41,6 +41,10 @@ _Static_assert(sizeof(wchar_t) == 2, "PS5 x86_64-sie-ps5 ABI requires 16-bit wch
 #define DKB_PS5_KLOG_PATH "/data/dkb-ps5/logs/dkb_ps5.log"
 #define DKB_PS5_TMP_DIR "/data/dkb-ps5/tmp"
 
+/* Resolve the active PS5 data root at runtime (/app0/dkb_data_root.txt marker,
+ * DKB_PS5_DATA_ROOT env, or storage probe across /mnt/ext1, /mnt/ext0, /mnt/usb0, /data). */
+const char *dkb_ps5_data_root(void);
+
 typedef struct DkbPs5Arena {
     uint64_t dmem_total_bytes;
     uint64_t dmem_free_bytes;

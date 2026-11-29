@@ -28,7 +28,7 @@ static const char *const kPs5TextEn[UI_TEXT_COUNT] = {
     [UI_MENU_IS_DEFAULT] = "default",
     [UI_MENU_AFTER_RESTART] = "Takes effect after restarting the game.",
     [UI_MENU_SET_BY_ENV] = "Locked by system configuration.",
-    [UI_MENU_SAVE_FAILED] = "Could not save /data/dkb-ps5/dkb.ini",
+    [UI_MENU_SAVE_FAILED] = "Could not save dkb.ini to PS5 storage",
     [UI_MENU_VERSION] = "PS5 %s · Game %s",
 
     [UI_MENU_RESOLUTION_GROUP] = "Video & Output",
@@ -246,7 +246,7 @@ static const char *const kPs5TextEs[UI_TEXT_COUNT] = {
     [UI_MENU_IS_DEFAULT] = "predeterminado",
     [UI_MENU_AFTER_RESTART] = "Se aplica al reiniciar el juego.",
     [UI_MENU_SET_BY_ENV] = "Fijado por la configuración del sistema.",
-    [UI_MENU_SAVE_FAILED] = "No se pudo guardar /data/dkb-ps5/dkb.ini",
+    [UI_MENU_SAVE_FAILED] = "No se pudo guardar dkb.ini en el almacenamiento de PS5",
     [UI_MENU_VERSION] = "PS5 %s · Juego %s",
 
     [UI_MENU_RESOLUTION_GROUP] = "Video y Resolución",

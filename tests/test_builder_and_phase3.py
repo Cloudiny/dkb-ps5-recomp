@@ -259,10 +259,15 @@ def test_ftp_deploy_confinement_save_protection_incremental_and_param_last(tmp_p
         is_protected_save_path,
     )
 
-    assert ALLOWED_REMOTE_PREFIXES == ("/data/homebrew/PPSA99200", "/data/dkb-ps5")
+    assert "/data/homebrew/PPSA99200" in ALLOWED_REMOTE_PREFIXES
+    assert "/data/dkb-ps5" in ALLOWED_REMOTE_PREFIXES
+    assert "/mnt/ext1/homebrew/PPSA99200" in ALLOWED_REMOTE_PREFIXES
+    assert "/mnt/ext1/dkb-ps5" in ALLOWED_REMOTE_PREFIXES
     assert is_protected_save_path("/data/dkb-ps5/saves") is True
     assert is_protected_save_path("/data/dkb-ps5/saves/slot0.bin") is True
+    assert is_protected_save_path("/mnt/ext1/dkb-ps5/saves/slot0.bin") is True
     assert is_protected_save_path("/data/dkb-ps5/logs/dkb.log") is False
+    assert is_protected_save_path("/mnt/ext1/dkb-ps5/logs/dkb.log") is False
 
     for bad in (
         "/data/homebrew/PPSA99200/../other/eboot.bin",
@@ -405,6 +410,36 @@ def test_ftp_deploy_confinement_save_protection_incremental_and_param_last(tmp_p
     assert "/data/dkb-ps5/romfs-patches-ps-nintendo/Font/Font.Nin_Ounce_NVN2.bfarc.zs" in res_nint.uploaded
     assert "/data/dkb-ps5/romfs-patches-ps-nintendo/manifest.tsv" in res_nint.uploaded
 
+    # Verify M.2 NVMe (/mnt/ext1) deployment: storage marker + save protection + rewritten dkb.ini paths.
+    fake.dirs.add("/mnt")
+    fake.dirs.add("/mnt/ext1")
+    fake.dirs.add("/mnt/ext1/dkb-ps5")
+    fake.dirs.add("/mnt/ext1/dkb-ps5/saves")
+    fake.files["/mnt/ext1/dkb-ps5/saves/slot0.bin"] = b"KEEP_M2_SAVE"
+    res_m2 = deploy_full_title(
+        host="192.168.1.50",
+        port=2121,
+        title_dir=staged["title_dir"],
+        storage_root="/mnt/ext1",
+        prompts_dir=staged["prompts_dir"],
+        shader_cache_dir=staged["shader_dir"],
+        include_shaders=True,
+        include_prompts=True,
+        force=False,
+        dry_run=False,
+        ftp_factory=lambda: fake,
+    )
+    assert "/mnt/ext1/homebrew/PPSA99200/eboot.bin" in res_m2.uploaded
+    assert "/mnt/ext1/homebrew/PPSA99200/dkb_data_root.txt" in res_m2.uploaded
+    assert fake.files["/mnt/ext1/homebrew/PPSA99200/dkb_data_root.txt"] == b"/mnt/ext1/dkb-ps5\n"
+    assert "/mnt/ext1/dkb-ps5/dkb.ini" in res_m2.uploaded
+    assert "/mnt/ext1/dkb-ps5/shader-cache/shader-cache.pack" in res_m2.uploaded
+    assert res_m2.uploaded[-1] == "/mnt/ext1/homebrew/PPSA99200/sce_sys/param.json"
+    assert fake.files["/mnt/ext1/dkb-ps5/saves/slot0.bin"] == b"KEEP_M2_SAVE"
+    with DkbFullFtpDeployer("192.168.1.50", ftp_factory=lambda: fake) as deployer:
+        with pytest.raises((ValueError, PermissionError)):
+            deployer.delete_quiet("/mnt/ext1/dkb-ps5/saves/slot0.bin")
+
     # Third deploy (force=True): re-uploads all files, param.json strictly LAST.
     res3 = deploy_full_title(
         host="192.168.1.50",
@@ -454,6 +489,12 @@ def test_gui_imports_gracefully_without_pyqt6_and_constructs_offscreen(
     en_title = win.windowTitle()
     assert win.cmb_prompts_layout.currentData() == "western"
     assert win.cmb_fg.currentData() == "off"
+    assert win.cmb_storage.currentData() == "/data"
+    idx_m2 = win.cmb_storage.findData("/mnt/ext1")
+    assert idx_m2 >= 0
+    win.cmb_storage.setCurrentIndex(idx_m2)
+    assert win._current_storage_root() == "/mnt/ext1"
+    assert "/mnt/ext1/dkb-ps5/saves/" in win.grp_ftp.title()
     assert not hasattr(win, "chk_shaders")
     assert not hasattr(win, "chk_prompts")
     assert not hasattr(win, "chk_game")
@@ -464,11 +505,18 @@ def test_gui_imports_gracefully_without_pyqt6_and_constructs_offscreen(
     for btn in (win.btn_check, win.btn_build, win.btn_prompts, win.btn_deploy):
         assert not btn.icon().isNull()
 
+    # Connect dialog renders cleanly and exposes PS5 storage picker
+    dlg = gui_mod._ConnectPs5Dialog(win, lang="es", initial_host="10.0.0.195", initial_port=2121)
+    assert "PS5" in dlg.windowTitle()
+    dlg.close()
+
     win.set_language("es")
     es_title = win.windowTitle()
     assert es_title != en_title or "Constructor" in es_title or "PPSA99200" in es_title
     assert win.cmb_prompts_layout.currentData() == "western"
     assert "Estándar PS5" in win.cmb_prompts_layout.currentText()
+    assert win._current_storage_root() == "/mnt/ext1"
+    assert "/mnt/ext1/dkb-ps5/saves/" in win.grp_ftp.title()
     win.close()
     app.processEvents()
 

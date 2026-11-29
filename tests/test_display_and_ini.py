@@ -286,6 +286,14 @@ def test_gen_ps5_dkb_ini_falls_back_to_mirror_when_shadow_on_nonzero() -> None:
     assert kv["MEMORY"] == "mirror"
     assert kv["MIRROR_BUDGET"] == "1536"
 
+    ini_m2 = gen_ini.generate_dkb_ini(
+        caps=caps, res="2560x1440", hz=120, frame_gen="fsr3", storage_root="/mnt/ext1"
+    )
+    kv_m2 = _assert_valid_cfg_ini(ini_m2)
+    assert kv_m2["SHADER_CACHE"] == "/mnt/ext1/dkb-ps5/shader-cache"
+    assert kv_m2["PIPELINE_CACHE"] == "/mnt/ext1/dkb-ps5/pipeline-cache.bin"
+    assert kv_m2["ROMFS_MODS"] == "/mnt/ext1/dkb-ps5/mods"
+
 
 def test_gen_ps5_dkb_ini_cli_writes_file(tmp_path: Path) -> None:
     out_ini = tmp_path / "dkb.ini"

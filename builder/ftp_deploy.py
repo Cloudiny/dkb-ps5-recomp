@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ftplib
 import posixpath
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,39 +23,127 @@ DEFAULT_PROMPTS_DIR = PROJECT_ROOT / "build" / PROMPTS_DIR_NAMES["western"]
 DEFAULT_PROMPTS_NINTENDO_DIR = PROJECT_ROOT / "build" / PROMPTS_DIR_NAMES["nintendo"]
 DEFAULT_SHADER_CACHE_DIR = PROJECT_ROOT / "build" / "shader-cache"
 
+SUPPORTED_STORAGE_ROOTS: tuple[str, ...] = (
+    "/data",
+    "/mnt/ext1",
+    "/mnt/ext0",
+    "/mnt/usb0",
+)
+
+STORAGE_LABELS: dict[str, tuple[str, str]] = {
+    "/data": ("SSD Interno (/data)", "Internal SSD (/data)"),
+    "/mnt/ext1": (
+        "SSD M.2 NVMe (/mnt/ext1) — sobrevive formateo PS5",
+        "M.2 NVMe SSD (/mnt/ext1) — survives PS5 format",
+    ),
+    "/mnt/ext0": (
+        "Almacenamiento USB Extendido (/mnt/ext0)",
+        "Extended USB Storage (/mnt/ext0)",
+    ),
+    "/mnt/usb0": ("Unidad USB (/mnt/usb0)", "USB Drive (/mnt/usb0)"),
+}
+
 ALWAYS_UPLOAD_NAMES: frozenset[str] = frozenset(
     {
         "dkb_xlate.id",
         "dkb.ini",
+        "dkb_data_root.txt",
         "param.json",
         "manifest.tsv",
     }
 )
 SIZE_SKIP_MIN_BYTES = 65536  # 64 KiB
 
-ALLOWED_REMOTE_PREFIXES: tuple[str, ...] = (
-    REMOTE_TITLE_ROOT,
-    REMOTE_DATA_ROOT,
+
+def normalize_storage_root(storage_root: str | None) -> str:
+    """Normalize and validate a PS5 storage root (`/data`, `/mnt/ext1`, `/mnt/ext0`, `/mnt/usb0`)."""
+    norm = "/" + (storage_root or "/data").strip().strip("/")
+    if norm not in SUPPORTED_STORAGE_ROOTS:
+        raise ValueError(
+            f"Unsupported PS5 storage root: {storage_root!r}. "
+            f"Choose one of: {', '.join(SUPPORTED_STORAGE_ROOTS)}"
+        )
+    return norm
+
+
+def storage_paths(storage_root: str | None = "/data") -> tuple[str, str]:
+    """Return ``(remote_title_dir, remote_data_dir)`` for the chosen PS5 storage root."""
+    root = normalize_storage_root(storage_root)
+    return f"{root}/homebrew/{TITLE_ID}", f"{root}/dkb-ps5"
+
+
+def planned_dirs_for_storage(storage_root: str | None = "/data") -> tuple[str, ...]:
+    """Return all target PS5 directories to create/ensure for *storage_root*."""
+    title_root, data_root = storage_paths(storage_root)
+    return (
+        data_root,
+        f"{data_root}/logs",
+        f"{data_root}/mesa-cache",
+        f"{data_root}/shader-cache",
+        f"{data_root}/romfs-patches-ps",
+        f"{data_root}/romfs-patches-ps-nintendo",
+        f"{data_root}/mods",
+        f"{data_root}/game",
+        f"{data_root}/game/exefs",
+        f"{data_root}/game/romfs",
+        f"{data_root}/aoc-0",
+        f"{data_root}/saves",
+        title_root,
+        f"{title_root}/sce_module",
+        f"{title_root}/sce_sys",
+    )
+
+
+ALLOWED_REMOTE_PREFIXES: tuple[str, ...] = tuple(
+    prefix
+    for root in SUPPORTED_STORAGE_ROOTS
+    for prefix in storage_paths(root)
 )
 
 PROTECTED_SAVE_PREFIX = f"{REMOTE_DATA_ROOT}/saves"
-
-PLANNED_REMOTE_DIRS: tuple[str, ...] = (
-    REMOTE_DATA_ROOT,
-    f"{REMOTE_DATA_ROOT}/logs",
-    f"{REMOTE_DATA_ROOT}/mesa-cache",
-    f"{REMOTE_DATA_ROOT}/shader-cache",
-    f"{REMOTE_DATA_ROOT}/romfs-patches-ps",
-    f"{REMOTE_DATA_ROOT}/romfs-patches-ps-nintendo",
-    f"{REMOTE_DATA_ROOT}/game",
-    f"{REMOTE_DATA_ROOT}/game/exefs",
-    f"{REMOTE_DATA_ROOT}/game/romfs",
-    f"{REMOTE_DATA_ROOT}/aoc-0",
-    PROTECTED_SAVE_PREFIX,
-    REMOTE_TITLE_ROOT,
-    f"{REMOTE_TITLE_ROOT}/sce_module",
-    f"{REMOTE_TITLE_ROOT}/sce_sys",
+PROTECTED_SAVE_PREFIXES: tuple[str, ...] = tuple(
+    f"{storage_paths(root)[1]}/saves" for root in SUPPORTED_STORAGE_ROOTS
 )
+
+PLANNED_REMOTE_DIRS: tuple[str, ...] = planned_dirs_for_storage("/data")
+
+
+def discover_ps5_storages(
+    host: str,
+    port: int = 2121,
+    timeout: float = 6.0,
+    ftp_factory: Callable[[], Any] | None = None,
+) -> list[tuple[str, str, str]]:
+    """Probe the PS5 over passive FTP and return available ``(root, label_es, label_en)`` drives."""
+    ftp = ftp_factory() if ftp_factory is not None else ftplib.FTP()
+    ftp.connect(host.strip(), port, timeout=timeout)
+    ftp.login()
+    ftp.set_pasv(True)
+    found: list[tuple[str, str, str]] = [("/data", *STORAGE_LABELS["/data"])]
+    try:
+        for root in ("/mnt/ext1", "/mnt/ext0", "/mnt/usb0"):
+            lines: list[str] = []
+            try:
+                ftp.retrlines(f"LIST {root}", lines.append)
+            except Exception:
+                continue
+            entries = [
+                cols[8].strip()
+                for line in lines
+                for cols in (line.split(None, 8),)
+                if len(cols) >= 9 and cols[8].strip() not in (".", "..")
+            ]
+            if entries:
+                found.append((root, *STORAGE_LABELS[root]))
+    finally:
+        try:
+            ftp.quit()
+        except Exception:
+            try:
+                ftp.close()
+            except Exception:
+                pass
+    return found
 
 
 def prompts_dir_name_for_layout(layout: str = "western") -> str:
@@ -129,9 +218,12 @@ def assert_safe_remote(remote_path: str) -> str:
 
 
 def is_protected_save_path(remote_path: str) -> bool:
-    """Return True if *remote_path* targets ``/data/dkb-ps5/saves`` or anything inside it."""
+    """Return True if *remote_path* targets ``<storage>/dkb-ps5/saves`` or anything inside it."""
     norm = assert_safe_remote(remote_path)
-    return norm == PROTECTED_SAVE_PREFIX or norm.startswith(PROTECTED_SAVE_PREFIX + "/")
+    return any(
+        norm == save_prefix or norm.startswith(save_prefix + "/")
+        for save_prefix in PROTECTED_SAVE_PREFIXES
+    )
 
 
 def _assert_writable_remote(remote_path: str) -> str:
@@ -195,14 +287,25 @@ class DkbFullFtpDeployer:
         return self._ftp
 
     def mkdir_p(self, remote_dir: str) -> None:
-        """Create *remote_dir* starting from its allowed prefix without touching parent dirs."""
+        """Create *remote_dir* starting from its allowed prefix without touching protected paths."""
         norm = assert_safe_remote(remote_dir)
-        if norm.startswith(PROTECTED_SAVE_PREFIX + "/"):
+        if any(norm.startswith(save_prefix + "/") for save_prefix in PROTECTED_SAVE_PREFIXES):
             raise ProtectedSavePathError(
                 f"Refusing to create subdirectories inside protected save path: {norm!r}"
             )
         prefix = _matching_prefix(norm)
         ftp = self._require_ftp()
+
+        # Ensure <storage_root>/homebrew exists when creating <storage_root>/homebrew/PPSA99200 on M.2/USB drives.
+        if prefix.endswith(f"/homebrew/{TITLE_ID}"):
+            homebrew_parent = prefix.rsplit("/", 1)[0]
+            try:
+                ftp.cwd(homebrew_parent)
+            except ftplib.error_perm:
+                try:
+                    ftp.mkd(homebrew_parent)
+                except ftplib.error_perm:
+                    pass
 
         targets = [prefix]
         rel = norm[len(prefix) :].strip("/")
@@ -224,7 +327,7 @@ class DkbFullFtpDeployer:
 
     def chmod_777(self, remote_path: str) -> None:
         safe = assert_safe_remote(remote_path)
-        if safe.startswith(PROTECTED_SAVE_PREFIX + "/"):
+        if any(safe.startswith(save_prefix + "/") for save_prefix in PROTECTED_SAVE_PREFIXES):
             raise ProtectedSavePathError(
                 f"Refusing to chmod inside protected save directory: {safe!r}"
             )
@@ -318,6 +421,8 @@ def _collect_tree_uploads(
 def _build_full_upload_plan(
     title_dir: Path,
     *,
+    storage_root: str = "/data",
+    stage_dir: Path | None = None,
     dkb_ini: Path | None = None,
     prompts_dir: Path | None = None,
     prompts_layout: str = "western",
@@ -328,6 +433,7 @@ def _build_full_upload_plan(
     include_game: bool = True,
 ) -> tuple[list[str], list[tuple[Path, str]]]:
     """Build directory creation list and ordered upload plan with ``param.json`` strictly LAST."""
+    title_root, data_root = storage_paths(storage_root)
     eboot = title_dir / "eboot.bin"
     libc_prx = title_dir / "sce_module" / "libc.prx"
     param_json = title_dir / "sce_sys" / "param.json"
@@ -336,11 +442,19 @@ def _build_full_upload_plan(
         if not required.is_file():
             raise FileNotFoundError(f"Missing required deployment artifact: {required}")
 
-    dirs: list[str] = [assert_safe_remote(d) for d in PLANNED_REMOTE_DIRS]
+    dirs: list[str] = [assert_safe_remote(d) for d in planned_dirs_for_storage(storage_root)]
     plan: list[tuple[Path, str]] = [
-        (eboot, _assert_writable_remote(f"{REMOTE_TITLE_ROOT}/eboot.bin")),
-        (libc_prx, _assert_writable_remote(f"{REMOTE_TITLE_ROOT}/sce_module/libc.prx")),
+        (eboot, _assert_writable_remote(f"{title_root}/eboot.bin")),
+        (libc_prx, _assert_writable_remote(f"{title_root}/sce_module/libc.prx")),
     ]
+
+    # Write storage marker beside eboot.bin so runtime resolves the chosen drive on boot (/app0/dkb_data_root.txt).
+    marker_root = stage_dir if stage_dir is not None else title_dir
+    marker_file = marker_root / "dkb_data_root.txt"
+    if stage_dir is not None:
+        marker_root.mkdir(parents=True, exist_ok=True)
+        marker_file.write_text(f"{data_root}\n", encoding="utf-8", newline="\n")
+    plan.append((marker_file, _assert_writable_remote(f"{title_root}/dkb_data_root.txt")))
 
     # PS5 shadowmount / ShellUI displays full-screen 4K covers reliably ONLY when sce_sys/
     # has the exact 4-file layout (icon0.png, pic0.dds, pic1.dds, param.json) without PNG clashes.
@@ -355,28 +469,36 @@ def _build_full_upload_plan(
     for art_name in art_names:
         art_path = title_dir / "sce_sys" / art_name
         if art_path.is_file():
-            plan.append((art_path, _assert_writable_remote(f"{REMOTE_TITLE_ROOT}/sce_sys/{art_name}")))
+            plan.append((art_path, _assert_writable_remote(f"{title_root}/sce_sys/{art_name}")))
 
     ini_path = Path(dkb_ini) if dkb_ini is not None else (title_dir / "dkb.ini")
     if ini_path.is_file():
-        plan.append((ini_path, _assert_writable_remote(f"{REMOTE_DATA_ROOT}/dkb.ini")))
+        upload_ini = ini_path
+        if normalize_storage_root(storage_root) != "/data" and stage_dir is not None:
+            raw_ini = ini_path.read_text(encoding="utf-8")
+            rewritten = raw_ini.replace("/data/dkb-ps5/", f"{data_root}/").replace(
+                "/data/dkb-ps5", data_root
+            )
+            upload_ini = stage_dir / "dkb.ini"
+            upload_ini.write_text(rewritten, encoding="utf-8", newline="\n")
+        plan.append((upload_ini, _assert_writable_remote(f"{data_root}/dkb.ini")))
 
     romfs_idx = title_dir / "romfs-index.bin"
     if not romfs_idx.is_file():
         romfs_idx = PROJECT_ROOT / "build" / "dkb458752" / "romfs-index.bin"
     if romfs_idx.is_file():
-        plan.append((romfs_idx, _assert_writable_remote(f"{REMOTE_DATA_ROOT}/romfs-index.bin")))
+        plan.append((romfs_idx, _assert_writable_remote(f"{data_root}/romfs-index.bin")))
 
     aoc_idx = title_dir / "aoc-0" / "aoc-index.bin"
     if not aoc_idx.is_file():
         aoc_idx = PROJECT_ROOT / "build" / "dkb458752" / "aoc-0" / "aoc-index.bin"
     if aoc_idx.is_file():
-        plan.append((aoc_idx, _assert_writable_remote(f"{REMOTE_DATA_ROOT}/aoc-0/aoc-index.bin")))
+        plan.append((aoc_idx, _assert_writable_remote(f"{data_root}/aoc-0/aoc-index.bin")))
 
     if include_game:
         aoc_romfs_bin = title_dir / "aoc-0" / "romfs.bin"
         if aoc_romfs_bin.is_file():
-            plan.append((aoc_romfs_bin, _assert_writable_remote(f"{REMOTE_DATA_ROOT}/aoc-0/romfs.bin")))
+            plan.append((aoc_romfs_bin, _assert_writable_remote(f"{data_root}/aoc-0/romfs.bin")))
 
     if include_prompts and prompts_dir is not None and Path(prompts_dir).is_dir():
         resolved_prompts = Path(prompts_dir)
@@ -387,7 +509,7 @@ def _build_full_upload_plan(
         )
         extra_dirs, prompt_uploads = _collect_tree_uploads(
             resolved_prompts,
-            f"{REMOTE_DATA_ROOT}/{remote_prompts_name}",
+            f"{data_root}/{remote_prompts_name}",
         )
         dirs.extend(extra_dirs)
         plan.extend(prompt_uploads)
@@ -404,7 +526,7 @@ def _build_full_upload_plan(
         if resolved_shaders is not None and resolved_shaders.is_dir():
             extra_dirs, shader_uploads = _collect_tree_uploads(
                 resolved_shaders,
-                f"{REMOTE_DATA_ROOT}/shader-cache",
+                f"{data_root}/shader-cache",
             )
             dirs.extend(extra_dirs)
             plan.extend(shader_uploads)
@@ -416,13 +538,13 @@ def _build_full_upload_plan(
         if staged_exefs.is_dir():
             extra_dirs, exefs_uploads = _collect_tree_uploads(
                 staged_exefs,
-                f"{REMOTE_DATA_ROOT}/game/exefs",
+                f"{data_root}/game/exefs",
             )
             dirs.extend(extra_dirs)
             plan.extend(exefs_uploads)
         if staged_romfs_bin.is_file():
             plan.append(
-                (staged_romfs_bin, _assert_writable_remote(f"{REMOTE_DATA_ROOT}/game/romfs/romfs.bin"))
+                (staged_romfs_bin, _assert_writable_remote(f"{data_root}/game/romfs/romfs.bin"))
             )
         elif game_dir is not None and Path(game_dir).is_dir():
             gd = Path(game_dir)
@@ -432,7 +554,7 @@ def _build_full_upload_plan(
             if not staged_exefs.is_dir() and exefs_sub.is_dir():
                 extra_dirs, exefs_uploads = _collect_tree_uploads(
                     exefs_sub,
-                    f"{REMOTE_DATA_ROOT}/game/exefs",
+                    f"{data_root}/game/exefs",
                 )
                 dirs.extend(extra_dirs)
                 plan.extend(exefs_uploads)
@@ -441,19 +563,19 @@ def _build_full_upload_plan(
                 plan.append(
                     (
                         romfs_sub / "romfs.bin",
-                        _assert_writable_remote(f"{REMOTE_DATA_ROOT}/game/romfs/romfs.bin"),
+                        _assert_writable_remote(f"{data_root}/game/romfs/romfs.bin"),
                     )
                 )
             elif romfs_sub.is_dir():
                 extra_dirs, romfs_uploads = _collect_tree_uploads(
                     romfs_sub,
-                    f"{REMOTE_DATA_ROOT}/game/romfs",
+                    f"{data_root}/game/romfs",
                 )
                 dirs.extend(extra_dirs)
                 plan.extend(romfs_uploads)
 
     # param.json MUST be uploaded strictly LAST so the PS5 launcher only activates a complete bundle.
-    plan.append((param_json, _assert_writable_remote(f"{REMOTE_TITLE_ROOT}/sce_sys/param.json")))
+    plan.append((param_json, _assert_writable_remote(f"{title_root}/sce_sys/param.json")))
 
     dedup_dirs = list(dict.fromkeys(dirs))
     return dedup_dirs, plan
@@ -464,6 +586,7 @@ def deploy_full_title(
     port: int = 2121,
     title_dir: Path = DEFAULT_TITLE_DIR,
     *,
+    storage_root: str = "/data",
     dkb_ini: Path | None = None,
     prompts_dir: Path | None = DEFAULT_PROMPTS_DIR,
     prompts_layout: str = "western",
@@ -478,71 +601,77 @@ def deploy_full_title(
     progress_cb: Callable[[str], None] | None = None,
 ) -> DeployResult:
     """Deploy the complete PPSA99200 bundle and PS5 data layout over passive FTP."""
+    resolved_storage = normalize_storage_root(storage_root)
+    title_root, _ = storage_paths(resolved_storage)
     resolved_title = Path(title_dir)
     resolved_prompts = (
         default_prompts_dir(prompts_layout)
         if prompts_dir == DEFAULT_PROMPTS_DIR and prompts_layout == "nintendo"
         else prompts_dir
     )
-    dirs, plan = _build_full_upload_plan(
-        resolved_title,
-        dkb_ini=dkb_ini,
-        prompts_dir=resolved_prompts,
-        prompts_layout=prompts_layout,
-        shader_cache_dir=shader_cache_dir,
-        game_dir=game_dir,
-        include_shaders=include_shaders,
-        include_prompts=include_prompts,
-        include_game=include_game,
-    )
 
-    if dry_run:
-        return DeployResult(
-            uploaded=[remote for _, remote in plan],
-            skipped=[],
-            dirs=dirs,
-            dry_run=True,
+    with tempfile.TemporaryDirectory(prefix="dkb_ps5_deploy_") as tmp_dir_str:
+        dirs, plan = _build_full_upload_plan(
+            resolved_title,
+            storage_root=resolved_storage,
+            stage_dir=Path(tmp_dir_str),
+            dkb_ini=dkb_ini,
+            prompts_dir=resolved_prompts,
+            prompts_layout=prompts_layout,
+            shader_cache_dir=shader_cache_dir,
+            game_dir=game_dir,
+            include_shaders=include_shaders,
+            include_prompts=include_prompts,
+            include_game=include_game,
         )
 
-    if not host or not host.strip():
-        raise ValueError("PS5 host is required when dry_run is False")
+        if dry_run:
+            return DeployResult(
+                uploaded=[remote for _, remote in plan],
+                skipped=[],
+                dirs=dirs,
+                dry_run=True,
+            )
 
-    def _log(msg: str) -> None:
-        if progress_cb is not None:
-            progress_cb(msg)
+        if not host or not host.strip():
+            raise ValueError("PS5 host is required when dry_run is False")
 
-    uploaded: list[str] = []
-    skipped: list[str] = []
-    has_dds_covers = (resolved_title / "sce_sys" / "pic0.dds").is_file() and (
-        resolved_title / "sce_sys" / "pic1.dds"
-    ).is_file()
+        def _log(msg: str) -> None:
+            if progress_cb is not None:
+                progress_cb(msg)
 
-    with DkbFullFtpDeployer(host=host.strip(), port=port, ftp_factory=ftp_factory) as deployer:
-        for remote_dir in dirs:
-            deployer.mkdir_p(remote_dir)
-            deployer.chmod_777(remote_dir)
-            _log(f"mkdir {remote_dir}")
+        uploaded: list[str] = []
+        skipped: list[str] = []
+        has_dds_covers = (resolved_title / "sce_sys" / "pic0.dds").is_file() and (
+            resolved_title / "sce_sys" / "pic1.dds"
+        ).is_file()
 
-        if has_dds_covers:
-            # Remove stale PNG backgrounds so PS5 shadowmount/ShellUI renders 4K BC7 DDS cleanly.
-            for stale_png in ("pic0.png", "pic1.png"):
-                deployer.delete_quiet(f"{REMOTE_TITLE_ROOT}/sce_sys/{stale_png}")
+        with DkbFullFtpDeployer(host=host.strip(), port=port, ftp_factory=ftp_factory) as deployer:
+            for remote_dir in dirs:
+                deployer.mkdir_p(remote_dir)
+                deployer.chmod_777(remote_dir)
+                _log(f"mkdir {remote_dir}")
 
-        for local_path, remote_path in plan:
-            local_size = local_path.stat().st_size
-            basename = posixpath.basename(remote_path)
-            if not force and local_size > SIZE_SKIP_MIN_BYTES and basename not in ALWAYS_UPLOAD_NAMES:
-                remote_size = deployer.size_if_exists(remote_path)
-                if should_skip_by_size(remote_path, local_size, remote_size, force=force):
-                    skipped.append(remote_path)
-                    _log(f"skip (SIZE={local_size}): {remote_path}")
-                    continue
-            _log(f"upload ({local_size:,} B): {remote_path}")
-            uploaded.append(deployer.upload_file(local_path, remote_path, blocksize=1024 * 1024))
+            if has_dds_covers:
+                # Remove stale PNG backgrounds so PS5 shadowmount/ShellUI renders 4K BC7 DDS cleanly.
+                for stale_png in ("pic0.png", "pic1.png"):
+                    deployer.delete_quiet(f"{title_root}/sce_sys/{stale_png}")
 
-    return DeployResult(
-        uploaded=uploaded,
-        skipped=skipped,
-        dirs=dirs,
-        dry_run=False,
-    )
+            for local_path, remote_path in plan:
+                local_size = local_path.stat().st_size
+                basename = posixpath.basename(remote_path)
+                if not force and local_size > SIZE_SKIP_MIN_BYTES and basename not in ALWAYS_UPLOAD_NAMES:
+                    remote_size = deployer.size_if_exists(remote_path)
+                    if should_skip_by_size(remote_path, local_size, remote_size, force=force):
+                        skipped.append(remote_path)
+                        _log(f"skip (SIZE={local_size}): {remote_path}")
+                        continue
+                _log(f"upload ({local_size:,} B): {remote_path}")
+                uploaded.append(deployer.upload_file(local_path, remote_path, blocksize=1024 * 1024))
+
+        return DeployResult(
+            uploaded=uploaded,
+            skipped=skipped,
+            dirs=dirs,
+            dry_run=False,
+        )

@@ -250,6 +250,10 @@ int dkb_watchdog_step(DkbWatchdogState *state, uint64_t frame_count, uint64_t no
 #if !defined(DKB_PS5_HOST_TEST)
 
 extern int32_t sceKernelUsleep(uint32_t microseconds);
+extern const char *dkb_ps5_data_root(void) __attribute__((weak));
+static const char *fg_bridge_data_root(void) {
+    return dkb_ps5_data_root ? dkb_ps5_data_root() : DKB_PS5_DATA_ROOT;
+}
 extern int32_t sceKernelClockGettime(clockid_t clock_id, struct timespec *tp);
 extern void rt_log(const char *fmt, ...) __attribute__((weak, format(printf, 1, 2)));
 extern void vk_present_capture(int on) __attribute__((weak));
@@ -288,10 +292,12 @@ static void dkb_watchdog_capture_snap(void) {
             rgba[i + 2u] = src[i + (bgra ? 0u : 2u)];
             rgba[i + 3u] = 255u;
         }
-        rt_write_png(DKB_PS5_LOGS_DIR "/snap.png", rgba, (uint32_t)w, (uint32_t)h);
+        char snap_path[340];
+        snprintf(snap_path, sizeof(snap_path), "%s/logs/snap.png", fg_bridge_data_root());
+        rt_write_png(snap_path, rgba, (uint32_t)w, (uint32_t)h);
         free(rgba);
-        char msg[160];
-        (void)snprintf(msg, sizeof(msg), "[dkb-ps5][snap] saved " DKB_PS5_LOGS_DIR "/snap.png (%dx%d fmt=%d)\n", w, h, fmt);
+        char msg[400];
+        (void)snprintf(msg, sizeof(msg), "[dkb-ps5][snap] saved %s (%dx%d fmt=%d)\n", snap_path, w, h, fmt);
         dkb_ps5_klog(msg);
     }
     vk_present_capture(0);
@@ -382,12 +388,15 @@ static void *dkb_watchdog_thread_main(void *arg) {
             if (atomic_load_explicit(&g_wd_stop, memory_order_acquire)) {
                 return NULL;
             }
-            if (access(DKB_PS5_DATA_ROOT "/snap.flag", F_OK) == 0) {
-                (void)unlink(DKB_PS5_DATA_ROOT "/snap.flag");
+            char flag_path[320];
+            snprintf(flag_path, sizeof(flag_path), "%s/snap.flag", fg_bridge_data_root());
+            if (access(flag_path, F_OK) == 0) {
+                (void)unlink(flag_path);
                 dkb_watchdog_capture_snap();
             }
-            if (access(DKB_PS5_DATA_ROOT "/exit.flag", F_OK) == 0) {
-                (void)unlink(DKB_PS5_DATA_ROOT "/exit.flag");
+            snprintf(flag_path, sizeof(flag_path), "%s/exit.flag", fg_bridge_data_root());
+            if (access(flag_path, F_OK) == 0) {
+                (void)unlink(flag_path);
                 dkb_ps5_klog("[dkb-ps5][watchdog] exit.flag detected; exiting cleanly\n");
                 _exit(0);
             }

@@ -18,6 +18,16 @@ DEFAULT_OUT_PATH = Path("/data/dkb-ps5/dkb.ini")
 VALID_RES = ("1920x1080", "2560x1440")
 VALID_HZ = (60, 120)
 VALID_FRAME_GEN = ("off", "fsr3")
+VALID_STORAGE_ROOTS = ("/data", "/mnt/ext1", "/mnt/ext0", "/mnt/usb0")
+
+
+def normalize_storage_root(storage_root: str | None = "/data") -> str:
+    norm = "/" + (storage_root or "/data").strip().strip("/")
+    if norm not in VALID_STORAGE_ROOTS:
+        raise ValueError(
+            f"Unsupported --storage {storage_root!r}; expected one of {VALID_STORAGE_ROOTS}"
+        )
+    return norm
 
 
 def _detect_default_xlate_id() -> str | None:
@@ -42,6 +52,7 @@ def generate_dkb_ini(
     *,
     packed_romfs: bool = True,
     xlate_id: str | None = None,
+    storage_root: str = "/data",
 ) -> str:
     """Render a PS5 Fat/Slim dkb.ini string whose keys are 100% known to cfg.c."""
     if res not in VALID_RES:
@@ -50,6 +61,8 @@ def generate_dkb_ini(
         raise ValueError(f"Unsupported --hz {hz!r}; expected one of {VALID_HZ}")
     if frame_gen not in VALID_FRAME_GEN:
         raise ValueError(f"Unsupported --frame-gen {frame_gen!r}; expected one of {VALID_FRAME_GEN}")
+    norm_storage = normalize_storage_root(storage_root)
+    data_root = f"{norm_storage}/dkb-ps5"
 
     resolved_xlate_id = xlate_id.strip().lower() if isinstance(xlate_id, str) and xlate_id.strip() else _detect_default_xlate_id()
     if resolved_xlate_id is not None and not (
@@ -131,8 +144,8 @@ def generate_dkb_ini(
         "mirror_budget = 1536",
         "mem_avail_reserve_mb = 220",
         "vram_headroom = 0",
-        "shader_cache = /data/dkb-ps5/shader-cache",
-        "pipeline_cache = /data/dkb-ps5/pipeline-cache.bin",
+        f"shader_cache = {data_root}/shader-cache",
+        f"pipeline_cache = {data_root}/pipeline-cache.bin",
     ]
     if resolved_xlate_id is not None:
         lines.append(f"xlate_id = {resolved_xlate_id}")
@@ -142,13 +155,13 @@ def generate_dkb_ini(
         "pad_prompts = playstation",
         "",
         "[files]",
-        "# Packed RomFS image at /data/dkb-ps5/game/romfs/romfs.bin (fast, single-file deploy)."
+        f"# Packed RomFS image at {data_root}/game/romfs/romfs.bin (fast, single-file deploy)."
         if packed_romfs
         else "# Loose RomFS directory mode (requires all merged base+update files extracted on PS5).",
-        "# romfs_dir = /data/dkb-ps5/game/romfs"
+        f"# romfs_dir = {data_root}/game/romfs"
         if packed_romfs
-        else "romfs_dir = /data/dkb-ps5/game/romfs",
-        "romfs_mods = /data/dkb-ps5/mods",
+        else f"romfs_dir = {data_root}/game/romfs",
+        f"romfs_mods = {data_root}/mods",
         "",
     ]
     return "\n".join(lines)
@@ -201,6 +214,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional 64-hex dkb_xlate.id to lock shader_cache identity (auto-detected if omitted).",
     )
+    parser.add_argument(
+        "--storage",
+        choices=VALID_STORAGE_ROOTS,
+        default="/data",
+        help="Target PS5 storage root (/data, /mnt/ext1, /mnt/ext0, /mnt/usb0). Default: /data.",
+    )
     return parser.parse_args(argv)
 
 
@@ -218,6 +237,7 @@ def main(argv: list[str] | None = None) -> int:
         frame_gen=args.frame_gen,
         packed_romfs=args.packed_romfs,
         xlate_id=args.xlate_id,
+        storage_root=args.storage,
     )
 
     args.out.parent.mkdir(parents=True, exist_ok=True)

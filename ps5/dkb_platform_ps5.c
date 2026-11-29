@@ -53,16 +53,115 @@ extern void *vk_icdGetInstanceProcAddr(void *instance, const char *name) __attri
 #define DKB_SCE_SYS_PARAM_ID_LANG 1
 #define DKB_PLAT_TIME_MAX 32535215999LL
 
-/* ---- Logging (klog + /data/dkb-ps5/logs/dkb.log tee) ---- */
+/* ---- Dynamic PS5 Storage Root (/data, /mnt/ext1 M.2, /mnt/ext0, /mnt/usb0) ---- */
+static volatile int32_t g_data_root_state = 0;
+static char g_data_root[256] = DKB_PS5_DATA_ROOT;
+
+static int ps5_path_readable(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0;
+}
+
+const char *dkb_ps5_data_root(void) {
+    if (__builtin_expect(__atomic_load_n(&g_data_root_state, __ATOMIC_ACQUIRE) == 2, 1)) {
+        return g_data_root;
+    }
+    int32_t exp = 0;
+    if (!__atomic_compare_exchange_n(&g_data_root_state, &exp, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        while (__atomic_load_n(&g_data_root_state, __ATOMIC_ACQUIRE) != 2) {
+            plat_pause();
+        }
+        return g_data_root;
+    }
+
+    int resolved = 0;
+    /* 1. Explicit storage marker written beside eboot.bin by PS5DkbBuilder FTP deployer. */
+    FILE *f = fopen("/app0/dkb_data_root.txt", "r");
+    if (f) {
+        char buf[256];
+        if (fgets(buf, sizeof(buf), f)) {
+            size_t len = strlen(buf);
+            while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r' ||
+                               buf[len - 1] == ' ' || buf[len - 1] == '/')) {
+                buf[--len] = '\0';
+            }
+            if (len > 1 && buf[0] == '/') {
+                snprintf(g_data_root, sizeof(g_data_root), "%s", buf);
+                resolved = 1;
+            }
+        }
+        fclose(f);
+    }
+
+    /* 2. Explicit environment override. */
+    if (!resolved) {
+        const char *env = getenv("DKB_PS5_DATA_ROOT");
+        if (env && env[0] == '/') {
+            size_t len = strlen(env);
+            while (len > 1 && env[len - 1] == '/') {
+                --len;
+            }
+            if (len < sizeof(g_data_root)) {
+                memcpy(g_data_root, env, len);
+                g_data_root[len] = '\0';
+                resolved = 1;
+            }
+        }
+    }
+
+    /* 3. Auto-probe M.2 (/mnt/ext1), extended/USB (/mnt/ext0, /mnt/usb0), then internal (/data). */
+    if (!resolved) {
+        static const char *const kCandidates[] = {
+            "/mnt/ext1/dkb-ps5",
+            "/mnt/ext0/dkb-ps5",
+            "/mnt/usb0/dkb-ps5",
+            "/data/dkb-ps5",
+        };
+        for (size_t i = 0; i < sizeof(kCandidates) / sizeof(kCandidates[0]); ++i) {
+            char probe[320];
+            snprintf(probe, sizeof(probe), "%s/dkb.ini", kCandidates[i]);
+            if (ps5_path_readable(probe)) {
+                snprintf(g_data_root, sizeof(g_data_root), "%s", kCandidates[i]);
+                resolved = 1;
+                break;
+            }
+            snprintf(probe, sizeof(probe), "%s/romfs-index.bin", kCandidates[i]);
+            if (ps5_path_readable(probe)) {
+                snprintf(g_data_root, sizeof(g_data_root), "%s", kCandidates[i]);
+                resolved = 1;
+                break;
+            }
+            snprintf(probe, sizeof(probe), "%s/game/exefs/main.npdm", kCandidates[i]);
+            if (ps5_path_readable(probe)) {
+                snprintf(g_data_root, sizeof(g_data_root), "%s", kCandidates[i]);
+                resolved = 1;
+                break;
+            }
+        }
+    }
+
+    if (!resolved) {
+        snprintf(g_data_root, sizeof(g_data_root), "%s", DKB_PS5_DATA_ROOT);
+    }
+    __atomic_store_n(&g_data_root_state, 2, __ATOMIC_RELEASE);
+    return g_data_root;
+}
+
+/* ---- Logging (klog + <data_root>/logs/dkb_ps5.log tee) ---- */
 static pthread_mutex_t g_log_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_log_fd = -1;
 
 static void ps5_open_log_file_once(void) {
     pthread_mutex_lock(&g_log_mu);
     if (g_log_fd < 0) {
-        (void)mkdir(DKB_PS5_DATA_ROOT, 0777);
-        (void)mkdir(DKB_PS5_LOGS_DIR, 0777);
-        g_log_fd = open(DKB_PS5_KLOG_PATH, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
+        const char *root = dkb_ps5_data_root();
+        char logs_dir[320];
+        char klog_path[340];
+        snprintf(logs_dir, sizeof(logs_dir), "%s/logs", root);
+        snprintf(klog_path, sizeof(klog_path), "%s/dkb_ps5.log", logs_dir);
+        (void)mkdir(root, 0777);
+        (void)mkdir(logs_dir, 0777);
+        g_log_fd = open(klog_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
     }
     pthread_mutex_unlock(&g_log_mu);
 }
@@ -241,23 +340,56 @@ static void ps5_init_user_save_dir_once(void) {
         return;
     }
 
-    (void)mkdir(DKB_PS5_DATA_ROOT, 0777);
-    (void)mkdir(DKB_PS5_SAVES_ROOT, 0777);
-    (void)mkdir(DKB_PS5_LOGS_DIR, 0777);
-    (void)mkdir(DKB_PS5_TMP_DIR, 0777);
+    const char *root = dkb_ps5_data_root();
+    char saves_root[320];
+    char logs_dir[320];
+    char tmp_dir[320];
+    char mesa_dir[320];
+    char exefs_dir[320];
+    char romfs_dir[320];
+    char mods_dir[320];
+    char idx_path[320];
+    char shader_dir[320];
+    char pipe_path[320];
+    snprintf(saves_root, sizeof(saves_root), "%s/saves", root);
+    snprintf(logs_dir, sizeof(logs_dir), "%s/logs", root);
+    snprintf(tmp_dir, sizeof(tmp_dir), "%s/tmp", root);
+    snprintf(mesa_dir, sizeof(mesa_dir), "%s/mesa-cache", root);
+    snprintf(exefs_dir, sizeof(exefs_dir), "%s/game/exefs", root);
+    snprintf(romfs_dir, sizeof(romfs_dir), "%s/game/romfs", root);
+    snprintf(mods_dir, sizeof(mods_dir), "%s/mods", root);
+    snprintf(idx_path, sizeof(idx_path), "%s/romfs-index.bin", root);
+    snprintf(shader_dir, sizeof(shader_dir), "%s/shader-cache", root);
+    snprintf(pipe_path, sizeof(pipe_path), "%s/pipeline-cache.bin", root);
+
+    (void)mkdir(root, 0777);
+    (void)mkdir(saves_root, 0777);
+    (void)mkdir(logs_dir, 0777);
+    (void)mkdir(tmp_dir, 0777);
+    (void)mkdir(mesa_dir, 0777);
+    (void)mkdir(mods_dir, 0777);
+
+    /* Ensure all runtime paths follow the resolved storage root (/data, /mnt/ext1, /mnt/ext0, /mnt/usb0). */
+    (void)setenv("DKB_EXEFS", exefs_dir, 1);
+    (void)setenv("DKB_ROMFS", romfs_dir, 1);
+    (void)setenv("DKB_ROMFS_INDEX", idx_path, 1);
+    (void)setenv("DKB_ROMFS_MODS", mods_dir, 1);
+    (void)setenv("DKB_SHADER_CACHE", shader_dir, 1);
+    (void)setenv("DKB_PIPELINE_CACHE", pipe_path, 1);
+    (void)setenv("MESA_SHADER_CACHE_DIR", mesa_dir, 1);
 
     (void)sceUserServiceInitialize(NULL);
     int32_t uid = 0;
     if (sceUserServiceGetInitialUser(&uid) == 0 && uid > 0) {
-        snprintf(g_user_save_dir, sizeof(g_user_save_dir), "%s/user_%08x", DKB_PS5_SAVES_ROOT, (unsigned)uid);
+        snprintf(g_user_save_dir, sizeof(g_user_save_dir), "%s/user_%08x", saves_root, (unsigned)uid);
     } else {
-        snprintf(g_user_save_dir, sizeof(g_user_save_dir), "%s/default", DKB_PS5_SAVES_ROOT);
+        snprintf(g_user_save_dir, sizeof(g_user_save_dir), "%s/default", saves_root);
     }
     (void)mkdir(g_user_save_dir, 0777);
-    (void)setenv("DKB_PROFILE_DIR", g_user_save_dir, 0);
+    (void)setenv("DKB_PROFILE_DIR", g_user_save_dir, 1);
 
-    char msg[320];
-    snprintf(msg, sizeof(msg), "[dkb-ps5] save-dir: %s (uid=0x%08x)\n", g_user_save_dir, (unsigned)uid);
+    char msg[384];
+    snprintf(msg, sizeof(msg), "[dkb-ps5] storage: root=%s save-dir=%s (uid=0x%08x)\n", root, g_user_save_dir, (unsigned)uid);
     dkb_ps5_klog(msg);
 
     __atomic_store_n(&g_user_dir_state, 2, __ATOMIC_RELEASE);
@@ -1277,7 +1409,7 @@ int plat_full_path(const char *path, char *out, size_t cap) {
     char cwd[PLAT_PATH_MAX];
     const char *base = ps5_getcwd(cwd, sizeof(cwd));
     if (!base || !*base) {
-        base = DKB_PS5_DATA_ROOT;
+        base = dkb_ps5_data_root();
     }
     int n = snprintf(out, cap, "%s/%s", base, norm);
     return (n >= 0 && (size_t)n < cap) ? 1 : 0;
@@ -1926,8 +2058,10 @@ int plat_temp_dir(char *out, size_t cap) {
     if (!out || cap == 0) {
         return 0;
     }
-    plat_file_mkdir_p(DKB_PS5_TMP_DIR);
-    int n = snprintf(out, cap, "%s", DKB_PS5_TMP_DIR);
+    char tmp_dir[320];
+    snprintf(tmp_dir, sizeof(tmp_dir), "%s/tmp", dkb_ps5_data_root());
+    plat_file_mkdir_p(tmp_dir);
+    int n = snprintf(out, cap, "%s", tmp_dir);
     return (n > 0 && (size_t)n < cap) ? 1 : 0;
 }
 
@@ -1935,7 +2069,7 @@ int plat_exe_path(char *out, size_t cap) {
     if (!out || cap == 0) {
         return 0;
     }
-    int n = snprintf(out, cap, "%s/eboot.bin", DKB_PS5_DATA_ROOT);
+    int n = snprintf(out, cap, "%s/eboot.bin", dkb_ps5_data_root());
     return (n > 0 && (size_t)n < cap) ? 1 : 0;
 }
 

@@ -97,6 +97,10 @@
   - **`western` (`Estándar PS5`):** **`✕` Confirmar / `○` Cancelar**, con iconos PlayStation en `Font/Font*.bfarc.zs`.
   - **`nintendo` (`Estilo Nintendo`):** **`○` Confirmar / `✕` Cancelar**, manteniendo la posición original `A`/`B` con iconos DualSense `○`/`✕`.
 
+- **Selector de Almacenamiento PS5 / Dynamic Storage Root (`/data`, `/mnt/ext1`, `/mnt/ext0`, `/mnt/usb0`):**
+  - **ES:** `PS5DkbBuilder` permite elegir la unidad destino (o detectarla vía FTP con **Detectar en PS5...**), escribiendo `/app0/dkb_data_root.txt` junto a `eboot.bin` y ajustando `dkb.ini`, `shader-cache/`, `saves/`, `logs/`, `mesa-cache/` y datos del juego en `<storage>/dkb-ps5/` y `<storage>/homebrew/PPSA99200/`.
+  - **EN:** `PS5DkbBuilder` lets you choose or FTP-probe the target PS5 storage drive (`/data` Internal SSD, `/mnt/ext1` M.2 NVMe SSD, `/mnt/ext0` Extended USB, `/mnt/usb0` USB), writing `/app0/dkb_data_root.txt` alongside `eboot.bin` and routing `dkb.ini`, `shader-cache/`, per-user `saves/`, `logs/`, `mesa-cache/`, and game data through `dkb_ps5_data_root()`.
+
 ---
 
 ## Documentación Bilingüe / Bilingual Documentation (`ES` & `EN`)
