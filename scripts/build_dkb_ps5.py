@@ -81,6 +81,16 @@ DEFAULT_PS5_PATHS = {
 }
 
 
+def _writable_work_root() -> Path:
+    """Return writable workspace root (outside read-only SquashFS in AppImage mode)."""
+    if os.environ.get("DKB_APPIMAGE_ROOT", "").strip():
+        cwd = Path.cwd()
+        if str(cwd).startswith("/tmp/.mount_") or not os.access(cwd, os.W_OK):
+            return Path.home() / "PS5DkbBuilder-out"
+        return cwd
+    return PROJECT_ROOT
+
+
 def available_ram_bytes() -> int:
     """Best-effort available RAM in bytes from /proc/meminfo, falling back to physical RAM."""
     try:
@@ -1029,7 +1039,7 @@ def build_dkb(
         raise FileNotFoundError("ninja not found on PATH")
 
     job_count = jobs if jobs and jobs > 0 else default_jobs()
-    work_root = Path.cwd() if os.environ.get("DKB_APPIMAGE_ROOT", "").strip() else PROJECT_ROOT
+    work_root = _writable_work_root()
     build_dir = work_root / "build" / TARGET_NAME
     gen_dir = build_dir / "gen"
     resolved_out = (
@@ -1095,6 +1105,7 @@ def build_dkb(
         force=False,
         gen_dir=gen_dir,
         romfs_config=cfg_h,
+        build_root=work_root / "build",
     )
 
     # 6. Cross-compile all lifted chunks + modules.c with ninja
@@ -1112,7 +1123,7 @@ def build_dkb(
     total_chunks = sum(len(v) for v in mods.values())
     print(f"[compile] Building {total_chunks} lifted C units + modules.c with ninja -j {job_count}...")
     t_cc = time.monotonic()
-    res = subprocess.run([ninja_bin, "-f", str(ninja_file), "-j", str(job_count)], cwd=PROJECT_ROOT, check=False)
+    res = subprocess.run([ninja_bin, "-f", str(ninja_file), "-j", str(job_count)], cwd=work_root, check=False)
     if res.returncode != 0:
         raise SystemExit(f"ninja compile failed (rc={res.returncode})")
     print(f"[compile] Finished {len(obj_paths)} objects in {time.monotonic() - t_cc:.1f}s")

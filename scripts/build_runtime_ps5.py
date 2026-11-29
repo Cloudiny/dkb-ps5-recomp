@@ -168,14 +168,28 @@ def stage_ps5_branded_source(src: Path, rel: str, stage_dir: Path) -> Path:
     return out
 
 
-def collect_sources(mode: str) -> tuple[list[tuple[Path, str]], list[dict[str, str]]]:
+def _default_build_root() -> Path:
+    """Return writable build directory (outside read-only SquashFS in AppImage mode)."""
+    if os.environ.get("DKB_APPIMAGE_ROOT", "").strip():
+        cwd = Path.cwd()
+        if str(cwd).startswith("/tmp/.mount_") or not os.access(cwd, os.W_OK):
+            return Path.home() / "PS5DkbBuilder-out" / "build"
+        return cwd / "build"
+    return PROJECT_ROOT / "build"
+
+
+def collect_sources(
+    mode: str,
+    build_root: Path | None = None,
+) -> tuple[list[tuple[Path, str]], list[dict[str, str]]]:
     """Return ([(src_path, rel_label)], skipped_records) for *mode*."""
     if not UPSTREAM_RUNTIME.is_dir():
         raise FileNotFoundError(f"Missing upstream runtime directory: {UPSTREAM_RUNTIME}")
 
     sources: list[tuple[Path, str]] = []
     skipped: list[dict[str, str]] = []
-    stage_dir = PROJECT_ROOT / "build" / mode / "ps5_ui"
+    resolved_build_root = (build_root if build_root is not None else _default_build_root()).resolve()
+    stage_dir = resolved_build_root / mode / "ps5_ui"
 
     patterns = ["*.c", "*.cpp", "platform/*.c"]
     if mode == "vulkan":
@@ -262,6 +276,7 @@ def build_runtime(
     force: bool = False,
     gen_dir: Path | None = None,
     romfs_config: Path | None = None,
+    build_root: Path | None = None,
 ) -> Path:
     if mode not in ("headless", "vulkan"):
         raise ValueError(f"Unsupported runtime build mode: {mode!r}")
@@ -295,10 +310,11 @@ def build_runtime(
     ar = resolve_ar()
     staged_headers = ensure_staged_headers()
 
-    mode_dir = PROJECT_ROOT / "build" / mode
+    resolved_build_root = (build_root if build_root is not None else _default_build_root()).resolve()
+    mode_dir = resolved_build_root / mode
     inc_dir = mode_dir / "include"
     obj_dir = mode_dir / "obj"
-    archive_path = PROJECT_ROOT / "build" / (
+    archive_path = resolved_build_root / (
         "libdkbrt_ps5.a" if mode == "vulkan" else f"libdkbrt_{mode}_ps5.a"
     )
     manifest_path = mode_dir / "runtime_manifest.json"
@@ -361,7 +377,7 @@ def build_runtime(
         "-fno-exceptions",
     ]
 
-    sources, skipped = collect_sources(mode)
+    sources, skipped = collect_sources(mode, build_root=resolved_build_root)
     tasks: list[tuple[Path, str, Path, Path, Path, list[str], str]] = []
     for src, label in sources:
         rel_no_ext = label.replace("/", "__")
@@ -397,10 +413,14 @@ def build_runtime(
             elif did_compile:
                 rebuilt += 1
 
+    try:
+        archive_label = str(archive_path.relative_to(PROJECT_ROOT))
+    except ValueError:
+        archive_label = str(archive_path)
     compiled_labels = [label for _, label, *_ in tasks]
     manifest = {
         "mode": mode,
-        "archive": str(archive_path.relative_to(PROJECT_ROOT)),
+        "archive": archive_label,
         "compiled": compiled_labels,
         "compiled_count": len(compiled_labels),
         "rebuilt_count": rebuilt,
@@ -430,7 +450,7 @@ def build_runtime(
     size_mib = archive_path.stat().st_size / (1024 * 1024)
     print(
         f"[ok] {mode}: {len(tasks)} TUs ({rebuilt} compiled, {len(tasks) - rebuilt} cached), "
-        f"{archive_path.relative_to(PROJECT_ROOT)} ({size_mib:.2f} MiB) in {dt:.2f}s"
+        f"{archive_label} ({size_mib:.2f} MiB) in {dt:.2f}s"
     )
     return archive_path
 
