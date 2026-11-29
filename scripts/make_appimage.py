@@ -373,6 +373,51 @@ def build_appimage(
     return out_path
 
 
+def prepare_build_prerequisites(
+    *,
+    need_xlate: bool = True,
+    need_runtime_lib: bool = True,
+) -> None:
+    """Bootstrap all reproducible build prerequisites from a fresh git clone."""
+    scripts_dir = PROJECT_ROOT / "scripts"
+    headers_dir = PROJECT_ROOT / "build" / "ps5-headers"
+    if need_runtime_lib and not (
+        (headers_dir / "vma" / "vk_mem_alloc.h").is_file() and (headers_dir / "zstd.h").is_file()
+    ):
+        print("[bootstrap] Staging isolated PS5 headers into build/ps5-headers/...")
+        subprocess.run([sys.executable, str(scripts_dir / "setup_ps5_headers.py")], cwd=PROJECT_ROOT, check=True)
+
+    if need_xlate:
+        xlate_dir = PROJECT_ROOT / "build" / "xlate"
+        if not (xlate_dir / "dkb_xlate").is_file():
+            print("[bootstrap] Building host dkb_xlate into build/xlate/...")
+            subprocess.run(
+                [sys.executable, str(scripts_dir / "prepare_ps5_shaders.py"), "--build-xlate"],
+                cwd=PROJECT_ROOT,
+                check=True,
+            )
+        if not (xlate_dir / "dkb_ps5_shader_prep").is_file():
+            print("[bootstrap] Building host dkb_ps5_shader_prep locked to docs/ps5_vk_caps.json...")
+            if str(scripts_dir) not in sys.path:
+                sys.path.insert(0, str(scripts_dir))
+            import prepare_ps5_shaders  # noqa: PLC0415
+
+            caps = prepare_ps5_shaders.load_ps5_caps()
+            prepare_ps5_shaders.build_ps5_shader_prep_tool(caps=caps, xlate_dir=xlate_dir)
+
+    if need_runtime_lib and not (PROJECT_ROOT / "build" / "libdkbrt_ps5.a").is_file():
+        sdk_dir = Path(os.environ.get("DKB_PS5_SDK_SRC", "").strip() or (PROJECT_ROOT / "third_party" / "ps5-sdk"))
+        if not (sdk_dir / "kit" / "kit.json").is_file():
+            print("[bootstrap] Setting up PS5 SDK into third_party/ps5-sdk/...")
+            subprocess.run([sys.executable, str(scripts_dir / "setup_ps5_sdk.py")], cwd=PROJECT_ROOT, check=True)
+        print("[bootstrap] Cross-compiling static PS5 Vulkan runtime (build/libdkbrt_ps5.a)...")
+        subprocess.run(
+            [sys.executable, str(scripts_dir / "build_runtime_ps5.py"), "--mode", "vulkan"],
+            cwd=PROJECT_ROOT,
+            check=True,
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Stage build/AppDir and build PS5DkbBuilder Linux x86_64 AppImage."
@@ -382,8 +427,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--bundle-sdk", action="store_true", help="Bundle third_party/ps5-sdk inside AppDir.")
     parser.add_argument("--no-xlate", action="store_true", help="Do not bundle build/xlate/dkb_xlate.")
     parser.add_argument("--no-runtime-lib", action="store_true", help="Do not bundle libdkbrt_ps5.a or ps5-headers.")
+    parser.add_argument("--prepare-all", action="store_true", help="Bootstrap headers, dkb_xlate, dkb_ps5_shader_prep, and libdkbrt_ps5.a from a clean clone before packaging.")
     parser.add_argument("--stage-only", action="store_true", help="Only stage AppDir without invoking appimagetool.")
     args = parser.parse_args(argv)
+
+    if args.prepare_all:
+        prepare_build_prerequisites(
+            need_xlate=not args.no_xlate,
+            need_runtime_lib=not args.no_runtime_lib,
+        )
 
     if args.stage_only:
         staged = stage_appdir(

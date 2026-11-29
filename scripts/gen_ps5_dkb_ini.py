@@ -117,6 +117,8 @@ def generate_dkb_ini(
         "async_preempt = 0",
         "replay_threads = 0",
         "gpl = 0",
+        "# Compile Vulkan pipelines synchronously (1 at a time) so cold stage loads never exhaust PS5's 720 MiB FMEM.",
+        "pipe_sync = 1",
         "feedback = restart",
         "astc_bc = 1",
         "astc_bc1 = 1",

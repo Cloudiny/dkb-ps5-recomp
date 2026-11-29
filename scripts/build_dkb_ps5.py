@@ -402,6 +402,8 @@ def stage_packed_game_files(
     game_dir: Path,
     out_dir: Path,
     build_dir: Path,
+    *,
+    include_dlc: bool = False,
 ) -> dict[str, object]:
     """Stage ExeFS + packed merged base+update romfs.bin (+ optional DLC aoc-0/romfs.bin) into *out_dir*."""
     exefs_src = game_dir / "updates" / "458752" / "exefs"
@@ -461,17 +463,18 @@ def stage_packed_game_files(
     )
     write_if_changed(build_dir / "romfs_config.h", cfg_text)
 
-    # Pack DLC RomFS (aoc-0/romfs.bin) if present so aoc_romfs.c mounts add-on content automatically.
-    dlc_root = game_dir / "dlc" / "040074a01bf13001"
-    dlc_romfs = dlc_root / "0" / "romfs"
-    if not dlc_romfs.is_dir():
-        dlc_romfs = dlc_root / "romfs"
+    # Pack DLC RomFS (aoc-0/romfs.bin) only when explicitly opted-in (--include-dlc).
     dlc_packed_bin: Path | None = None
-    if dlc_romfs.is_dir():
-        dlc_paths = _scan_loose_tree_paths(dlc_romfs)
-        if dlc_paths:
-            dlc_packed_bin = out_dir / "aoc-0" / "romfs.bin"
-            _pack_tree_to_romfs_bin(dlc_paths, dlc_packed_bin, index_json_path=None)
+    if include_dlc:
+        dlc_root = game_dir / "dlc" / "040074a01bf13001"
+        dlc_romfs = dlc_root / "0" / "romfs"
+        if not dlc_romfs.is_dir():
+            dlc_romfs = dlc_root / "romfs"
+        if dlc_romfs.is_dir():
+            dlc_paths = _scan_loose_tree_paths(dlc_romfs)
+            if dlc_paths:
+                dlc_packed_bin = out_dir / "aoc-0" / "romfs.bin"
+                _pack_tree_to_romfs_bin(dlc_paths, dlc_packed_bin, index_json_path=None)
 
     return {
         "exefs_files": staged_exefs,
@@ -1012,6 +1015,7 @@ def build_dkb(
     force_lift: bool = False,
     skip_romfs_index: bool = False,
     pack_romfs: bool | None = None,
+    include_dlc: bool = False,
 ) -> Path:
     t0 = time.monotonic()
     if mode not in ("headless", "vulkan"):
@@ -1080,7 +1084,7 @@ def build_dkb(
 
     should_pack_romfs = (mode == "vulkan") if pack_romfs is None else bool(pack_romfs)
     if should_pack_romfs and not skip_romfs_index:
-        stage_packed_game_files(resolved_game, resolved_out, build_dir)
+        stage_packed_game_files(resolved_game, resolved_out, build_dir, include_dlc=include_dlc)
 
     # 4. Emit modules.c
     layout = read_layout(gen_dir)
@@ -1188,6 +1192,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Pack merged base+update RomFS into <out-dir>/game/romfs/romfs.bin + stage ExeFS (default: enabled in vulkan mode).",
     )
+    parser.add_argument(
+        "--include-dlc",
+        action="store_true",
+        help="Also pack optional DLC RomFS into <out-dir>/aoc-0/romfs.bin (default: off to preserve PS5 FMEM margin).",
+    )
     return parser.parse_args(argv)
 
 
@@ -1204,6 +1213,7 @@ def main(argv: list[str] | None = None) -> int:
         force_lift=args.force_lift,
         skip_romfs_index=args.skip_romfs_index,
         pack_romfs=args.pack_romfs,
+        include_dlc=args.include_dlc,
     )
     return 0
 
