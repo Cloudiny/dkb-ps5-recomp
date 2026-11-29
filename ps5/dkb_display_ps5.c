@@ -48,6 +48,7 @@ void gfx_cfg_window_size(int *w, int *h);
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 /*
  * Mark runtime & ICD callbacks weak so libdkbrt_headless_ps5.a links cleanly
@@ -140,6 +141,14 @@ static int want_refresh_120hz(void) {
     }
     const char *lim = ps5_cfg_lookup("DKB_FPS_LIMIT");
     if (lim != NULL && *lim != '\0' && atoi(lim) > 60) {
+        return 1;
+    }
+    /* When Frame Generation (2x) is enabled without an explicit 30 FPS lock, prefer 119.88 Hz
+     * HDMI so both interpolated + real FIFO flips fit comfortably inside an 8.34 ms vblank cadence
+     * (falling back cleanly to 59.94 Hz if the display only exposes 60 Hz modes). */
+    const char *fg = ps5_cfg_lookup("DKB_FRAME_GEN");
+    if (fg != NULL && *fg != '\0' && strcasecmp(fg, "off") != 0 &&
+        !(lim != NULL && *lim != '\0' && atoi(lim) > 0 && atoi(lim) <= 30)) {
         return 1;
     }
     return 0;

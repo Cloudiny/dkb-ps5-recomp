@@ -49,24 +49,24 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "res": "Resolution:",
         "hz": "Refresh Rate (Hz):",
         "fg": "Frame Generation:",
+        "fg_off": "Off",
+        "fg_fsr3": "2x (AMD FSR 3.1)",
+        "fg_tooltip": "60 Hz outputs 30 real -> 60 FPS (smooth 2x pacing); 120 Hz interpolates up to 60 -> 120 FPS.",
         "prompts_layout": "Prompt Layout:",
+        "prompt_western": "PS5 Standard (✕ Confirm / ○ Cancel)",
+        "prompt_nintendo": "Nintendo Layout (○ Confirm / ✕ Cancel)",
+        "prompts_tooltip": "Generates DualSense Font/Font*.bfarc.zs icons and chooses Confirm/Cancel button order.",
         "grp_art": "Custom PS5 Cover && Logo Artwork (Optional — Never Bundled)",
         "cover_img": "Cover Image (PNG/JPG):",
         "logo_img": "Logo Image (PNG):",
-        "art_fit": "Fit Mode:",
-        "art_zoom": "Cover Zoom:",
-        "art_pan_y": "Cover Pan Y:",
-        "logo_scale": "Logo Scale:",
-        "logo_off_y": "Logo Offset Y:",
+        "art_auto_note": "Auto-fitted internally for PS5 Home Screen (icon0.png, pic0, pic1 + 4K BC7 DDS).",
         "btn_artwork": "Apply Artwork",
         "grp_ftp": "3. PS5 FTP Deployment (Protected: /data/dkb-ps5/saves/)",
         "host": "PS5 IP / Host:",
         "port": "FTP Port:",
         "dry_run": "Dry Run (no network)",
         "force": "Force re-upload (ignore SIZE)",
-        "inc_shaders": "Include offline shader-cache/",
-        "inc_prompts": "Include romfs-patches-ps/ (PlayStation prompts)",
-        "inc_game": "Include game data (exefs + packed romfs.bin)",
+        "ftp_mandatory_note": "Mandatory bundle: always deploys eboot.bin, offline shader-cache/, PS prompts & game data (skips unchanged files by SIZE).",
         "btn_check": "Check Environment",
         "btn_build": "Build PS5 Bundle",
         "btn_prompts": "Generate PS Prompts",
@@ -103,24 +103,24 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "res": "Resolución:",
         "hz": "Frecuencia (Hz):",
         "fg": "Generación de Cuadros:",
+        "fg_off": "Desactivado",
+        "fg_fsr3": "2x (AMD FSR 3.1)",
+        "fg_tooltip": "En 60 Hz muestra 30 reales -> 60 FPS (ritmo 2x estable); en 120 Hz interpola hasta 60 -> 120 FPS.",
         "prompts_layout": "Disposición de Botones:",
+        "prompt_western": "Estándar PS5 (✕ Confirmar / ○ Cancelar)",
+        "prompt_nintendo": "Estilo Nintendo (○ Confirmar / ✕ Cancelar)",
+        "prompts_tooltip": "Genera los iconos DualSense Font/Font*.bfarc.zs y define el orden Confirmar/Cancelar.",
         "grp_art": "Portada y Logo PS5 Personalizados (Opcional — Nunca Empaquetados)",
         "cover_img": "Imagen de Portada (PNG/JPG):",
         "logo_img": "Imagen de Logo (PNG):",
-        "art_fit": "Ajuste:",
-        "art_zoom": "Zoom Portada:",
-        "art_pan_y": "Desplazamiento Y:",
-        "logo_scale": "Escala Logo:",
-        "logo_off_y": "Posición Y Logo:",
+        "art_auto_note": "Ajuste y centrado automáticos internos para PS5 Home Screen (icon0.png, pic0, pic1 + DDS BC7 4K).",
         "btn_artwork": "Aplicar Portada/Logo",
         "grp_ftp": "3. Despliegue FTP en PS5 (Protegido: /data/dkb-ps5/saves/)",
         "host": "IP / Host de PS5:",
         "port": "Puerto FTP:",
         "dry_run": "Simulación Dry Run (sin red)",
         "force": "Forzar reenvío (ignorar SIZE)",
-        "inc_shaders": "Incluir shader-cache/ offline",
-        "inc_prompts": "Incluir romfs-patches-ps/ (prompts PlayStation)",
-        "inc_game": "Incluir datos del juego (exefs + romfs.bin)",
+        "ftp_mandatory_note": "Envío obligatorio: siempre incluye eboot.bin, shader-cache/, prompts PS y datos del juego (omite iguales por SIZE).",
         "btn_check": "Verificar Entorno",
         "btn_build": "Compilar Paquete PS5",
         "btn_prompts": "Generar Prompts PS",
@@ -359,12 +359,20 @@ QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
 """
 
 try:
-    from PyQt6.QtCore import Qt, QThread, pyqtSignal
+    from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, QThread, pyqtSignal
+    from PyQt6.QtGui import (
+        QColor,
+        QIcon,
+        QLinearGradient,
+        QPainter,
+        QPainterPath,
+        QPen,
+        QPixmap,
+    )
     from PyQt6.QtWidgets import (
         QApplication,
         QCheckBox,
         QComboBox,
-        QDoubleSpinBox,
         QFileDialog,
         QFrame,
         QGridLayout,
@@ -387,6 +395,7 @@ except ImportError:
     _IMPORT_OK = False
     QMainWindow = object  # type: ignore[assignment,misc]
     QThread = object  # type: ignore[assignment,misc]
+    QWidget = object  # type: ignore[assignment,misc]
 
 
 def _import_pyqt6():
@@ -397,6 +406,126 @@ def _import_pyqt6():
 
 
 if _IMPORT_OK:
+
+    class _BananasCrestWidget(QWidget):
+        """Vector 3-banana Donkey Kong Bananza crest matching the in-game PS5 menu."""
+
+        def __init__(self, parent: QWidget | None = None) -> None:
+            super().__init__(parent)
+            self.setFixedSize(50, 44)
+
+        def paintEvent(self, event: Any) -> None:  # noqa: N802
+            del event
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+            def draw_banana(
+                p0: QPointF,
+                ctrl: QPointF,
+                p1: QPointF,
+                thickness: float,
+                bright: bool,
+            ) -> None:
+                path = QPainterPath()
+                path.moveTo(p0)
+                path.quadTo(ctrl, p1)
+                mid = QPointF(
+                    0.25 * p0.x() + 0.5 * ctrl.x() + 0.25 * p1.x(),
+                    0.25 * p0.y() + 0.5 * ctrl.y() + 0.25 * p1.y(),
+                )
+                tx = p1.x() - p0.x()
+                ty = p1.y() - p0.y()
+                length = max(1.0, (tx * tx + ty * ty) ** 0.5)
+                nx, ny = -ty / length, tx / length
+                if ny < 0:
+                    nx, ny = -nx, -ny
+                outer_ctrl = QPointF(
+                    ctrl.x() + nx * thickness,
+                    ctrl.y() + ny * thickness,
+                )
+                inner_ctrl = QPointF(
+                    mid.x() - nx * thickness * 0.18,
+                    mid.y() - ny * thickness * 0.18,
+                )
+                body = QPainterPath()
+                body.moveTo(p0)
+                body.quadTo(outer_ctrl, p1)
+                body.quadTo(inner_ctrl, p0)
+                body.closeSubpath()
+
+                grad = QLinearGradient(p0, p1)
+                grad.setColorAt(0.0, QColor("#e39d14"))
+                grad.setColorAt(0.45, QColor("#fde338" if bright else "#f6c62b"))
+                grad.setColorAt(1.0, QColor("#eaad19"))
+
+                painter.setPen(QPen(QColor("#231206"), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+                painter.setBrush(grad)
+                painter.drawPath(body)
+
+                # Highlight rib along upper banana curve
+                sheen = QPainterPath()
+                sheen.moveTo(QPointF(p0.x() + (p1.x() - p0.x()) * 0.22, p0.y() + (p1.y() - p0.y()) * 0.22))
+                sheen.quadTo(
+                    QPointF(outer_ctrl.x() * 0.72 + mid.x() * 0.28, outer_ctrl.y() * 0.72 + mid.y() * 0.28),
+                    QPointF(p0.x() + (p1.x() - p0.x()) * 0.80, p0.y() + (p1.y() - p0.y()) * 0.80),
+                )
+                painter.setPen(QPen(QColor(255, 252, 205, 165), 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawPath(sheen)
+
+                # Dark brown banana tip
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor("#6d360d"))
+                painter.drawEllipse(p1, 2.2, 2.2)
+
+            stem = QPointF(15.0, 9.0)
+            draw_banana(stem, QPointF(30.0, 12.0), QPointF(44.0, 22.0), 8.5, False)
+            draw_banana(QPointF(14.0, 10.0), QPointF(24.0, 21.0), QPointF(37.0, 34.0), 9.5, True)
+            draw_banana(QPointF(12.5, 11.0), QPointF(12.0, 26.0), QPointF(21.0, 40.0), 8.5, False)
+
+            # Joined woody stem cap at top-left of cluster
+            painter.setPen(QPen(QColor("#231206"), 1.6))
+            painter.setBrush(QColor("#7d4414"))
+            painter.drawRoundedRect(QRectF(9.5, 4.5, 8.5, 7.0), 2.5, 2.5)
+            painter.end()
+
+    def _make_ps_button_icon(shape: str, size: int = 20) -> QIcon:
+        """Render crisp PlayStation Square/Triangle/Circle/Cross vector badge icons."""
+        px = QPixmap(size, size)
+        px.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(px)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        # Dark circular badge backdrop for clear contrast on both dark & gold buttons
+        painter.setPen(QPen(QColor(255, 255, 255, 55), 1.0))
+        painter.setBrush(QColor("#18100a"))
+        painter.drawEllipse(QRectF(1.0, 1.0, size - 2.0, size - 2.0))
+
+        c = size / 2.0
+        r = size * 0.27
+        if shape == "square":
+            painter.setPen(QPen(QColor("#e882b8"), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(QRectF(c - r, c - r, r * 2.0, r * 2.0), 1.4, 1.4)
+        elif shape == "triangle":
+            painter.setPen(QPen(QColor("#46d6a6"), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            tri = QPainterPath()
+            tri.moveTo(c, c - r * 1.12)
+            tri.lineTo(c + r * 1.08, c + r * 0.88)
+            tri.lineTo(c - r * 1.08, c + r * 0.88)
+            tri.closeSubpath()
+            painter.drawPath(tri)
+        elif shape == "circle":
+            painter.setPen(QPen(QColor("#f66c60"), 2.0))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(QRectF(c - r, c - r, r * 2.0, r * 2.0))
+        elif shape == "cross":
+            painter.setPen(QPen(QColor("#70b4fc"), 2.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            painter.drawLine(QPointF(c - r, c - r), QPointF(c + r, c + r))
+            painter.drawLine(QPointF(c + r, c - r), QPointF(c - r, c + r))
+        painter.end()
+        return QIcon(px)
 
     class _BuilderWorker(QThread):
         """Background worker executing build, prompt generation, or FTP deployment."""
@@ -444,6 +573,9 @@ class PS5DkbBuilderWindow(QMainWindow):
         banner_lay = QHBoxLayout(banner)
         banner_lay.setContentsMargins(16, 10, 16, 10)
         banner_lay.setSpacing(12)
+
+        self.bananas_crest = _BananasCrestWidget(banner)
+        banner_lay.addWidget(self.bananas_crest, 0, Qt.AlignmentFlag.AlignVCenter)
 
         title_col = QVBoxLayout()
         title_col.setSpacing(2)
@@ -551,11 +683,13 @@ class PS5DkbBuilderWindow(QMainWindow):
 
         self.lbl_fg = QLabel()
         self.cmb_fg = QComboBox()
-        self.cmb_fg.addItems(["off", "fsr3"])
+        self.cmb_fg.addItem("Off", "off")
+        self.cmb_fg.addItem("2x (AMD FSR 3.1)", "fsr3")
 
         self.lbl_prompts_layout = QLabel()
         self.cmb_prompts_layout = QComboBox()
-        self.cmb_prompts_layout.addItems(["western", "nintendo"])
+        self.cmb_prompts_layout.addItem("PS5 Standard (✕ Confirm / ○ Cancel)", "western")
+        self.cmb_prompts_layout.addItem("Nintendo Layout (○ Confirm / ✕ Cancel)", "nintendo")
 
         cfg_grid.addWidget(self.lbl_res, 0, 0)
         cfg_grid.addWidget(self.cmb_res, 0, 1)
@@ -567,14 +701,12 @@ class PS5DkbBuilderWindow(QMainWindow):
         cfg_grid.addWidget(self.cmb_prompts_layout, 1, 3)
         root.addWidget(self.grp_cfg)
 
-        # 3. Custom Cover & Logo Artwork group (user-supplied, never bundled)
+        # 3. Custom Cover & Logo Artwork group (user-supplied, never bundled; auto-fitted internally)
         self.grp_art = QGroupBox()
         art_grid = QGridLayout(self.grp_art)
         art_grid.setHorizontalSpacing(10)
-        art_grid.setVerticalSpacing(8)
+        art_grid.setVerticalSpacing(10)
         art_grid.setColumnStretch(1, 1)
-        art_grid.setColumnStretch(3, 1)
-        art_grid.setColumnStretch(5, 1)
 
         self.lbl_cover_img = QLabel()
         self.txt_cover_img = QLineEdit()
@@ -586,58 +718,25 @@ class PS5DkbBuilderWindow(QMainWindow):
         self.btn_browse_logo = QPushButton()
         self.btn_browse_logo.clicked.connect(self._browse_logo_img)
 
-        self.lbl_art_fit = QLabel()
-        self.cmb_art_fit = QComboBox()
-        self.cmb_art_fit.addItems(["cover", "contain"])
-
-        self.lbl_art_zoom = QLabel()
-        self.spn_art_zoom = QDoubleSpinBox()
-        self.spn_art_zoom.setRange(1.0, 2.5)
-        self.spn_art_zoom.setSingleStep(0.05)
-        self.spn_art_zoom.setValue(1.0)
-
-        self.lbl_art_pan_y = QLabel()
-        self.spn_art_pan_y = QDoubleSpinBox()
-        self.spn_art_pan_y.setRange(-0.5, 0.5)
-        self.spn_art_pan_y.setSingleStep(0.05)
-        self.spn_art_pan_y.setValue(0.0)
-
-        self.lbl_logo_scale = QLabel()
-        self.spn_logo_scale = QDoubleSpinBox()
-        self.spn_logo_scale.setRange(0.25, 1.0)
-        self.spn_logo_scale.setSingleStep(0.05)
-        self.spn_logo_scale.setValue(0.86)
-
-        self.lbl_logo_off_y = QLabel()
-        self.spn_logo_off_y = QDoubleSpinBox()
-        self.spn_logo_off_y.setRange(-0.5, 0.5)
-        self.spn_logo_off_y.setSingleStep(0.05)
-        self.spn_logo_off_y.setValue(0.30)
+        self.lbl_art_auto = QLabel()
+        self.lbl_art_auto.setStyleSheet("color: #9e917b; font-size: 11px;")
+        self.lbl_art_auto.setWordWrap(True)
 
         art_grid.addWidget(self.lbl_cover_img, 0, 0)
-        art_grid.addWidget(self.txt_cover_img, 0, 1, 1, 4)
-        art_grid.addWidget(self.btn_browse_cover, 0, 5)
+        art_grid.addWidget(self.txt_cover_img, 0, 1)
+        art_grid.addWidget(self.btn_browse_cover, 0, 2)
         art_grid.addWidget(self.lbl_logo_img, 1, 0)
-        art_grid.addWidget(self.txt_logo_img, 1, 1, 1, 4)
-        art_grid.addWidget(self.btn_browse_logo, 1, 5)
-        art_grid.addWidget(self.lbl_art_fit, 2, 0)
-        art_grid.addWidget(self.cmb_art_fit, 2, 1)
-        art_grid.addWidget(self.lbl_art_zoom, 2, 2)
-        art_grid.addWidget(self.spn_art_zoom, 2, 3)
-        art_grid.addWidget(self.lbl_art_pan_y, 2, 4)
-        art_grid.addWidget(self.spn_art_pan_y, 2, 5)
-        art_grid.addWidget(self.lbl_logo_scale, 3, 0)
-        art_grid.addWidget(self.spn_logo_scale, 3, 1)
-        art_grid.addWidget(self.lbl_logo_off_y, 3, 2)
-        art_grid.addWidget(self.spn_logo_off_y, 3, 3)
+        art_grid.addWidget(self.txt_logo_img, 1, 1)
+        art_grid.addWidget(self.btn_browse_logo, 1, 2)
+        art_grid.addWidget(self.lbl_art_auto, 2, 0, 1, 2)
         self.btn_artwork = QPushButton()
         self.btn_artwork.setObjectName("primaryBtn")
         self.btn_artwork.clicked.connect(self._run_artwork)
-        art_grid.addWidget(self.btn_artwork, 3, 4, 1, 2)
+        art_grid.addWidget(self.btn_artwork, 2, 2)
         art_tab_lay.addWidget(self.grp_art)
         art_tab_lay.addStretch(1)
 
-        # 4. FTP group
+        # 4. FTP group (shader-cache/, prompts & game data are always included cleanly)
         self.grp_ftp = QGroupBox()
         ftp_grid = QGridLayout(self.grp_ftp)
         ftp_grid.setHorizontalSpacing(12)
@@ -655,12 +754,9 @@ class PS5DkbBuilderWindow(QMainWindow):
 
         self.chk_dry_run = QCheckBox()
         self.chk_force = QCheckBox()
-        self.chk_shaders = QCheckBox()
-        self.chk_shaders.setChecked(True)
-        self.chk_prompts = QCheckBox()
-        self.chk_prompts.setChecked(True)
-        self.chk_game = QCheckBox()
-        self.chk_game.setChecked(True)
+        self.lbl_ftp_mandatory = QLabel()
+        self.lbl_ftp_mandatory.setStyleSheet("color: #9e917b; font-size: 11px;")
+        self.lbl_ftp_mandatory.setWordWrap(True)
 
         ftp_grid.addWidget(self.lbl_host, 0, 0)
         ftp_grid.addWidget(self.txt_host, 0, 1)
@@ -668,12 +764,10 @@ class PS5DkbBuilderWindow(QMainWindow):
         ftp_grid.addWidget(self.spn_port, 0, 3)
         ftp_grid.addWidget(self.chk_dry_run, 1, 0, 1, 2)
         ftp_grid.addWidget(self.chk_force, 1, 2, 1, 2)
-        ftp_grid.addWidget(self.chk_shaders, 2, 0, 1, 2)
-        ftp_grid.addWidget(self.chk_prompts, 2, 2, 1, 2)
-        ftp_grid.addWidget(self.chk_game, 3, 0, 1, 4)
+        ftp_grid.addWidget(self.lbl_ftp_mandatory, 2, 0, 1, 4)
         root.addWidget(self.grp_ftp)
 
-        # Action buttons (always pinned and visible below cards)
+        # Action buttons with PlayStation □ △ ○ ✕ icons (always pinned and visible below cards)
         btn_row = QHBoxLayout()
         btn_row.setSpacing(10)
         self.btn_check = QPushButton()
@@ -683,12 +777,18 @@ class PS5DkbBuilderWindow(QMainWindow):
         self.btn_deploy = QPushButton()
         self.btn_deploy.setObjectName("primaryBtn")
 
+        self.btn_check.setIcon(_make_ps_button_icon("square"))
+        self.btn_build.setIcon(_make_ps_button_icon("triangle"))
+        self.btn_prompts.setIcon(_make_ps_button_icon("circle"))
+        self.btn_deploy.setIcon(_make_ps_button_icon("cross"))
+
         self.btn_check.clicked.connect(self._run_check)
         self.btn_build.clicked.connect(self._run_build)
         self.btn_prompts.clicked.connect(self._run_prompts)
         self.btn_deploy.clicked.connect(self._run_deploy)
 
         for btn in (self.btn_check, self.btn_build, self.btn_prompts, self.btn_deploy):
+            btn.setIconSize(QSize(20, 20))
             btn_row.addWidget(btn)
         outer_lay.addLayout(btn_row)
 
@@ -738,26 +838,26 @@ class PS5DkbBuilderWindow(QMainWindow):
         self.lbl_res.setText(t["res"])
         self.lbl_hz.setText(t["hz"])
         self.lbl_fg.setText(t["fg"])
+        self.cmb_fg.setItemText(0, t["fg_off"])
+        self.cmb_fg.setItemText(1, t["fg_fsr3"])
+        self.cmb_fg.setToolTip(t["fg_tooltip"])
         self.lbl_prompts_layout.setText(t["prompts_layout"])
+        self.cmb_prompts_layout.setItemText(0, t["prompt_western"])
+        self.cmb_prompts_layout.setItemText(1, t["prompt_nintendo"])
+        self.cmb_prompts_layout.setToolTip(t["prompts_tooltip"])
         self.grp_art.setTitle(t["grp_art"])
         self.lbl_cover_img.setText(t["cover_img"])
         self.btn_browse_cover.setText(t["browse"])
         self.lbl_logo_img.setText(t["logo_img"])
         self.btn_browse_logo.setText(t["browse"])
-        self.lbl_art_fit.setText(t["art_fit"])
-        self.lbl_art_zoom.setText(t["art_zoom"])
-        self.lbl_art_pan_y.setText(t["art_pan_y"])
-        self.lbl_logo_scale.setText(t["logo_scale"])
-        self.lbl_logo_off_y.setText(t["logo_off_y"])
+        self.lbl_art_auto.setText(t["art_auto_note"])
         self.btn_artwork.setText(t["btn_artwork"])
         self.grp_ftp.setTitle(t["grp_ftp"])
         self.lbl_host.setText(t["host"])
         self.lbl_port.setText(t["port"])
         self.chk_dry_run.setText(t["dry_run"])
         self.chk_force.setText(t["force"])
-        self.chk_shaders.setText(t["inc_shaders"])
-        self.chk_prompts.setText(t["inc_prompts"])
-        self.chk_game.setText(t["inc_game"])
+        self.lbl_ftp_mandatory.setText(t["ftp_mandatory_note"])
         self.btn_check.setText(t["btn_check"])
         self.btn_build.setText(t["btn_build"])
         self.btn_prompts.setText(t["btn_prompts"])
@@ -850,11 +950,6 @@ class PS5DkbBuilderWindow(QMainWindow):
         return ArtworkOptions(
             cover_image=Path(cover_txt) if cover_txt else None,
             logo_image=Path(logo_txt) if logo_txt else None,
-            fit_mode=self.cmb_art_fit.currentText(),
-            cover_zoom=float(self.spn_art_zoom.value()),
-            cover_offset_y=float(self.spn_art_pan_y.value()),
-            logo_scale=float(self.spn_logo_scale.value()),
-            logo_offset_y=float(self.spn_logo_off_y.value()),
         )
 
     def _current_keys_path(self) -> Path | None:
@@ -899,10 +994,8 @@ class PS5DkbBuilderWindow(QMainWindow):
         keys_path = self._current_keys_path()
         res = self.cmb_res.currentText()
         hz = int(self.cmb_hz.currentText())
-        fg = self.cmb_fg.currentText()
-        inc_prompts = self.chk_prompts.isChecked()
-        inc_shaders = self.chk_shaders.isChecked()
-        prompts_layout = self.cmb_prompts_layout.currentText()
+        fg = str(self.cmb_fg.currentData() or "off")
+        prompts_layout = str(self.cmb_prompts_layout.currentData() or "western")
         prompts_dir = default_cli_prompts_dir(prompts_layout)
         shaders_dir = default_shaders_dir()
         artwork_opts = self._current_artwork_options()
@@ -915,10 +1008,10 @@ class PS5DkbBuilderWindow(QMainWindow):
                 res=res,
                 hz=hz,
                 frame_gen=fg,
-                include_prompts=inc_prompts,
+                include_prompts=True,
                 prompts_layout=prompts_layout,
                 prompts_dir=prompts_dir,
-                include_shaders=inc_shaders,
+                include_shaders=True,
                 shaders_dir=shaders_dir,
                 artwork_options=artwork_opts,
                 keys_path=keys_path,
@@ -937,7 +1030,7 @@ class PS5DkbBuilderWindow(QMainWindow):
         game_source = Path(game_text).expanduser()
         title_dir = Path(self.txt_title_dir.text().strip() or str(default_title_dir()))
         keys_path = self._current_keys_path()
-        layout = self.cmb_prompts_layout.currentText()
+        layout = str(self.cmb_prompts_layout.currentData() or "western")
         out_dir = default_cli_prompts_dir(layout)
 
         def _task(log: Callable[[str], None]) -> str:
@@ -978,10 +1071,7 @@ class PS5DkbBuilderWindow(QMainWindow):
         port = int(self.spn_port.value())
         title_dir = Path(self.txt_title_dir.text().strip() or str(default_title_dir()))
         force = self.chk_force.isChecked()
-        inc_shaders = self.chk_shaders.isChecked()
-        inc_prompts = self.chk_prompts.isChecked()
-        inc_game = self.chk_game.isChecked()
-        prompts_layout = self.cmb_prompts_layout.currentText()
+        prompts_layout = str(self.cmb_prompts_layout.currentData() or "western")
         prompts_dir = default_cli_prompts_dir(prompts_layout)
         shaders_dir = default_shaders_dir()
 
@@ -993,9 +1083,9 @@ class PS5DkbBuilderWindow(QMainWindow):
                 prompts_dir=prompts_dir,
                 prompts_layout=prompts_layout,
                 shader_cache_dir=shaders_dir,
-                include_shaders=inc_shaders,
-                include_prompts=inc_prompts,
-                include_game=inc_game,
+                include_shaders=True,
+                include_prompts=True,
+                include_game=True,
                 force=force,
                 dry_run=dry_run,
                 progress_cb=log,

@@ -261,6 +261,13 @@ def test_builder_cli_appimage_mode_purity_cwd_anchoring_and_env_errors(
     assert builder_cli.default_cli_prompts_dir("nintendo") == tmp_path / "build" / "romfs-patches-ps-nintendo"
     assert builder_cli.default_shaders_dir() == tmp_path / "build" / "shader-cache"
 
+    # Launching the AppImage while inside an `out/` directory must never produce .../out/out/PPSA99200-vulkan.
+    out_cwd = tmp_path / "out"
+    out_cwd.mkdir(parents=True, exist_ok=True)
+    monkeypatch.chdir(out_cwd)
+    assert builder_cli.default_title_dir() == tmp_path / "out" / "PPSA99200-vulkan"
+    monkeypatch.chdir(tmp_path)
+
     # --dry-run in AppImage mode reads staged artifacts from Path.cwd().
     cwd_title = tmp_path / "out" / "PPSA99200-vulkan"
     (cwd_title / "sce_module").mkdir(parents=True)

@@ -425,6 +425,30 @@ static void row_ps5_fps_limit(void) {
     opt_choice_list("DKB_FPS_LIMIT", UI_MENU_FPS_LIMIT, vals, names, N, UI_MENU_DKB_FPS_LIMIT_DESC);
 }
 
+static void row_ps5_frame_gen(void) {
+    static const char *const vals[] = {"off", "2x"};
+    const char *names[] = {menu_text(UI_MENU_OFF), menu_text(UI_MENU_FRAME_GEN_2X)};
+    const char *cur_v = cfg_value("DKB_FRAME_GEN");
+    int cur = strcmp(cur_v, "off") ? 1 : 0;
+    double hz = gfx_window_refresh_hz();
+    bool is_60hz = hz <= 0.0 || hz < 90.0;
+    const char *note = (cur == 1 && is_60hz) ? menu_text(UI_MENU_FRAME_GEN_VSYNC) : nullptr;
+    if (opt_choice_list("DKB_FRAME_GEN", UI_MENU_FRAME_GEN, vals, names, 2, UI_MENU_FRAME_GEN_DESC, cur, note)) {
+        const char *next = cfg_value("DKB_FRAME_GEN");
+        if (strcmp(next, "off") != 0) {
+            cfg_set("DKB_FRAME_GEN_BY", "fsr3");
+            const char *lim = cfg_value("DKB_FPS_LIMIT");
+            int lim_v = atoi(lim);
+            if (is_60hz) {
+                if (lim_v != 30) cfg_set("DKB_FPS_LIMIT", "30");
+            } else if (!*lim || !strcmp(lim, "display") || lim_v > 60) {
+                cfg_set("DKB_FPS_LIMIT", "60");
+            }
+            opt_save_soon();
+        }
+    }
+}
+
 static void tab_display(float scale) {
     opt_begin("##ps5_display", scale);
     if (settings_section(UI_MENU_RESOLUTION_GROUP, "resolution", true)) {
@@ -435,8 +459,10 @@ static void tab_display(float scale) {
         opt_toggle("DKB_REALTIME", UI_MENU_DKB_REALTIME, UI_MENU_DKB_REALTIME_DESC);
     }
     if (settings_section(UI_MENU_DISPLAY_OUTPUT, "display_output")) {
-        /* Note: PS5 wsi_common_videoout only exposes VK_PRESENT_MODE_FIFO_KHR (hardware VSync),
-         * so non-functional Mailbox sync and Frame Generation toggles are omitted on PS5. */
+        /* Note: PS5 wsi_common_videoout only exposes VK_PRESENT_MODE_FIFO_KHR (hardware VSync);
+         * 2x AMD FSR 3.1 Frame Generation runs directly over FIFO via staged runtime pacing
+         * (30->60 FPS @ 60 Hz or up to 60->120 FPS @ 120 Hz). */
+        row_ps5_frame_gen();
         static const char *const perf_vals[] = {"off", "fps", "counter", "full"};
         const char *perf_names[] = {
             menu_text(UI_MENU_PERF_OFF),
@@ -942,6 +968,7 @@ static int g_perf_mode;   /* 0 off, 1 fps, 2 full, 4 counter */
 static std::atomic<int> g_perf_save;
 static uint64_t g_perf_last_ns, g_perf_win_ns, g_perf_max_ns;
 static int g_perf_frames;
+static double g_perf_shown_fps;
 static char g_perf_text[96];
 
 static int perf_mode_of(const char *s) {
@@ -965,12 +992,13 @@ static void perf_tick(uint64_t now) {
         int m = perf_mode_of(cfg_value("DKB_PERF_OVERLAY"));
         if (m != g_perf_mode) {
             g_perf_last_ns = 0;
+            g_perf_shown_fps = 0.0;
             g_perf_text[0] = 0;
             perfmon_mode(m == 4 ? 1 : m);
         }
         g_perf_mode = m;
     }
-    if (g_perf_mode != 1 && g_perf_mode != 4) return;
+    if (!g_perf_mode) return;
     uint64_t d = now - g_perf_last_ns;
     if (!g_perf_last_ns || d > 2000000000ull) {
         g_perf_win_ns = g_perf_max_ns = 0;
@@ -980,8 +1008,11 @@ static void perf_tick(uint64_t now) {
         g_perf_frames++;
         if (d > g_perf_max_ns) g_perf_max_ns = d;
         if (g_perf_win_ns >= 500000000ull) {
-            snprintf(g_perf_text, sizeof g_perf_text, g_perf_mode == 4 ? "%.0f" : menu_text(UI_PERF_LINE_FPS),
-                     g_perf_frames * 1e9 / g_perf_win_ns);
+            g_perf_shown_fps = g_perf_frames * 1e9 / g_perf_win_ns;
+            if (g_perf_mode == 1 || g_perf_mode == 4) {
+                snprintf(g_perf_text, sizeof g_perf_text,
+                         g_perf_mode == 4 ? "%.0f" : menu_text(UI_PERF_LINE_FPS), g_perf_shown_fps);
+            }
             g_perf_win_ns = g_perf_max_ns = 0;
             g_perf_frames = 0;
         }
@@ -1014,8 +1045,12 @@ static void perf_full_draw(const MenuTarget *t, float scale) {
     const ImVec4 text_c = rgb(245, 240, 228);
     const ImVec4 pic_c = rgb(164, 202, 255);
 
-    char b[64];
-    snprintf(b, sizeof b, "%.0f FPS  (%.1f ms)", s.fps, s.frame_ms_avg);
+    char b[80];
+    if (strcmp(cfg_value("DKB_FRAME_GEN"), "off") && g_perf_shown_fps > s.fps * 1.25 && s.fps > 1.0f) {
+        snprintf(b, sizeof b, "%.0f -> %.0f FPS  (%.1f ms)", s.fps, g_perf_shown_fps, s.frame_ms_avg);
+    } else {
+        snprintf(b, sizeof b, "%.0f FPS  (%.1f ms)", s.fps, s.frame_ms_avg);
+    }
     ImGui::TextColored(banana_c, "PS5  \xC2\xB7  %s", b);
 
     float top = s.frame_ms_max > 50 ? s.frame_ms_max : 50;

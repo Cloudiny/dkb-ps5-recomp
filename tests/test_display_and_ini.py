@@ -224,13 +224,15 @@ def _import_gen_ini():
 
 
 @pytest.mark.parametrize(
-    ("res", "hz", "frame_gen", "expected_fg", "expected_fg_by", "expected_present"),
+    ("res", "hz", "frame_gen", "expected_fg", "expected_fg_by", "expected_present", "expected_fps"),
     [
-        ("1920x1080", 60, "off", "off", "builtin", "fifo"),
-        ("2560x1440", 60, "off", "off", "builtin", "fifo"),
-        ("1920x1080", 120, "off", "off", "builtin", "fifo"),
-        ("2560x1440", 120, "fsr3", "2x", "fsr3", "mailbox"),
-        ("1920x1080", 120, "fsr3", "2x", "fsr3", "mailbox"),
+        ("1920x1080", 60, "off", "off", "builtin", "fifo", "60"),
+        ("2560x1440", 60, "off", "off", "builtin", "fifo", "60"),
+        ("1920x1080", 120, "off", "off", "builtin", "fifo", "120"),
+        ("2560x1440", 60, "fsr3", "2x", "fsr3", "mailbox", "30"),
+        ("1920x1080", 60, "fsr3", "2x", "fsr3", "mailbox", "30"),
+        ("2560x1440", 120, "fsr3", "2x", "fsr3", "mailbox", "60"),
+        ("1920x1080", 120, "fsr3", "2x", "fsr3", "mailbox", "60"),
     ],
 )
 def test_gen_ps5_dkb_ini_variants_are_valid_for_cfg_c(
@@ -240,6 +242,7 @@ def test_gen_ps5_dkb_ini_variants_are_valid_for_cfg_c(
     expected_fg: str,
     expected_fg_by: str,
     expected_present: str,
+    expected_fps: str,
 ) -> None:
     gen_ini = _import_gen_ini()
     caps = json.loads(CAPS_JSON.read_text(encoding="utf-8"))
@@ -268,6 +271,7 @@ def test_gen_ps5_dkb_ini_variants_are_valid_for_cfg_c(
     assert kv["FRAME_GEN"] == expected_fg
     assert kv["FRAME_GEN_BY"] == expected_fg_by
     assert kv["VK_PRESENT"] == expected_present
+    assert kv["FPS_LIMIT"] == expected_fps
     assert kv["PAD_PROMPTS"] == "playstation"
 
 
@@ -360,9 +364,16 @@ def test_ps5_default_ini_is_1440p_no_splash_and_menu_has_no_pc_controls() -> Non
     assert "int vk_splash_hold(" in splash_c
     assert "return 0;" in splash_c
 
-    # Non-functional FIFO-only FrameGen / Mailbox UI toggles omitted from PS5 Display tab
-    assert "row_ps5_frame_gen" not in menu_cpp
+    # PS5 FrameGen 2x is restored over FIFO via staged runtime overrides; Mailbox UI toggle remains omitted
+    assert "row_ps5_frame_gen" in menu_cpp
     assert 'opt_choice_list("DKB_VK_PRESENT"' not in menu_cpp
+
+    display_c = (PROJECT_ROOT / "ps5" / "dkb_display_ps5.c").read_text(encoding="utf-8")
+    assert "DKB_FRAME_GEN" in display_c
+
+    build_rt = (PROJECT_ROOT / "scripts" / "build_runtime_ps5.py").read_text(encoding="utf-8")
+    assert 'rel == "vk_framegen.c"' in build_rt
+    assert 'rel == "vk_present.c"' in build_rt
 
     # Clean PS5 Shell exit via sceSystemServiceLoadExec("exit", NULL) avoids CE-108255-1
     plat_c = (PROJECT_ROOT / "ps5" / "dkb_platform_ps5.c").read_text(encoding="utf-8")
