@@ -2,8 +2,8 @@
 
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![Target: PlayStation 5 (RADV NAVI21)](https://img.shields.io/badge/Target-PS5%20Fat%2FSlim%20(RADV%20NAVI21)-00439C.svg)](docs/ARCHITECTURE.en.md)
-[![1080p: 54.4-57.9 FPS](https://img.shields.io/badge/1080p%203D-54.4--57.9%20FPS-22c55e.svg)](docs/phases/PHASE_5_LIVE_CONSOLE_BRINGUP.md)
-[![1440p: 50.5-56.0 FPS](https://img.shields.io/badge/1440p%203D-50.5--56.0%20FPS-f59e0b.svg)](docs/phases/PHASE_5_LIVE_CONSOLE_BRINGUP.md)
+[![1080p: 54.4-57.9 FPS](https://img.shields.io/badge/1080p%203D-54.4--57.9%20FPS-22c55e.svg)](docs/ARCHITECTURE.en.md)
+[![1440p: 50.5-56.0 FPS](https://img.shields.io/badge/1440p%203D-50.5--56.0%20FPS-f59e0b.svg)](docs/ARCHITECTURE.en.md)
 
 > Native PlayStation 5 (Fat/Slim) port of the static *Donkey Kong Bananza* recompilation built on [`dkb-pc-recomp`](https://github.com/Lucas-blip-png/dkb-pc-recomp) (`v0.5.2`, `bananza` branch, commit `06a12b7`). Verified on real PS5 hardware at **1080p (`54.4–57.9 FPS`)** and **1440p (`50.5–56.0 FPS`)** with `0` offline shader misses and per-user PS5 save isolation.
 
@@ -74,19 +74,6 @@ git clone https://github.com/Cloudiny/dkb-ps5-recomp.git && cd dkb-ps5-recomp
 
 ---
 
-## Phase Status
-
-| Phase | Scope | Tag | Verified Artifacts & Results |
-|---|---|---|---|
-| **Phase 0** | PS5 Toolchain + `smoke/dkb_ps5_smoke.c` | `phase-0-verified` | `docs/ps5_vk_caps.json` (`UMA_ZERO_COPY_OK`, `shadow_on = 0`) |
-| **Phase 1** | PS5 Platform + DMEM/FMEM + headless `nnMain` | `phase-1-verified` | `build/libdkbrt_headless_ps5.a`, `out/PPSA99200-headless/eboot.bin` |
-| **Phase 2** | RADV `NAVI21` Shaders, `VK_KHR_display`, `dkb.ini`, ASTC→BC1/BC3, FSR 3.1 | `phase-2-verified` | `effective_ps5_xlate_id`, `dkb_vk_dispatch.c`, `dkb_display_ps5.c` |
-| **Phase 3** | DualSense 1P/2P + SixAxis, Audio `240↔256`, VP9, FG/FSR4, `PS5DkbBuilder` | `phase-3-verified` | `127` TUs, `eboot.bin` (`integrity: valid`, `0` unresolved `U`), `builder/` |
-| **Phase 4** | NativeAOT `dkb_xlate`, PS prompts, Linux x86_64 AppImage | `phase-4-verified` | `build/xlate/dkb_xlate`, `PS5DkbBuilder-v0.1.0-linux-x64.AppImage` |
-| **Phase 5** | Live PS5 3D Bring-Up (1080p & 1440p), UMA Zero-Copy, 0-Miss Offline Shaders, Obsidian & Gold GUI, Dynamic Storage | `phase-5-live-3d-verified` / `v0.1.0` | **1080p:** `54.4–57.9 FPS` (`6,031 MiB` DMEM free) · **1440p:** `50.5–56.0 FPS` (`GPU busy 5.38 ms`, `0.00 ms` waits, `5,726 MiB` DMEM free) · **`0` offline shader misses** |
-
----
-
 ## `PS5DkbBuilder` — Quickstart
 
 1. **Run hygiene & full test suite:**
@@ -135,13 +122,6 @@ git clone https://github.com/Cloudiny/dkb-ps5-recomp.git && cd dkb-ps5-recomp
 | **Credits & Licenses** | [CREDITS.md](CREDITS.md) · [LICENSE](LICENSE) | [CREDITS.md](CREDITS.md) · [LICENSE](LICENSE) |
 | **Master Architecture** | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | [docs/ARCHITECTURE.en.md](docs/ARCHITECTURE.en.md) |
 | **Port Inventory** | [docs/PORT_INVENTORY.md](docs/PORT_INVENTORY.md) | [docs/PORT_INVENTORY.en.md](docs/PORT_INVENTORY.en.md) |
-| **Switch → PS5 Golden Rule Playbook** | [PS5_AUTONOMOUS_PORTING_GOLDEN_RULE.es.md](docs/PS5_AUTONOMOUS_PORTING_GOLDEN_RULE.es.md) | [PS5_AUTONOMOUS_PORTING_GOLDEN_RULE.md](docs/PS5_AUTONOMOUS_PORTING_GOLDEN_RULE.md) |
-| **Phase 0 — Toolchain & Hardware Smoke** | [PHASE_0_TOOLCHAIN_SMOKE.md](docs/phases/PHASE_0_TOOLCHAIN_SMOKE.md) | [PHASE_0_TOOLCHAIN_SMOKE.en.md](docs/phases/PHASE_0_TOOLCHAIN_SMOKE.en.md) |
-| **Phase 1 — Platform, Memory & Headless** | [PHASE_1_PLATFORM_HEADLESS.md](docs/phases/PHASE_1_PLATFORM_HEADLESS.md) | [PHASE_1_PLATFORM_HEADLESS.en.md](docs/phases/PHASE_1_PLATFORM_HEADLESS.en.md) |
-| **Phase 2 — Shaders & RADV Frame** | [PHASE_2_SHADERS_RADV_FRAME.md](docs/phases/PHASE_2_SHADERS_RADV_FRAME.md) | [PHASE_2_SHADERS_RADV_FRAME.en.md](docs/phases/PHASE_2_SHADERS_RADV_FRAME.en.md) |
-| **Phase 3 — DualSense, Audio/Video, FG & Builder** | [PHASE_3_DUALSENSE_FG_BUILDER.md](docs/phases/PHASE_3_DUALSENSE_FG_BUILDER.md) | [PHASE_3_DUALSENSE_FG_BUILDER.en.md](docs/phases/PHASE_3_DUALSENSE_FG_BUILDER.en.md) |
-| **Phase 4 — Production AppImage & Packaging** | [PHASE_4_PRODUCTION_PACKAGING.md](docs/phases/PHASE_4_PRODUCTION_PACKAGING.md) | [PHASE_4_PRODUCTION_PACKAGING.en.md](docs/phases/PHASE_4_PRODUCTION_PACKAGING.en.md) |
-| **Phase 5 — Live PS5 1080p/1440p Bring-Up** | [PHASE_5_LIVE_CONSOLE_BRINGUP.es.md](docs/phases/PHASE_5_LIVE_CONSOLE_BRINGUP.es.md) | [PHASE_5_LIVE_CONSOLE_BRINGUP.md](docs/phases/PHASE_5_LIVE_CONSOLE_BRINGUP.md) |
 
 ---
 
