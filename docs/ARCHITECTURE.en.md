@@ -6,7 +6,6 @@
 - **Upstream Base:** `dkb-pc-recomp` v0.5.2 (`bananza` branch, commit `06a12b7`)
 - **SDK & Compiler:** `third_party/ps5-sdk/`, `clang 23.1.5`, target `x86_64-sie-ps5`, `-march=znver2`, static Mesa RADV `NAVI21` (`libvulkan_radeon.ps5.a`)
 - **Title ID:** `PPSA99200` · **License:** `GPL-3.0-or-later` · **Assets in Repo:** Zero copyrighted game files or keys
-- **Formal Specification:** [2026-11-27-dkb-ps5-architecture-design.md](superpowers/specs/2026-11-27-dkb-ps5-architecture-design.md)
 
 ---
 
@@ -43,17 +42,6 @@ flowchart TD
     C2_VK --> C3_RADV
     C2_VK --> C3_FG
 ```
-
-### Phase Index & Living Documentation
-
-| Phase | Core Scope | Status | Document | Rollback Checkpoint |
-|---|---|---|---|---|
-| **Phase 0** | `x86_64-sie-ps5` toolchain, `ps5-dkb.ld`, `param.json`, and `smoke/dkb_ps5_smoke.c` (`vk_caps` + `VK_EXT_external_memory_host`) | `phase-0-verified` | [PHASE_0_TOOLCHAIN_SMOKE.en.md](phases/PHASE_0_TOOLCHAIN_SMOKE.en.md) | `phase-0-verified` |
-| **Phase 1** | `dkb_platform_ps5.c`, `dkb_mem_ps5.c` (DMEM/FMEM, 2-level sparse page table, `--wrap=malloc`, `16 KiB` protection) and headless `nnMain` boot | `phase-1-verified` | [PHASE_1_PLATFORM_HEADLESS.en.md](phases/PHASE_1_PLATFORM_HEADLESS.en.md) | `phase-1-verified` |
-| **Phase 2** | `dkb_vk_dispatch.c`, `dkb_display_ps5.c`, `shader-cache.pack`, `dkb_radv_fixes.h`, `vk_astc_bc1.c`, `vk_fsr3*`, `DKB_SKIP_SHADER` + `vk_crumbs.c` | `phase-2-verified` | [PHASE_2_SHADERS_RADV_FRAME.en.md](phases/PHASE_2_SHADERS_RADV_FRAME.en.md) | `phase-2-verified` |
-| **Phase 3** | `dkb_input_ps5.c`, `dkb_audio_ps5.c`, `dkb_video_ps5.c`, `dkb_fg_bridge.c` (neural FG 2x/3x + FSR 4.1.2 Lite) and `PS5DkbBuilder` (`builder/`) | `phase-3-verified` | [PHASE_3_DUALSENSE_FG_BUILDER.en.md](phases/PHASE_3_DUALSENSE_FG_BUILDER.en.md) | `phase-3-verified` |
-| **Phase 4** | NativeAOT `dkb_xlate` (`.NET 10.0.114`), PS prompts (`western` + `nintendo`), `scripts/make_appimage.py`, and `PS5DkbBuilder-v0.1.0-linux-x64.AppImage` (`0` game files) | `phase-4-verified` | [PHASE_4_PRODUCTION_PACKAGING.en.md](phases/PHASE_4_PRODUCTION_PACKAGING.en.md) | `phase-4-verified` |
-| **Phase 5** | Live PS5 1080p & 1440p 3D gameplay bring-up, `DKB_SHADOW=0` zero-copy UMA, 0-miss offline shaders, per-user saves, Obsidian & Gold GUI (Folder/File + 4K BC7 DDS cover) | `phase-5-live-3d-verified` | [PHASE_5_LIVE_CONSOLE_BRINGUP.md](phases/PHASE_5_LIVE_CONSOLE_BRINGUP.md) | `phase-5-live-3d-verified` |
 
 ---
 
@@ -127,22 +115,13 @@ python3 scripts/make_appimage.py
 | Parallel replay passes (`REPLAY_THREADS > 0`) | 1024 `ParSnap` snapshots + secondary CB timeouts | `DKB_REPLAY_THREADS=0` (`replay_threads = 0`) | Deterministic single-thread replay |
 | Variable subgroup sizes on RDNA 2 | Compute/reduction divergence | `DKB_VK_SUBGROUP_PIN=1` (`vk_subgroup_pin = 1`, Wave32) | Locked when capturing `vk_caps` |
 | ASTC textures on AMD hardware | Overhead or missing native HW decode | `DKB_ASTC_BC=1`, `astc_bc = 1`, `astc_bc1 = 1` (`vk_astc_bc1.c`) | GPU BC1/BC3 transcoding |
-| `VK_EXT_external_memory_host` absent or misaligned | Rejection at `vk_device.c:243` | Validated in `smoke/dkb_ps5_smoke.c` (Phase 0) | Fallback to `shadow_on = 1` (`shadow_pool` in `vk_memory.c:186,222`) |
+| `VK_EXT_external_memory_host` absent or misaligned | Rejection at `vk_device.c:243` | Validated in `smoke/dkb_ps5_smoke.c` | Fallback to `shadow_on = 1` (`shadow_pool` in `vk_memory.c:186,222`) |
 | `VK_ERROR_DEVICE_LOST` in a specific shader | Untraceable GPU hang | `VK_AMD_buffer_marker` (`vk_crumbs.c`) + watchdog | `DKB_SKIP_SHADER` to isolate culprit shader |
 
 ---
 
-## 4. Phased Rollback Protocol
+## 4. Runtime Fallback Switches (`dkb.ini`)
 
-Each phase terminates at an atomic checkpoint with an immutable git tag (`phase-<N>-verified`) plus compile-time/runtime toggles to roll back regressions without undoing earlier stable milestones.
-
-1. **Isolation Rule:** No change in a higher phase may break public APIs of lower layers without first updating its phase doc and re-running the prior exit gate.
-2. **Immediate Runtime Rollback (`dkb.ini`):**
-   - Signal preemption issue (`plat_intr_stop`) → `async_preempt = 0`.
-   - `16 KiB` write-watch overhead → switch `plat_mem_written()` to `UINT64_MAX` (safe untracked mode).
-   - Regression in FSR 4.1.2 Lite / neural FG / HDR10 → `upscaler = fsr3`, `frame_gen = off`, `hdr = 0` (or compile flags `DKB_PS5_ENABLE_FSR4_LITE=0`, `DKB_PS5_ENABLE_NEURAL_FG=0`).
-3. **Git Tag Rollback:**
-   - Phase 1 regression → revert to `phase-0-verified` (toolchain + `smoke/dkb_ps5_smoke.c` intact).
-   - Phase 2 regression → revert to `phase-1-verified` (headless `nnMain` + memory manager verified).
-   - Phase 3 regression → revert to `phase-2-verified` (first frame and stable RADV playable path).
-   - Phase 4 / AppImage regression → revert to `phase-3-verified`.
+1. Disable signal preemption (`plat_intr_stop`) → `async_preempt = 0`.
+2. Disable `16 KiB` write-watch tracking → switch `plat_mem_written()` to `UINT64_MAX` (untracked mode).
+3. Disable FSR 4.1.2 Lite / neural FG / HDR10 → `upscaler = fsr3`, `frame_gen = off`, `hdr = 0` (or compile flags `DKB_PS5_ENABLE_FSR4_LITE=0`, `DKB_PS5_ENABLE_NEURAL_FG=0`).
