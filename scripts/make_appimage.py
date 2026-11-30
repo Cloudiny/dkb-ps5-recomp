@@ -91,7 +91,12 @@ def assert_appdir_clean(appdir: Path) -> None:
             if reason is not None:
                 raise RuntimeError(f"AppDir hygiene violation: {reason}")
             if fpath.is_file() and not fpath.is_symlink():
-                if rel.startswith("usr/share/dkb-ps5-recomp/third_party/dkb-pc-recomp/"):
+                if rel.startswith(
+                    (
+                        "usr/share/dkb-ps5-recomp/third_party/dkb-pc-recomp/",
+                        "usr/share/dkb-ps5-recomp/third_party/ps5-sdk/",
+                    )
+                ):
                     continue
                 try:
                     text = fpath.read_text(encoding="utf-8")
@@ -271,6 +276,11 @@ def stage_appdir(
             symlinks=True,
             ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
         )
+        sdk_sce_sys = share_root / "third_party" / "ps5-sdk" / "kit" / "title" / "sce_sys"
+        if sdk_sce_sys.is_dir():
+            for pat in ("*.png", "*.dds"):
+                for fp in sdk_sce_sys.glob(pat):
+                    fp.unlink(missing_ok=True)
 
     _write_icon(appdir)
     _write_desktop(appdir)
