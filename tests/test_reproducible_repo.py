@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import hashlib
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -51,6 +52,36 @@ def test_appdir_bundles_vendored_upstream_cleanly(tmp_path: Path) -> None:
     assert (up / "runtime" / "cfg.c").is_file()
     assert (up / "tools" / "dkb_ps_prompts.py").is_file()
     assert (up / "LICENSE").is_file()
+
+
+def test_appdir_bundle_sdk_succeeds_and_strips_sample_art(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_sdk = tmp_path / "sdk"
+    (fake_sdk / "tools" / "bin").mkdir(parents=True)
+    (fake_sdk / "tools" / "bin" / "clang").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    (fake_sdk / "kit" / "title" / "sce_sys").mkdir(parents=True)
+    (fake_sdk / "kit" / "kit.json").write_text('{"target_flags": [], "link": {}}', encoding="utf-8")
+    (fake_sdk / "kit" / "title" / "sce_sys" / "icon0.png").write_bytes(b"PNG")
+    (fake_sdk / "kit" / "title" / "sce_sys" / "pic0.dds").write_bytes(b"DDS")
+
+    fake_proj = tmp_path / "proj"
+    for d in ("builder", "scripts", "ps5", "docs"):
+        shutil.copytree(PROJECT_ROOT / d, fake_proj / d, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    for f in ("LICENSE", "README.md", "CREDITS.md"):
+        shutil.copy2(PROJECT_ROOT / f, fake_proj / f)
+    (fake_proj / "third_party").mkdir()
+    shutil.copytree(fake_sdk, fake_proj / "third_party" / "ps5-sdk")
+
+    monkeypatch.setattr(make_appimage, "PROJECT_ROOT", fake_proj)
+    appdir = make_appimage.stage_appdir(
+        tmp_path / "AppDir",
+        bundle_sdk=True,
+        bundle_xlate=False,
+        bundle_runtime_lib=False,
+    )
+    sdk_out = appdir / "usr" / "share" / "dkb-ps5-recomp" / "third_party" / "ps5-sdk"
+    assert (sdk_out / "kit" / "kit.json").is_file()
+    assert not (sdk_out / "kit" / "title" / "sce_sys" / "icon0.png").exists()
+    assert not (sdk_out / "kit" / "title" / "sce_sys" / "pic0.dds").exists()
 
 
 def test_setup_ps5_sdk_download_verifies_sha256_and_extracts(tmp_path: Path) -> None:
