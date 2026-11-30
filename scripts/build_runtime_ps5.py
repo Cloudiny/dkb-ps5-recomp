@@ -19,10 +19,15 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _ENV_UPSTREAM = os.environ.get("DKB_UPSTREAM_SRC", "").strip()
 _ENV_SDK = os.environ.get("DKB_PS5_SDK_SRC", "").strip()
+_VENDORED_UPSTREAM = PROJECT_ROOT / "third_party" / "dkb-pc-recomp"
 UPSTREAM_RUNTIME = (
     Path(_ENV_UPSTREAM).expanduser().resolve() / "runtime"
     if _ENV_UPSTREAM
-    else PROJECT_ROOT.parent / "dkb-pc-recomp" / "runtime"
+    else (
+        _VENDORED_UPSTREAM / "runtime"
+        if _VENDORED_UPSTREAM.is_dir()
+        else PROJECT_ROOT.parent / "dkb-pc-recomp" / "runtime"
+    )
 )
 PS5_DIR = PROJECT_ROOT / "ps5"
 PS5_INCLUDE_DIR = PS5_DIR / "include"

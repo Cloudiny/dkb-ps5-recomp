@@ -13,7 +13,8 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_VK_CORE_H = PROJECT_ROOT / "build" / "ps5-headers" / "vulkan" / "vulkan_core.h"
 DEFAULT_VMA_H = PROJECT_ROOT / "build" / "ps5-headers" / "vma" / "vk_mem_alloc.h"
-DEFAULT_RUNTIME_DIR = PROJECT_ROOT.parent / "dkb-pc-recomp" / "runtime"
+_VENDORED_RUNTIME = PROJECT_ROOT / "third_party" / "dkb-pc-recomp" / "runtime"
+DEFAULT_RUNTIME_DIR = _VENDORED_RUNTIME if _VENDORED_RUNTIME.is_dir() else (PROJECT_ROOT.parent / "dkb-pc-recomp" / "runtime")
 DEFAULT_OUT_C = PROJECT_ROOT / "ps5" / "dkb_vk_dispatch.c"
 
 ESSENTIAL_VK_SYMBOLS: tuple[str, ...] = (

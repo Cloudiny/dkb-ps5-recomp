@@ -26,6 +26,9 @@ def _resolve_upstream_root() -> Path:
     env_upstream = os.environ.get("DKB_UPSTREAM_SRC", "").strip()
     if env_upstream:
         return Path(env_upstream).expanduser().resolve()
+    vendored = PROJECT_ROOT / "third_party" / "dkb-pc-recomp"
+    if vendored.is_dir():
+        return vendored
     return PROJECT_ROOT.parent / "dkb-pc-recomp"
 
 

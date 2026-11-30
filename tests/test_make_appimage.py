@@ -103,6 +103,8 @@ def test_stage_appdir_hygiene_and_desktop(tmp_path: Path) -> None:
             fpath = Path(root) / fname
             rel = fpath.relative_to(appdir).as_posix()
             assert not _is_forbidden_artifact_path(rel), f"Forbidden game/key artifact in AppDir: {rel}"
+            if rel.startswith("usr/share/dkb-ps5-recomp/third_party/dkb-pc-recomp/"):
+                continue
             try:
                 text = fpath.read_text(encoding="utf-8")
             except (UnicodeDecodeError, OSError):
@@ -284,6 +286,7 @@ def test_builder_cli_appimage_mode_purity_cwd_anchoring_and_env_errors(
     fake_img.write_text("img", encoding="utf-8")
 
     monkeypatch.setattr(builder_cli, "SDK_DIR", tmp_path / "missing-sdk")
+    monkeypatch.setattr(builder_cli, "VENDORED_UPSTREAM_ROOT", tmp_path / "missing-vendored")
     monkeypatch.setattr(builder_cli, "UPSTREAM_ROOT", tmp_path / "missing-upstream")
     monkeypatch.delenv("DKB_PS5_SDK_SRC", raising=False)
     monkeypatch.delenv("DKB_UPSTREAM_SRC", raising=False)
@@ -312,6 +315,7 @@ def test_builder_cli_appimage_mode_purity_cwd_anchoring_and_env_errors(
 
     # --build in AppImage mode without valid SDK / upstream prints clear localized guidance.
     monkeypatch.setattr(builder_cli, "SDK_DIR", tmp_path / "missing-sdk")
+    monkeypatch.setattr(builder_cli, "VENDORED_UPSTREAM_ROOT", tmp_path / "missing-vendored")
     monkeypatch.setattr(builder_cli, "UPSTREAM_ROOT", tmp_path / "missing-upstream")
     monkeypatch.delenv("DKB_PS5_SDK_SRC", raising=False)
     monkeypatch.delenv("DKB_UPSTREAM_SRC", raising=False)

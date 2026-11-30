@@ -22,7 +22,8 @@ LLVM_NM = SDK_DIR / "tools" / "bin" / "llvm-nm"
 STAGED_HEADERS_DIR = PROJECT_ROOT / "build" / "ps5-headers"
 VK_CORE_H = STAGED_HEADERS_DIR / "vulkan" / "vulkan_core.h"
 VMA_H = STAGED_HEADERS_DIR / "vma" / "vk_mem_alloc.h"
-UPSTREAM_RUNTIME_DIR = PROJECT_ROOT.parent / "dkb-pc-recomp" / "runtime"
+_VENDORED_UPSTREAM = PROJECT_ROOT / "third_party" / "dkb-pc-recomp"
+UPSTREAM_RUNTIME_DIR = (_VENDORED_UPSTREAM if _VENDORED_UPSTREAM.is_dir() else (PROJECT_ROOT.parent / "dkb-pc-recomp")) / "runtime"
 
 LEGACY_TOKENS: tuple[str, ...] = (
     "o" "ot",

@@ -91,6 +91,8 @@ def assert_appdir_clean(appdir: Path) -> None:
             if reason is not None:
                 raise RuntimeError(f"AppDir hygiene violation: {reason}")
             if fpath.is_file() and not fpath.is_symlink():
+                if rel.startswith("usr/share/dkb-ps5-recomp/third_party/dkb-pc-recomp/"):
+                    continue
                 try:
                     text = fpath.read_text(encoding="utf-8")
                 except (UnicodeDecodeError, OSError):
@@ -217,6 +219,20 @@ def stage_appdir(
     shutil.copy2(PROJECT_ROOT / "docs" / "ps5_vk_caps.json", share_root / "docs" / "ps5_vk_caps.json")
     shutil.copy2(PROJECT_ROOT / "LICENSE", share_root / "LICENSE")
     shutil.copy2(PROJECT_ROOT / "README.md", share_root / "README.md")
+    if (PROJECT_ROOT / "CREDITS.md").is_file():
+        shutil.copy2(PROJECT_ROOT / "CREDITS.md", share_root / "CREDITS.md")
+
+    vendored_upstream = PROJECT_ROOT / "third_party" / "dkb-pc-recomp"
+    if vendored_upstream.is_dir():
+        up_dst = share_root / "third_party" / "dkb-pc-recomp"
+        up_dst.mkdir(parents=True, exist_ok=True)
+        for sub in ("recomp", "runtime", "tools"):
+            if (vendored_upstream / sub).is_dir():
+                _copy_clean_tree(vendored_upstream / sub, up_dst / sub)
+        for fname in ("LICENSE", "LICENSE-MIT", "THIRD_PARTY_NOTICES.md", "VERSION"):
+            fp = vendored_upstream / fname
+            if fp.is_file():
+                shutil.copy2(fp, up_dst / fname)
 
     if bundle_runtime_lib:
         runtime_a = PROJECT_ROOT / "build" / "libdkbrt_ps5.a"
@@ -407,8 +423,11 @@ def prepare_build_prerequisites(
     if need_runtime_lib:
         sdk_dir = Path(os.environ.get("DKB_PS5_SDK_SRC", "").strip() or (PROJECT_ROOT / "third_party" / "ps5-sdk"))
         if not (sdk_dir / "kit" / "kit.json").is_file():
-            print("[bootstrap] Setting up PS5 SDK into third_party/ps5-sdk/...")
-            subprocess.run([sys.executable, str(scripts_dir / "setup_ps5_sdk.py")], cwd=PROJECT_ROOT, check=True)
+            print("[bootstrap] Downloading/setting up PS5 SDK into third_party/ps5-sdk/...")
+            dl_cmd = [sys.executable, str(scripts_dir / "setup_ps5_sdk.py")]
+            if not os.environ.get("DKB_PS5_SDK_SRC", "").strip():
+                dl_cmd.append("--download")
+            subprocess.run(dl_cmd, cwd=PROJECT_ROOT, check=True)
         print("[bootstrap] Ensuring static PS5 Vulkan runtime (build/libdkbrt_ps5.a) is up-to-date...")
         subprocess.run(
             [sys.executable, str(scripts_dir / "build_runtime_ps5.py"), "--mode", "vulkan"],
