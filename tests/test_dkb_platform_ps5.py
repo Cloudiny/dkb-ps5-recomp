@@ -18,7 +18,8 @@ LLD = TOOLS_DIR / "ld.lld"
 LLVM_NM = TOOLS_DIR / "llvm-nm"
 DEFAULT_STAGED_DIR = PROJECT_ROOT / "build" / "ps5-headers"
 
-UPSTREAM_RUNTIME = PROJECT_ROOT.parent / "dkb-pc-recomp" / "runtime"
+_VENDORED_UPSTREAM = PROJECT_ROOT / "third_party" / "dkb-pc-recomp"
+UPSTREAM_RUNTIME = (_VENDORED_UPSTREAM if _VENDORED_UPSTREAM.is_dir() else (PROJECT_ROOT.parent / "dkb-pc-recomp")) / "runtime"
 PLATFORM_H = UPSTREAM_RUNTIME / "platform" / "platform.h"
 COMMON_C = UPSTREAM_RUNTIME / "platform" / "common.c"
 

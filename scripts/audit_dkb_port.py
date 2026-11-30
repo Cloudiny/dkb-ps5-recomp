@@ -175,12 +175,15 @@ def _display_path(path: Path) -> str:
 
 
 def resolve_upstream_root(explicit: Path | None) -> Path:
-    """Resolve the upstream dkb-pc-recomp directory from CLI arg, DKB_UPSTREAM_SRC, or ../dkb-pc-recomp."""
+    """Resolve upstream dkb-pc-recomp from CLI arg, DKB_UPSTREAM_SRC, third_party/, or ../dkb-pc-recomp."""
     if explicit is not None:
         return explicit.expanduser().resolve()
     env_val = os.environ.get("DKB_UPSTREAM_SRC", "").strip()
     if env_val:
         return Path(env_val).expanduser().resolve()
+    vendored = PROJECT_ROOT / "third_party" / "dkb-pc-recomp"
+    if vendored.is_dir():
+        return vendored.resolve()
     return (PROJECT_ROOT.parent / "dkb-pc-recomp").resolve()
 
 

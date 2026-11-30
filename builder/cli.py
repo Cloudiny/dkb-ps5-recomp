@@ -30,7 +30,8 @@ from builder.ftp_deploy import (
     storage_paths,
 )
 
-UPSTREAM_ROOT = PROJECT_ROOT.parent / "dkb-pc-recomp"
+VENDORED_UPSTREAM_ROOT = PROJECT_ROOT / "third_party" / "dkb-pc-recomp"
+UPSTREAM_ROOT = VENDORED_UPSTREAM_ROOT if VENDORED_UPSTREAM_ROOT.is_dir() else (PROJECT_ROOT.parent / "dkb-pc-recomp")
 SDK_DIR = PROJECT_ROOT / "third_party" / "ps5-sdk"
 HEADERS_DIR = PROJECT_ROOT / "build" / "ps5-headers"
 CAPS_PATH = PROJECT_ROOT / "docs" / "ps5_vk_caps.json"
@@ -138,15 +139,21 @@ def resolve_sdk_dir() -> Path:
 
 
 def resolve_upstream_root() -> Path:
-    """Resolve upstream dkb-pc-recomp via DKB_UPSTREAM_SRC, sibling path, or AppImage ancestor dirs."""
+    """Resolve upstream dkb-pc-recomp via DKB_UPSTREAM_SRC, vendored third_party, sibling path, or AppImage ancestor dirs."""
     env_upstream = os.environ.get("DKB_UPSTREAM_SRC", "").strip()
     if env_upstream:
         return Path(env_upstream).expanduser()
+    if _is_valid_upstream(VENDORED_UPSTREAM_ROOT) or VENDORED_UPSTREAM_ROOT.exists():
+        return VENDORED_UPSTREAM_ROOT
     if UPSTREAM_ROOT.exists():
         return UPSTREAM_ROOT
     if is_appimage_mode():
+        app_root = Path(os.environ.get("DKB_APPIMAGE_ROOT", ""))
+        app_vendored = app_root / "third_party" / "dkb-pc-recomp"
+        if _is_valid_upstream(app_vendored) or app_vendored.exists():
+            return app_vendored
         for root in _appimage_search_roots():
-            for cand in (root / "dkb-pc-recomp", root.parent / "dkb-pc-recomp"):
+            for cand in (root / "third_party" / "dkb-pc-recomp", root / "dkb-pc-recomp", root.parent / "dkb-pc-recomp"):
                 if _is_valid_upstream(cand) or cand.exists():
                     return cand
     return UPSTREAM_ROOT

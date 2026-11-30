@@ -11,7 +11,8 @@ SDK_DIR = PROJECT_ROOT / "third_party" / "ps5-sdk"
 KIT_DIR = SDK_DIR / "kit"
 CLANG = SDK_DIR / "tools" / "bin" / "clang"
 STAGED_HEADERS_DIR = PROJECT_ROOT / "build" / "ps5-headers"
-UPSTREAM_RUNTIME_DIR = PROJECT_ROOT.parent / "dkb-pc-recomp" / "runtime"
+_VENDORED_UPSTREAM = PROJECT_ROOT / "third_party" / "dkb-pc-recomp"
+UPSTREAM_RUNTIME_DIR = (_VENDORED_UPSTREAM if _VENDORED_UPSTREAM.is_dir() else (PROJECT_ROOT.parent / "dkb-pc-recomp")) / "runtime"
 
 EXPECTED_PS5_FILES: tuple[str, ...] = (
     "ps5-dkb.ld",

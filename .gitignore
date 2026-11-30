@@ -15,7 +15,7 @@ AppDir/
 .ninja_deps
 .ninja_log
 
-# Local SDK & virtualenvs (never committed)
+# Local SDK & virtualenvs (never committed; third_party/dkb-pc-recomp IS vendored cleanly)
 third_party/ps5-sdk
 .venv/
 .local/

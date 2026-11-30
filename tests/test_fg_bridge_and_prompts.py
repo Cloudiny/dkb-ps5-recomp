@@ -16,8 +16,10 @@ PS5_INCLUDE_DIR = PS5_DIR / "include"
 SCRIPTS_DIR = PROJECT_ROOT / "scripts"
 BUILD_RUNTIME_SCRIPT = SCRIPTS_DIR / "build_runtime_ps5.py"
 GEN_PS_PROMPTS_SCRIPT = SCRIPTS_DIR / "gen_ps_prompts.py"
-UPSTREAM_PS_PROMPTS = PROJECT_ROOT.parent / "dkb-pc-recomp" / "tools" / "dkb_ps_prompts.py"
-UPSTREAM_RUNTIME = PROJECT_ROOT.parent / "dkb-pc-recomp" / "runtime"
+_VENDORED_UP = PROJECT_ROOT / "third_party" / "dkb-pc-recomp"
+_EFFECTIVE_UP = _VENDORED_UP if _VENDORED_UP.is_dir() else (PROJECT_ROOT.parent / "dkb-pc-recomp")
+UPSTREAM_PS_PROMPTS = _EFFECTIVE_UP / "tools" / "dkb_ps_prompts.py"
+UPSTREAM_RUNTIME = _EFFECTIVE_UP / "runtime"
 STAGED_HEADERS_DIR = PROJECT_ROOT / "build" / "ps5-headers"
 
 SDK_DIR = PROJECT_ROOT / "third_party" / "ps5-sdk"

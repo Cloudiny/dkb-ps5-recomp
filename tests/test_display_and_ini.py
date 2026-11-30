@@ -23,7 +23,8 @@ KIT_DIR = SDK_DIR / "kit"
 CLANG = SDK_DIR / "tools" / "bin" / "clang"
 LLVM_NM = SDK_DIR / "tools" / "bin" / "llvm-nm"
 STAGED_HEADERS_DIR = PROJECT_ROOT / "build" / "ps5-headers"
-UPSTREAM_ROOT = PROJECT_ROOT.parent / "dkb-pc-recomp"
+_VENDORED_UPSTREAM = PROJECT_ROOT / "third_party" / "dkb-pc-recomp"
+UPSTREAM_ROOT = _VENDORED_UPSTREAM if _VENDORED_UPSTREAM.is_dir() else (PROJECT_ROOT.parent / "dkb-pc-recomp")
 UPSTREAM_RUNTIME_DIR = UPSTREAM_ROOT / "runtime"
 CFG_C = UPSTREAM_RUNTIME_DIR / "cfg.c"
 

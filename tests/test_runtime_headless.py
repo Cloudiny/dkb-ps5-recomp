@@ -19,7 +19,8 @@ CLANG = TOOLS_DIR / "clang"
 LLD = TOOLS_DIR / "ld.lld"
 LLVM_NM = TOOLS_DIR / "llvm-nm"
 STAGED_HEADERS_DIR = PROJECT_ROOT / "build" / "ps5-headers"
-UPSTREAM_RUNTIME = PROJECT_ROOT.parent / "dkb-pc-recomp" / "runtime"
+_VENDORED_UPSTREAM = PROJECT_ROOT / "third_party" / "dkb-pc-recomp"
+UPSTREAM_RUNTIME = (_VENDORED_UPSTREAM if _VENDORED_UPSTREAM.is_dir() else (PROJECT_ROOT.parent / "dkb-pc-recomp")) / "runtime"
 
 
 def _write_rsp(path: Path, args: list[str]) -> str:
