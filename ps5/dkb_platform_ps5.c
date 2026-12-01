@@ -2069,6 +2069,9 @@ int plat_exe_path(char *out, size_t cap) {
     if (!out || cap == 0) {
         return 0;
     }
+    /* main() resolves DKB_PROFILE_DIR through portable_paths() -> plat_exe_path() before any thread starts the
+     * platform init, so set the per-user save dir here or every PS5 user shares /data/dkb-ps5/saves. */
+    ps5_init_user_save_dir_once();
     int n = snprintf(out, cap, "%s/eboot.bin", dkb_ps5_data_root());
     return (n > 0 && (size_t)n < cap) ? 1 : 0;
 }
