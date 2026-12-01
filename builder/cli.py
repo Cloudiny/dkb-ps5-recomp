@@ -550,6 +550,12 @@ def run_build_pipeline(
                 break
 
     ini_out = title_dir / "dkb.ini"
+    effective_pad_layout = "nintendo" if (not include_prompts or prompts_layout == "nintendo") else "auto"
+    if not include_prompts and log_cb is not None:
+        log_cb(
+            "[ini] --no-include-prompts active: setting pad_layout = nintendo so Switch A/B/X/Y glyphs "
+            "match DualSense button positions (changeable live in Options + Create -> Controls)."
+        )
     ini_cmd = [
         sys.executable,
         str(PROJECT_ROOT / "scripts" / "gen_ps5_dkb_ini.py"),
@@ -561,6 +567,8 @@ def run_build_pipeline(
         frame_gen,
         "--storage",
         norm_storage,
+        "--pad-layout",
+        effective_pad_layout,
         "--packed-romfs",
         "--out",
         str(ini_out),
@@ -583,7 +591,17 @@ def run_build_pipeline(
             "--layout",
             prompts_layout,
         ]
-        _run_logged(prompts_cmd, cwd=sub_cwd, env=env, log_cb=log_cb)
+        try:
+            _run_logged(prompts_cmd, cwd=sub_cwd, env=env, log_cb=log_cb)
+        except subprocess.CalledProcessError as exc:
+            msg = (
+                "PlayStation prompt generation failed. Note: update-only dumps (such as 3.2.0 update .nup) "
+                "may omit base Font/Font*.Nin_Ounce_NVN2.bfarc.zs archives. Re-run with --no-include-prompts "
+                "(sets pad_layout=nintendo automatically) or provide a base+update dump."
+            )
+            if log_cb is not None:
+                log_cb(f"[prompts] WARNING: {msg}")
+            raise RuntimeError(f"{msg} (rc={exc.returncode})") from exc
 
     return title_dir / "eboot.bin"
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # dkb-ps5-recomp — PS5DkbBuilder Linux AppImage packager.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Stage AppDir and package PS5DkbBuilder-v0.1.0-linux-x64.AppImage (zero game files/keys)."""
+"""Stage AppDir and package PS5DkbBuilder-v0.1.1-linux-x64.AppImage (zero game files/keys)."""
 
 from __future__ import annotations
 

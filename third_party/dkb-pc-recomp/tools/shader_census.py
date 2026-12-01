@@ -17,7 +17,30 @@ The key is sha256(control[:0x880] + code), as in MNG. Needs Python 3.14 (compres
     .venv-py314\\Scripts\\python tools\\shader_census.py --version v121 --translate
 """
 import argparse
-import compression.zstd as zstd
+try:
+    import compression.zstd as zstd
+except ImportError:
+    try:
+        import zstandard as _zstandard
+
+        class _ZstdCompat:
+            @staticmethod
+            def ZstdDict(data):
+                return _zstandard.ZstdCompressionDict(data)
+
+            @staticmethod
+            def get_frame_info(raw):
+                params = _zstandard.get_frame_parameters(raw)
+                return type("_FrameInfo", (), {"dictionary_id": params.dict_id})()
+
+            @staticmethod
+            def decompress(raw, zstd_dict=None):
+                dctx = _zstandard.ZstdDecompressor(dict_data=zstd_dict)
+                return dctx.decompress(raw)
+
+        zstd = _ZstdCompat()
+    except ImportError:
+        zstd = None
 import concurrent.futures
 import hashlib
 import json

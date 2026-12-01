@@ -48,21 +48,25 @@ git clone https://github.com/Cloudiny/dkb-ps5-recomp.git && cd dkb-ps5-recomp
 
 ### Linux Host Prerequisites (Arch / Ubuntu)
 
-[`scripts/build_reproducible_appimage.sh`](scripts/build_reproducible_appimage.sh) automatically creates `.venv` (for `PyQt6`, `Pillow`, `pytest`) and fetches `appimagetool` if missing. Install the OS toolchain packages below beforehand:
+[`scripts/build_reproducible_appimage.sh`](scripts/build_reproducible_appimage.sh) automatically creates `.venv` (for `PyQt6`, `Pillow`, `pytest`, `zstandard`, `lz4`, `numpy`, `capstone`, `cryptography`) and fetches `appimagetool` if missing. Python **3.11+** is supported.
 
+- **Recommended resources (host / VM):** at least **10 GB RAM** (use `--jobs 6` on 10–12 GB machines) and **>= 25–30 GB free disk space** (~8.8 GB extracted dump + ~3 GB shader cache + ~9 GB packed RomFS + build artifacts).
 - **Arch Linux / EndeavourOS / SteamOS:**
   ```bash
-  sudo pacman -S --needed base-devel git python python-pip ninja zstd opus tar squashfs-tools curl vulkan-headers dotnet-sdk
+  sudo pacman -S --needed base-devel git clang lld file python python-pip ninja zstd opus tar squashfs-tools curl vulkan-headers dotnet-sdk
   ```
 - **Ubuntu 24.04+ / Debian / Linux Mint:**
   ```bash
   sudo apt update
-  sudo apt install -y build-essential git python3 python3-venv python3-pip ninja-build zstd libzstd-dev libopus-dev tar squashfs-tools curl libvulkan-dev libxcb-cursor0 libegl1 libxkbcommon-x11-0
-  # .NET SDK (8.0 or 10.0) required to build host dkb_xlate:
-  sudo apt install -y dotnet-sdk-8.0 || true
-  # On Ubuntu 22.04 or to install .NET 10.0 directly:
-  # curl -fsSL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 10.0
+  sudo apt install -y build-essential git clang-20 lld-20 file python3 python3-venv python3-pip ninja-build zstd libzstd-dev libopus-dev tar squashfs-tools curl libxcb-cursor0 libegl1 libxkbcommon-x11-0
+  # .NET 10.0 SDK (required — dkb_xlate targets net10.0; .NET 8.0 will fail with NETSDK1045):
+  curl -fsSL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 10.0
+  export PATH="$HOME/.dotnet:$PATH"
+  # Vulkan-Headers 1.4.x (Ubuntu 24.04's libvulkan-dev is too old; install into /usr/local/include or set DKB_VULKAN_INCLUDE_DIR):
+  # git clone --depth 1 --branch v1.4.328 https://github.com/KhronosGroup/Vulkan-Headers.git /tmp/vk-hdrs
+  # sudo cp -r /tmp/vk-hdrs/include/vulkan /tmp/vk-hdrs/include/vk_video /usr/local/include/
   ```
+  *(Note: `prepare_ps5_shaders.py` automatically prefers `clang-21`/`clang-20`/`clang-19` over Ubuntu 24.04's default `clang-18` and provides its own `SDL3/SDL_clipboard.h` stub, so building SDL3 from source is not required.)*
 
 ---
 
@@ -82,10 +86,10 @@ git clone https://github.com/Cloudiny/dkb-ps5-recomp.git && cd dkb-ps5-recomp
    ```
 2. **Build & run the AppImage (supports extracted Folder OR `.nup`/`.nx`/`.xci`/`.nsp`/`.zip`/`.7z`/`.tar*`):**
    ```bash
-   ./out/PS5DkbBuilder-v0.1.0-linux-x64.AppImage --gui --lang en
-   ./out/PS5DkbBuilder-v0.1.0-linux-x64.AppImage --check --lang en
-   ./out/PS5DkbBuilder-v0.1.0-linux-x64.AppImage --build --game-file /path/to/game.nup --res 1920x1080 --hz 60 --include-prompts
-   ./out/PS5DkbBuilder-v0.1.0-linux-x64.AppImage --deploy-ftp <PS5_IP> --port 2121 --dry-run
+   ./out/PS5DkbBuilder-v0.1.1-linux-x64.AppImage --gui --lang en
+   ./out/PS5DkbBuilder-v0.1.1-linux-x64.AppImage --check --lang en
+   ./out/PS5DkbBuilder-v0.1.1-linux-x64.AppImage --build --game-file /path/to/game.nup --res 1920x1080 --hz 60 --include-prompts
+   ./out/PS5DkbBuilder-v0.1.1-linux-x64.AppImage --deploy-ftp <PS5_IP> --port 2121 --dry-run
    ```
 3. **Direct Python CLI & GUI:**
    ```bash
@@ -93,6 +97,11 @@ git clone https://github.com/Cloudiny/dkb-ps5-recomp.git && cd dkb-ps5-recomp
    python3 -m builder.cli --build --game-dir /path/to/dump_or_archive --cover-image /path/to/cover.jpg --logo-image /path/to/logo.png
    python3 -m builder.cli --deploy-ftp <PS5_IP> --port 2121 --include-prompts
    ```
+4. **Launching on PS5 (After Deploy):**
+   - Make sure `ftpsrv` is running on your PS5 before `--deploy-ftp` (note: `ftpsrv` stops when the console enters rest mode or reboots; dropped transfers retry automatically).
+   - Once deployed to `<storage>/homebrew/PPSA99200/` and `<storage>/dkb-ps5/`, mount/launch **`PPSA99200`** using **ShadowMountPlus** or **Itemzflow** (or your preferred PS5 homebrew launcher).
+   - Press **`Options + Create`** (or **`Touchpad + Options`**) in-game to open the PS5 settings menu (resolution, Frame Gen, telemetry, DualSense layout).
+   - **Upgrading from `v0.1.0`:** `v0.1.1` fixes per-user PS5 save isolation (`saves/user_<uid>/`). To keep an existing `v0.1.0` save, move `saves/{account.uid,save,save-tx,save-backup}` into `saves/user_<uid>/`.
 
 ---
 
@@ -109,6 +118,7 @@ git clone https://github.com/Cloudiny/dkb-ps5-recomp.git && cd dkb-ps5-recomp
 - **Button Prompt Layouts (`PS5DkbBuilder`):**
   - **`western` (PS5 Standard):** **`✕` Confirm / `○` Cancel**, with PlayStation icons packed into `Font/Font*.bfarc.zs`.
   - **`nintendo` (Nintendo Layout):** **`○` Confirm / `✕` Cancel**, preserving Nintendo A/B placement with PlayStation `○`/`✕` glyphs.
+  - **Update-only dumps (`--no-include-prompts`):** If an update-only `.nup` omits base `Font/Font*.Nin_Ounce_NVN2.bfarc.zs` archives, pass `--no-include-prompts`; `PS5DkbBuilder` automatically writes `pad_layout = nintendo` under `[input]` in `dkb.ini` so Switch A/B/X/Y glyphs match physical button positions (also changeable live in **`Options + Create` → Controls**).
 
 - **Dynamic PS5 Storage Root (`/data`, `/mnt/ext1`, `/mnt/ext0`, `/mnt/usb0`):**
   - `PS5DkbBuilder` lets you choose or FTP-probe the target PS5 storage drive (`/data` Internal SSD, `/mnt/ext1` M.2 NVMe SSD, `/mnt/ext0` Extended USB, `/mnt/usb0` USB), writing `/app0/dkb_data_root.txt` alongside `eboot.bin` and routing `dkb.ini`, `shader-cache/`, per-user `saves/`, `logs/`, `mesa-cache/`, and game data through `dkb_ps5_data_root()`.

@@ -140,3 +140,66 @@ def test_resolve_sdk_url_respects_env_and_cli_override(monkeypatch: pytest.Monke
     assert setup_ps5_sdk.resolve_sdk_url("https://example.invalid/explicit.tar.zst") == (
         "https://example.invalid/explicit.tar.zst"
     )
+
+
+def test_setup_ps5_headers_respects_vulkan_include_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from scripts import setup_ps5_headers
+
+    custom_inc = tmp_path / "custom_inc"
+    (custom_inc / "vulkan").mkdir(parents=True)
+    monkeypatch.setenv("DKB_VULKAN_INCLUDE_DIR", str(custom_inc))
+    assert setup_ps5_headers.resolve_host_header_source("vulkan", Path("/usr/include/vulkan")) == (
+        custom_inc / "vulkan"
+    )
+
+
+def test_gen_ps5_dkb_ini_emits_pad_layout_nintendo() -> None:
+    import json
+    from scripts import gen_ps5_dkb_ini
+
+    caps = json.loads((PROJECT_ROOT / "docs" / "ps5_vk_caps.json").read_text(encoding="utf-8"))
+    ini_nintendo = gen_ps5_dkb_ini.generate_dkb_ini(caps, pad_layout="nintendo")
+    assert "pad_layout = nintendo" in ini_nintendo
+    ini_auto = gen_ps5_dkb_ini.generate_dkb_ini(caps, pad_layout="auto")
+    assert "pad_layout =" not in ini_auto
+
+
+def test_ftp_upload_retries_on_broken_pipe(tmp_path: Path) -> None:
+    from builder.ftp_deploy import DkbFullFtpDeployer
+
+    payload = tmp_path / "eboot.bin"
+    payload.write_bytes(b"ELF_TEST")
+    attempts = {"stor": 0, "connects": 0}
+
+    class _FlakyFtp:
+        def connect(self, host: str, port: int, timeout: float = 30.0) -> None:
+            attempts["connects"] += 1
+
+        def login(self) -> None:
+            pass
+
+        def set_pasv(self, val: bool) -> None:
+            pass
+
+        def delete(self, path: str) -> None:
+            pass
+
+        def storbinary(self, cmd: str, fp: object, blocksize: int = 8192) -> None:
+            attempts["stor"] += 1
+            if attempts["stor"] == 1:
+                raise BrokenPipeError("simulated mid-transfer drop")
+
+        def sendcmd(self, cmd: str) -> str:
+            return "200 OK"
+
+        def quit(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    with DkbFullFtpDeployer("127.0.0.1", ftp_factory=_FlakyFtp) as dep:
+        remote = dep.upload_file(payload, "/data/homebrew/PPSA99200/eboot.bin", max_retries=3)
+    assert remote == "/data/homebrew/PPSA99200/eboot.bin"
+    assert attempts["stor"] == 2
+    assert attempts["connects"] == 2

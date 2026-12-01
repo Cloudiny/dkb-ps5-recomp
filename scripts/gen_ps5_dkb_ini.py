@@ -19,6 +19,7 @@ VALID_RES = ("1920x1080", "2560x1440")
 VALID_HZ = (60, 120)
 VALID_FRAME_GEN = ("off", "fsr3")
 VALID_STORAGE_ROOTS = ("/data", "/mnt/ext1", "/mnt/ext0", "/mnt/usb0")
+VALID_PAD_LAYOUTS = ("auto", "nintendo", "xbox", "xbox_prompts")
 
 
 def normalize_storage_root(storage_root: str | None = "/data") -> str:
@@ -53,6 +54,7 @@ def generate_dkb_ini(
     packed_romfs: bool = True,
     xlate_id: str | None = None,
     storage_root: str = "/data",
+    pad_layout: str = "auto",
 ) -> str:
     """Render a PS5 Fat/Slim dkb.ini string whose keys are 100% known to cfg.c."""
     if res not in VALID_RES:
@@ -61,6 +63,8 @@ def generate_dkb_ini(
         raise ValueError(f"Unsupported --hz {hz!r}; expected one of {VALID_HZ}")
     if frame_gen not in VALID_FRAME_GEN:
         raise ValueError(f"Unsupported --frame-gen {frame_gen!r}; expected one of {VALID_FRAME_GEN}")
+    if pad_layout not in VALID_PAD_LAYOUTS:
+        raise ValueError(f"Unsupported --pad-layout {pad_layout!r}; expected one of {VALID_PAD_LAYOUTS}")
     norm_storage = normalize_storage_root(storage_root)
     data_root = f"{norm_storage}/dkb-ps5"
 
@@ -149,10 +153,14 @@ def generate_dkb_ini(
     ]
     if resolved_xlate_id is not None:
         lines.append(f"xlate_id = {resolved_xlate_id}")
-    lines += [
+    input_lines = [
         "",
         "[input]",
         "pad_prompts = playstation",
+    ]
+    if pad_layout != "auto":
+        input_lines.append(f"pad_layout = {pad_layout}")
+    lines += input_lines + [
         "",
         "[files]",
         f"# Packed RomFS image at {data_root}/game/romfs/romfs.bin (fast, single-file deploy)."
@@ -220,6 +228,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="/data",
         help="Target PS5 storage root (/data, /mnt/ext1, /mnt/ext0, /mnt/usb0). Default: /data.",
     )
+    parser.add_argument(
+        "--pad-layout",
+        choices=VALID_PAD_LAYOUTS,
+        default="auto",
+        help="DualSense button layout (auto=PS5 Cross confirm, nintendo=East Circle confirm). Default: auto.",
+    )
     return parser.parse_args(argv)
 
 
@@ -238,6 +252,7 @@ def main(argv: list[str] | None = None) -> int:
         packed_romfs=args.packed_romfs,
         xlate_id=args.xlate_id,
         storage_root=args.storage,
+        pad_layout=args.pad_layout,
     )
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
