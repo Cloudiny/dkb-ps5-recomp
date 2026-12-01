@@ -29,6 +29,21 @@ HOST_SYMLINK_SOURCES: dict[str, Path] = {
 }
 
 
+def resolve_host_header_source(name: str, default_path: Path) -> Path:
+    """Resolve a host header path from DKB_VULKAN_INCLUDE_DIR, /usr/local/include, or /usr/include."""
+    candidates: list[Path] = []
+    if name in ("vulkan", "vk_video"):
+        vk_env = os.environ.get("DKB_VULKAN_INCLUDE_DIR", "").strip()
+        if vk_env:
+            candidates.append(Path(vk_env).expanduser() / name)
+    candidates.append(Path("/usr/local/include") / name)
+    candidates.append(default_path)
+    for cand in candidates:
+        if cand.exists():
+            return cand
+    return default_path
+
+
 def resolve_vma_header(vma_header: Path | None = None) -> Path | None:
     """Resolve an existing VMA header path from CLI arg, DKB_VMA_HEADER, or system headers."""
     if vma_header is not None:
@@ -80,7 +95,8 @@ def stage_ps5_headers(
         if entry.name not in allowed_top:
             _remove_path(entry)
 
-    for name, src in HOST_SYMLINK_SOURCES.items():
+    for name, default_src in HOST_SYMLINK_SOURCES.items():
+        src = resolve_host_header_source(name, default_src)
         if not src.exists():
             raise FileNotFoundError(f"Required host header path does not exist: {src}")
         dst = out_dir / name

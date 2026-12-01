@@ -3,3 +3,6 @@ Pillow>=10.0
 pytest>=8.0
 zstandard>=0.22
 lz4>=4.0
+numpy>=1.26
+capstone>=5.0
+cryptography>=41.0

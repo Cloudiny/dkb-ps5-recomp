@@ -19,9 +19,9 @@ else
     python3 "$ROOT_DIR/scripts/setup_ps5_sdk.py"
 fi
 
-echo "[3/5] Checking Python environment (PyQt6, Pillow, pytest)..."
+echo "[3/5] Checking Python environment (PyQt6, Pillow, pytest, zstandard, lz4, numpy, capstone, cryptography)..."
 PYTHON_BIN="python3"
-if ! python3 -c "import PyQt6, PIL, pytest" >/dev/null 2>&1; then
+if ! python3 -c "import PyQt6, PIL, pytest, zstandard, lz4, numpy, capstone, cryptography" >/dev/null 2>&1; then
     VENV_DIR="$ROOT_DIR/.venv"
     if [ ! -x "$VENV_DIR/bin/python" ]; then
         python3 -m venv "$VENV_DIR"

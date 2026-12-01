@@ -262,7 +262,13 @@ class DkbFullFtpDeployer:
         if self._ftp is not None:
             return
         ftp = self._ftp_factory()
-        ftp.connect(self.host, self.port, timeout=self.timeout)
+        try:
+            ftp.connect(self.host, self.port, timeout=self.timeout)
+        except OSError as exc:
+            raise ConnectionError(
+                f"Could not connect to PS5 FTP server at {self.host}:{self.port} ({exc}). "
+                "Make sure ftpsrv is running on your PS5 (it stops automatically after rest mode or reboot)."
+            ) from exc
         try:
             ftp.login()
             ftp.set_pasv(True)
@@ -364,22 +370,38 @@ class DkbFullFtpDeployer:
             if not str(exc).startswith("226"):
                 raise
 
+    def _reconnect(self) -> Any:
+        self.close()
+        self.connect()
+        return self._require_ftp()
+
     def upload_file(
         self,
         local_path: Path,
         remote_path: str,
         blocksize: int = 512 * 1024,
+        max_retries: int = 3,
     ) -> str:
         safe = _assert_writable_remote(remote_path)
         if not local_path.is_file():
             raise FileNotFoundError(f"Missing local artifact: {local_path}")
         ftp = self._require_ftp()
 
-        self.delete_quiet(safe)
-        with local_path.open("rb") as fp:
-            ftp.storbinary(f"STOR {safe}", fp, blocksize=blocksize)
-        self.chmod_777(safe)
-        return safe
+        last_exc: Exception | None = None
+        for attempt in range(1, max(1, max_retries) + 1):
+            try:
+                self.delete_quiet(safe)
+                with local_path.open("rb") as fp:
+                    ftp.storbinary(f"STOR {safe}", fp, blocksize=blocksize)
+                self.chmod_777(safe)
+                return safe
+            except (BrokenPipeError, ConnectionResetError, TimeoutError, EOFError, OSError) as exc:
+                last_exc = exc
+                if attempt >= max_retries:
+                    raise
+                ftp = self._reconnect()
+        assert last_exc is not None
+        raise last_exc
 
     def close(self) -> None:
         if self._ftp is None:

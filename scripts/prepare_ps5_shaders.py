@@ -723,14 +723,34 @@ def build_ps5_shader_prep_tool(
     ):
         return out_bin
 
-    cc = shutil.which("clang") or shutil.which("gcc")
-    cxx = shutil.which("clang++") or shutil.which("g++")
+    cc = (
+        shutil.which("clang-21")
+        or shutil.which("clang-20")
+        or shutil.which("clang-19")
+        or shutil.which("clang")
+        or shutil.which("gcc")
+    )
+    cxx = (
+        shutil.which("clang++-21")
+        or shutil.which("clang++-20")
+        or shutil.which("clang++-19")
+        or shutil.which("clang++")
+        or shutil.which("g++")
+    )
     if not cc or not cxx:
-        raise FileNotFoundError("Host C/C++ compiler (clang/clang++ or gcc/g++) is required to build dkb_ps5_shader_prep")
+        raise FileNotFoundError("Host C/C++ compiler (clang >= 19 / clang++) is required to build dkb_ps5_shader_prep")
 
     stub_c.write_text(src_text, encoding="utf-8", newline="\n")
     obj_dir = build_dir / "prep_obj"
     obj_dir.mkdir(parents=True, exist_ok=True)
+    # Stub SDL3/SDL_clipboard.h so host dkb_ps5_shader_prep compiles cleanly without system SDL3 dev headers.
+    prep_inc = build_dir / "prep_inc"
+    sdl3_inc = prep_inc / "SDL3"
+    sdl3_inc.mkdir(parents=True, exist_ok=True)
+    (sdl3_inc / "SDL_clipboard.h").write_text(
+        "#pragma once\nint SDL_SetClipboardText(const char *text);\n",
+        encoding="utf-8",
+    )
 
     c_srcs = [
         stub_c,
@@ -751,7 +771,7 @@ def build_ps5_shader_prep_tool(
         if is_cpp:
             cmd = [cxx, "-O2", "-std=c++20", "-fno-exceptions", f"-I{up_runtime}", f"-I{egl_dir}", "-c", str(src), "-o", str(obj)]
         else:
-            cmd = [cc, "-O2", "-std=gnu11", "-D_GNU_SOURCE", f"-I{up_runtime}", "-c", str(src), "-o", str(obj)]
+            cmd = [cc, "-O2", "-std=gnu11", "-D_GNU_SOURCE", f"-I{up_runtime}", f"-I{prep_inc}", "-c", str(src), "-o", str(obj)]
         subprocess.run(cmd, check=True)
         return str(obj)
 

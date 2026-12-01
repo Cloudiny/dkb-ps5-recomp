@@ -163,7 +163,7 @@ def test_builder_package_metadata_license_and_hygiene() -> None:
     from test_naming_hygiene import LEGACY_PATTERN
     import builder
 
-    assert builder.__version__ == "0.1.0"
+    assert builder.__version__ == "0.1.1"
     assert builder.TITLE_ID == "PPSA99200"
     assert builder.REMOTE_TITLE_ROOT == "/data/homebrew/PPSA99200"
     assert builder.REMOTE_DATA_ROOT == "/data/dkb-ps5"
