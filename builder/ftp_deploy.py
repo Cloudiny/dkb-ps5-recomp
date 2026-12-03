@@ -99,6 +99,9 @@ ALLOWED_REMOTE_PREFIXES: tuple[str, ...] = tuple(
     for root in SUPPORTED_STORAGE_ROOTS
     for prefix in storage_paths(root)
 )
+ALLOWED_FFPKG_PATHS: tuple[str, ...] = tuple(
+    f"{root}/homebrew/{TITLE_ID}.ffpkg" for root in SUPPORTED_STORAGE_ROOTS
+)
 
 PROTECTED_SAVE_PREFIX = f"{REMOTE_DATA_ROOT}/saves"
 PROTECTED_SAVE_PREFIXES: tuple[str, ...] = tuple(
@@ -184,6 +187,9 @@ class ProtectedSavePathError(PermissionError, ValueError):
     """Raised when an operation attempts to write or delete inside /data/dkb-ps5/saves/."""
 
 
+SaveProtectionError = ProtectedSavePathError
+
+
 @dataclass
 class DeployResult:
     """Summary returned by :func:`deploy_full_title`."""
@@ -210,7 +216,9 @@ def assert_safe_remote(remote_path: str) -> str:
         raise ValueError(f"Dot traversal segments are not allowed in remote path: {remote_path!r}")
 
     norm = posixpath.normpath(remote_path)
-    if not any(norm == prefix or norm.startswith(prefix + "/") for prefix in ALLOWED_REMOTE_PREFIXES):
+    if norm not in ALLOWED_FFPKG_PATHS and not any(
+        norm == prefix or norm.startswith(prefix + "/") for prefix in ALLOWED_REMOTE_PREFIXES
+    ):
         raise ValueError(
             f"Remote path {norm!r} is outside allowed prefixes {ALLOWED_REMOTE_PREFIXES}"
         )
@@ -697,3 +705,92 @@ def deploy_full_title(
             dirs=dirs,
             dry_run=False,
         )
+
+
+def deploy_ffpkg(
+    host: str,
+    port: int = 2121,
+    ffpkg_path: Path | None = None,
+    *,
+    storage_root: str = "/data",
+    dkb_ini: Path | None = None,
+    force_ini: bool = False,
+    dry_run: bool = False,
+    ftp_factory: Callable[[], Any] | None = None,
+    progress_cb: Callable[[str], None] | None = None,
+) -> DeployResult:
+    """Upload a verified all-in-one ShadowMountPlus .ffpkg image to <storage_root>/homebrew/.
+
+    Optionally uploads ``dkb.ini`` to ``<data_root>/dkb.ini`` ONLY if not already present on
+    the PS5 (unless ``force_ini=True``). Never touches ``<data_root>/saves/``.
+    """
+    resolved_storage = normalize_storage_root(storage_root)
+    if ffpkg_path is None or not Path(ffpkg_path).is_file():
+        raise FileNotFoundError(f"Missing .ffpkg image to deploy: {ffpkg_path}")
+    local_ffpkg = Path(ffpkg_path)
+    remote_dir = f"{resolved_storage}/homebrew"
+    remote_ffpkg = _assert_writable_remote(f"{remote_dir}/{TITLE_ID}.ffpkg")
+    _, data_root = storage_paths(resolved_storage)
+
+    ini_src: Path | None = (
+        Path(dkb_ini) if (dkb_ini is not None and Path(dkb_ini).is_file()) else None
+    )
+    remote_ini = _assert_writable_remote(f"{data_root}/dkb.ini") if ini_src is not None else None
+
+    planned_dirs = [remote_dir]
+    planned_uploads = [remote_ffpkg]
+    if remote_ini is not None:
+        planned_dirs.append(assert_safe_remote(data_root))
+        planned_uploads.append(remote_ini)
+
+    if dry_run:
+        return DeployResult(uploaded=planned_uploads, skipped=[], dirs=planned_dirs, dry_run=True)
+
+    if not host or not host.strip():
+        raise ValueError("PS5 host is required when dry_run is False")
+
+    def _log(msg: str) -> None:
+        if progress_cb is not None:
+            progress_cb(msg)
+
+    uploaded: list[str] = []
+    skipped: list[str] = []
+    with DkbFullFtpDeployer(host=host.strip(), port=port, ftp_factory=ftp_factory) as deployer:
+        ftp = deployer._require_ftp()
+        try:
+            ftp.cwd(remote_dir)
+        except ftplib.error_perm:
+            try:
+                ftp.mkd(remote_dir)
+            except ftplib.error_perm:
+                pass
+        try:
+            ftp.sendcmd(f"SITE CHMOD 777 {remote_dir}")
+        except ftplib.error_perm:
+            pass
+
+        size = local_ffpkg.stat().st_size
+        _log(f"upload .ffpkg ({size / (1024**3):.2f} GiB): {remote_ffpkg}")
+        uploaded.append(deployer.upload_file(local_ffpkg, remote_ffpkg, blocksize=1024 * 1024))
+
+        if ini_src is not None and remote_ini is not None:
+            deployer.mkdir_p(data_root)
+            deployer.chmod_777(data_root)
+            existing_size = deployer.size_if_exists(remote_ini)
+            if existing_size is not None and not force_ini:
+                skipped.append(remote_ini)
+                _log(f"skip existing {remote_ini} (preserving user PS5 config)")
+            else:
+                with tempfile.TemporaryDirectory(prefix="dkb_ps5_ini_") as tmp_dir:
+                    upload_ini = ini_src
+                    if resolved_storage != "/data":
+                        raw_ini = ini_src.read_text(encoding="utf-8")
+                        rewritten = raw_ini.replace("/data/dkb-ps5/", f"{data_root}/").replace(
+                            "/data/dkb-ps5", data_root
+                        )
+                        upload_ini = Path(tmp_dir) / "dkb.ini"
+                        upload_ini.write_text(rewritten, encoding="utf-8", newline="\n")
+                    _log(f"upload initial {remote_ini}")
+                    uploaded.append(deployer.upload_file(upload_ini, remote_ini, blocksize=256 * 1024))
+
+    return DeployResult(uploaded=uploaded, skipped=skipped, dirs=planned_dirs, dry_run=False)

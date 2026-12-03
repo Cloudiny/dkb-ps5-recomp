@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # dkb-ps5-recomp — PS5DkbBuilder Linux AppImage packager.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Stage AppDir and package PS5DkbBuilder-v0.1.1-linux-x64.AppImage (zero game files/keys)."""
+"""Stage AppDir and package PS5DkbBuilder-v<version>-linux-x64.AppImage (zero game files/keys)."""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ ISOLATED_HEADER_ENTRIES: tuple[str, ...] = (
     "vma",
 )
 
-FORBIDDEN_EXTENSIONS: tuple[str, ...] = (".xci", ".nsp", ".nup", ".keys", ".bfarc.zs")
+FORBIDDEN_EXTENSIONS: tuple[str, ...] = (".xci", ".nsp", ".nup", ".nx", ".keys", ".bfarc.zs", ".ffpkg")
 FORBIDDEN_DIRS: frozenset[str] = frozenset({"romfs", "exefs"})
 FORBIDDEN_FILENAMES: frozenset[str] = frozenset(
     {"prod.keys", "title.keys", "eboot.bin", "romfs-index.bin", "aoc-index.bin"}
@@ -95,6 +95,7 @@ def assert_appdir_clean(appdir: Path) -> None:
                     (
                         "usr/share/dkb-ps5-recomp/third_party/dkb-pc-recomp/",
                         "usr/share/dkb-ps5-recomp/third_party/ps5-sdk/",
+                        "usr/share/dkb-ps5-recomp/tools/ufs2tool/",
                     )
                 ):
                     continue
@@ -154,7 +155,7 @@ set -euo pipefail
 APPDIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SHARE_ROOT="$APPDIR/usr/share/dkb-ps5-recomp"
 
-export PYTHONPATH="$SHARE_ROOT${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$SHARE_ROOT:$SHARE_ROOT/pydeps${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONSAFEPATH=1
 export PYTHONDONTWRITEBYTECODE=1
 export DKB_APPIMAGE_ROOT="$SHARE_ROOT"
@@ -219,6 +220,17 @@ def stage_appdir(
 
     for dir_name in ("builder", "scripts", "ps5"):
         _copy_clean_tree(PROJECT_ROOT / dir_name, share_root / dir_name)
+
+    ufs2_src = PROJECT_ROOT / "tools" / "ufs2tool"
+    if ufs2_src.is_dir():
+        _copy_clean_tree(ufs2_src, share_root / "tools" / "ufs2tool")
+
+    compat_src = PROJECT_ROOT / "builder" / "compat_compression_zstd.py"
+    if compat_src.is_file():
+        compat_dir = share_root / "pydeps" / "compression"
+        compat_dir.mkdir(parents=True, exist_ok=True)
+        (compat_dir / "__init__.py").write_text("from . import zstd\n__all__ = ['zstd']\n", encoding="utf-8")
+        shutil.copy2(compat_src, compat_dir / "zstd.py")
 
     (share_root / "docs").mkdir(parents=True, exist_ok=True)
     shutil.copy2(PROJECT_ROOT / "docs" / "ps5_vk_caps.json", share_root / "docs" / "ps5_vk_caps.json")

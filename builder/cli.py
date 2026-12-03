@@ -17,13 +17,15 @@ from typing import Any
 from builder import PROJECT_ROOT, REMOTE_DATA_ROOT, REMOTE_TITLE_ROOT, TITLE_ID, __version__
 from builder.artwork import ArtworkOptions, generate_dkb_artwork
 from builder.bc7_dds import generate_ps5_home_dds
-from builder.game_source import resolve_game_source
+from builder.ffpkg import build_ffpkg
+from builder.game_source import locate_extracted_dump, resolve_game_source
 from builder.ftp_deploy import (
     DEFAULT_PROMPTS_DIR,
     DEFAULT_SHADER_CACHE_DIR,
     DEFAULT_TITLE_DIR,
     SUPPORTED_STORAGE_ROOTS,
     default_prompts_dir,
+    deploy_ffpkg,
     deploy_full_title,
     normalize_storage_root,
     prompts_dir_name_for_layout,
@@ -362,12 +364,33 @@ def format_check_report(info: dict[str, Any], lang: str = "en") -> tuple[str, in
 
 
 def format_layout(lang: str = "en", storage_root: str = "/data") -> str:
-    """Render exact PS5 installation tree under ``<storage>/homebrew/PPSA99200/`` and ``<storage>/dkb-ps5/``."""
+    """Render target PS5 single-file (.ffpkg) and loose-folder layouts for *storage_root*."""
     t = MESSAGES.get(lang, MESSAGES["en"])
     title_root, data_root = storage_paths(storage_root)
+    storage_base = normalize_storage_root(storage_root)
     return "\n".join(
         [
             t["layout_header"],
+            "",
+            "[Single-file ShadowMountPlus .ffpkg layout (recommended)]",
+            f"{storage_base}/homebrew/{TITLE_ID}.ffpkg   [mounted read-only at /app0/]",
+            "├── eboot.bin",
+            "├── dkb_data_root.txt",
+            "├── dkb.ini                        (seeded to writable data root on first launch)",
+            "├── sce_module/libc.prx",
+            "├── sce_sys/{icon0.png, pic0.dds, pic1.dds, param.json}",
+            "├── romfs-index.bin",
+            "├── game/exefs/{main,sdk,rtld,main.npdm}",
+            "├── game/romfs/romfs.bin",
+            "├── shader-cache/{shader-cache.pack, nvn2-origins.bin, dkb_xlate.id}",
+            "└── romfs-patches-ps*/",
+            f"{data_root}/                           [writable runtime data]",
+            "├── dkb.ini",
+            "├── saves/                         (PROTECTED: never overwritten/deleted)",
+            "├── logs/",
+            "└── mesa-cache/",
+            "",
+            "[Loose-folder layout]",
             f"{title_root}/",
             "├── eboot.bin",
             "├── dkb_data_root.txt",
@@ -615,7 +638,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--check", action="store_true", help="Verify SDK, headers, upstream, caps, and artifacts.")
     parser.add_argument("--show-layout", action="store_true", help="Print /data/homebrew/PPSA99200/ and /data/dkb-ps5/ tree.")
     parser.add_argument("--build", action="store_true", help="Run full PS5 Vulkan build, dkb.ini, and artwork.")
-    parser.add_argument("--deploy-ftp", metavar="IP", default=None, help="Deploy bundle to PS5 IP over passive FTP.")
+    parser.add_argument(
+        "--ffpkg",
+        "--build-ffpkg",
+        dest="ffpkg",
+        action="store_true",
+        help=f"Pack all-in-one ShadowMountPlus {TITLE_ID}.ffpkg (UFS2).",
+    )
+    parser.add_argument(
+        "--ffpkg-out",
+        type=Path,
+        default=None,
+        help=f"Output .ffpkg path (default: <title-dir>/../{TITLE_ID}.ffpkg).",
+    )
+    parser.add_argument(
+        "--deploy-ftp",
+        "--deploy",
+        dest="deploy_ftp",
+        metavar="IP",
+        default=None,
+        help="Deploy bundle (or .ffpkg when --ffpkg is set) to PS5 IP over passive FTP.",
+    )
     parser.add_argument("--port", type=int, default=2121, help="PS5 ftpsrv port (default: 2121).")
     parser.add_argument("--dry-run", action="store_true", help="Plan FTP deploy without opening any connection.")
     parser.add_argument("--force", action="store_true", help="Re-upload files even if remote SIZE matches.")
@@ -736,21 +779,22 @@ def main(argv: list[str] | None = None) -> int:
         ran_action = True
         report, rc = format_check_report(collect_readiness(), lang=args.lang)
         print(report)
-        if rc != 0 and not (args.show_layout or args.build or args.deploy_ftp is not None):
+        if rc != 0 and not (args.show_layout or args.build or args.ffpkg or args.deploy_ftp is not None):
             return rc
 
     if args.show_layout:
         ran_action = True
         print(format_layout(lang=args.lang, storage_root=args.storage))
 
+    raw_game_arg = (
+        args.game_file
+        or args.game_dir
+        or (Path(os.environ["DKB_GAME_DIR"]) if os.environ.get("DKB_GAME_DIR") else None)
+    )
+
     if args.build:
         ran_action = True
-        game_dir = (
-            args.game_file
-            or args.game_dir
-            or (Path(os.environ["DKB_GAME_DIR"]) if os.environ.get("DKB_GAME_DIR") else None)
-        )
-        if game_dir is None:
+        if raw_game_arg is None:
             print(t["need_game_dir"], file=sys.stderr)
             return 2
         if is_appimage_mode():
@@ -766,7 +810,7 @@ def main(argv: list[str] | None = None) -> int:
             if missing_env:
                 return 2
         eboot = run_build_pipeline(
-            game_dir=game_dir,
+            game_dir=raw_game_arg,
             title_dir=title_dir,
             res=args.res,
             hz=args.hz,
@@ -784,23 +828,69 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(f"{t['build_done']} {eboot}")
 
-    if args.deploy_ftp is not None or args.dry_run:
+    ffpkg_path: Path | None = None
+    if args.ffpkg:
         ran_action = True
-        result = deploy_full_title(
-            host=args.deploy_ftp or "",
-            port=args.port,
-            title_dir=title_dir,
-            storage_root=args.storage,
-            prompts_dir=prompts_dir,
-            prompts_layout=args.prompts_layout,
-            shader_cache_dir=shaders_dir,
+        if raw_game_arg is not None:
+            ffpkg_game = raw_game_arg
+            if ffpkg_game.is_file() or (
+                not (ffpkg_game / "exefs").is_dir() and locate_extracted_dump(ffpkg_game) is None
+            ):
+                ffpkg_game = resolve_game_source(
+                    ffpkg_game,
+                    work_dir=title_dir.parent / "extracted-dumps",
+                    upstream_root=resolve_upstream_root(),
+                    keys_path=args.keys,
+                    log_cb=print,
+                )
+        elif (title_dir / "game" / "exefs").is_dir():
+            ffpkg_game = title_dir / "game"
+        else:
+            print(t["need_game_dir"], file=sys.stderr)
+            return 2
+        ffpkg_path = build_ffpkg(
+            title_dir,
+            game_dir=ffpkg_game,
+            shader_cache_dir=shaders_dir if args.include_shaders else None,
+            prompts_dir=prompts_dir if args.include_prompts else None,
             include_shaders=args.include_shaders,
             include_prompts=args.include_prompts,
-            include_game=args.include_game,
-            force=args.force,
-            dry_run=args.dry_run,
+            storage_root=args.storage,
+            out_ffpkg=args.ffpkg_out,
             progress_cb=print,
         )
+        print(f"[ok] .ffpkg ready: {ffpkg_path}")
+
+    if args.deploy_ftp is not None or args.dry_run:
+        ran_action = True
+        if args.ffpkg:
+            target_ffpkg = ffpkg_path if ffpkg_path is not None else (args.ffpkg_out or (title_dir.parent / f"{TITLE_ID}.ffpkg"))
+            ini_cand = title_dir / "dkb.ini"
+            result = deploy_ffpkg(
+                host=args.deploy_ftp or "",
+                port=args.port,
+                ffpkg_path=target_ffpkg,
+                storage_root=args.storage,
+                dkb_ini=ini_cand if ini_cand.is_file() else None,
+                dry_run=args.dry_run,
+                progress_cb=print,
+            )
+        else:
+            result = deploy_full_title(
+                host=args.deploy_ftp or "",
+                port=args.port,
+                title_dir=title_dir,
+                storage_root=args.storage,
+                prompts_dir=prompts_dir,
+                prompts_layout=args.prompts_layout,
+                shader_cache_dir=shaders_dir,
+                include_shaders=args.include_shaders,
+                include_prompts=args.include_prompts,
+                include_game=args.include_game,
+                force=args.force,
+                dry_run=args.dry_run,
+                progress_cb=print,
+            )
         print(
             f"{t['deploy_done']}: dry_run={result.dry_run}, "
             f"uploaded={len(result.uploaded)}, skipped={len(result.skipped)}"
