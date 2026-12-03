@@ -14,6 +14,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
@@ -1210,32 +1211,57 @@ def prepare_offline_ps5_shader_cache(
     t_count = threads if threads and threads > 0 else min(16, max(4, cpu))
     p_count = procs if procs and procs > 0 else min(8, max(2, cpu // 2))
 
-    prep_env = os.environ.copy()
-    prep_env.update(ps5_host_caps_env(resolved_caps))
-    prep_env["DKB_XLATE"] = str(xlate_exe)
-    prep_env["DKB_XLATE_ID"] = base_id
-    prep_env["DKB_SHADER_CACHE"] = str(target_dir)
+    # Stage loose translated shader files in a fast local scratch directory (/tmp or ~/.cache)
+    # before folding into TKSPACK1 shader-cache.pack (avoids 1000x NTFS/SMB/WSL2 metadata overhead).
+    fast_base: Path | None = None
+    for cand_tmp in (Path("/tmp"), Path.home() / ".cache" / "ps5-dkb-builder"):
+        try:
+            cand_tmp.mkdir(parents=True, exist_ok=True)
+            if shutil.disk_usage(cand_tmp).free >= 4 * (1024**3):
+                fast_base = cand_tmp
+                break
+        except OSError:
+            continue
 
-    _log(f"[shaders] Translating NVN2 seed pack ({t_count} threads, {p_count} dkb_xlate workers)...")
-    subprocess.run(
-        [str(prep_bin), str(seed_work), str(t_count), str(p_count)],
-        env=prep_env,
-        check=True,
+    fast_sc_dir = Path(
+        tempfile.mkdtemp(prefix="dkb_ps5_sc_", dir=str(fast_base) if fast_base else None)
     )
+    try:
+        if pack_path.is_file():
+            shutil.copy2(pack_path, fast_sc_dir / "shader-cache.pack")
 
-    # Ensure nvn2-origins.bin (if written next to seed) lands in target_dir too.
-    seed_origins = seed_work / "nvn2-origins.bin"
-    if seed_origins.is_file() and not (target_dir / "nvn2-origins.bin").is_file():
-        shutil.copy2(seed_origins, target_dir / "nvn2-origins.bin")
+        prep_env = os.environ.copy()
+        prep_env.update(ps5_host_caps_env(resolved_caps))
+        prep_env["DKB_XLATE"] = str(xlate_exe)
+        prep_env["DKB_XLATE_ID"] = base_id
+        prep_env["DKB_SHADER_CACHE"] = str(fast_sc_dir)
 
-    _log(f"[shaders] Packing TKSPACK1 shader-cache.pack in {target_dir}...")
-    return pack_ps5_shader_cache(
-        cache_dir=target_dir,
-        out_dir=target_dir,
-        keep=False,
-        caps=resolved_caps,
-        base_xlate_id=base_id,
-    )
+        _log(
+            f"[shaders] Translating NVN2 seed pack ({t_count} threads, {p_count} dkb_xlate workers, "
+            f"scratch={fast_sc_dir})..."
+        )
+        subprocess.run(
+            [str(prep_bin), str(seed_work), str(t_count), str(p_count)],
+            env=prep_env,
+            check=True,
+        )
+
+        # Ensure nvn2-origins.bin (from scratch or next to seed) lands in target_dir too.
+        for origin_src in (fast_sc_dir / "nvn2-origins.bin", seed_work / "nvn2-origins.bin"):
+            if origin_src.is_file() and not (target_dir / "nvn2-origins.bin").is_file():
+                shutil.copy2(origin_src, target_dir / "nvn2-origins.bin")
+                break
+
+        _log(f"[shaders] Packing TKSPACK1 shader-cache.pack -> {target_dir}...")
+        return pack_ps5_shader_cache(
+            cache_dir=fast_sc_dir,
+            out_dir=target_dir,
+            keep=False,
+            caps=resolved_caps,
+            base_xlate_id=base_id,
+        )
+    finally:
+        shutil.rmtree(fast_sc_dir, ignore_errors=True)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:

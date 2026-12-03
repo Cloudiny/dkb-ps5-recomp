@@ -203,3 +203,126 @@ def test_ftp_upload_retries_on_broken_pipe(tmp_path: Path) -> None:
     assert remote == "/data/homebrew/PPSA99200/eboot.bin"
     assert attempts["stor"] == 2
     assert attempts["connects"] == 2
+
+
+def test_gen_ps_prompts_resolve_romfs_source_finds_extracted_romfs_subdir(tmp_path: Path) -> None:
+    """Issue #5: resolve_romfs_source() finds extracted-dkb/romfs/Font/Font.Nin_Ounce_NVN2.bfarc.zs."""
+    dump_root = tmp_path / "extracted-dkb"
+    font_file = dump_root / "romfs" / "Font" / "Font.Nin_Ounce_NVN2.bfarc.zs"
+    font_file.parent.mkdir(parents=True)
+    font_file.write_bytes(b"stub")
+
+    kind, resolved_root, archives = gen_ps_prompts.resolve_romfs_source(dump_root)
+    assert kind == "loose"
+    assert resolved_root == (dump_root / "romfs").resolve()
+    assert archives == [font_file.resolve()]
+
+
+def test_release_compile_flags_and_v020_version() -> None:
+    import builder
+
+    assert builder.__version__ == "0.2.0"
+
+    rt_text = (PROJECT_ROOT / "scripts" / "build_runtime_ps5.py").read_text(encoding="utf-8")
+    assert '"-DNDEBUG"' in rt_text
+    assert 'rt_port_version[] = "0.2.0-ps5"' in rt_text
+
+    dkb_text = (PROJECT_ROOT / "scripts" / "build_dkb_ps5.py").read_text(encoding="utf-8")
+    assert '"-DNDEBUG"' in dkb_text
+    assert '"0.2.0-ps5"' in dkb_text
+    assert "0.1.1" not in dkb_text
+
+
+def test_ps5_platform_app0_ffpkg_fallback_and_stderr_stall_protection() -> None:
+    plat_c = (PROJECT_ROOT / "ps5" / "dkb_platform_ps5.c").read_text(encoding="utf-8")
+    for required in (
+        "ps5_seed_ini_from_app0",
+        "/app0/dkb.ini",
+        "/app0/game/exefs/main.npdm",
+        "/app0/game/romfs/romfs.bin",
+        "/app0/game/romfs/index.json",
+        "/app0/romfs-index.bin",
+        "/app0/shader-cache/shader-cache.pack",
+        "shader-cache/.writable",
+        "romfs-patches-ps-nintendo",
+        "romfs-patches-ps",
+        "DKB_ROMFS_PATCHES",
+        "DKB_PS5_VERBOSE",
+        "verbose.flag",
+        'freopen("/dev/null", "w", stderr)',
+    ):
+        assert required in plat_c, f"ps5/dkb_platform_ps5.c missing {required!r}"
+
+
+def test_prepare_offline_ps5_shader_cache_uses_tmp_scratch_and_cleans_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    import struct
+
+    caps = json.loads((PROJECT_ROOT / "docs" / "ps5_vk_caps.json").read_text(encoding="utf-8"))
+    romfs_dir = tmp_path / "romfs"
+    romfs_dir.mkdir()
+    (romfs_dir / "romfs.bin").write_bytes(b"ROMFS")
+    (romfs_dir / "index.json").write_text('{"files":[]}', encoding="utf-8")
+
+    xlate_dir = tmp_path / "xlate"
+    xlate_dir.mkdir()
+    (xlate_dir / prepare_ps5_shaders.XLATE_EXE_NAME).write_text("#!/bin/sh\n", encoding="utf-8")
+    base_id = "d" * 64
+    (xlate_dir / "dkb_xlate.id").write_text(base_id + "\n", encoding="ascii")
+
+    out_dir = tmp_path / "out" / "shader-cache"
+    seed_work = out_dir.parent / "shaders-nvn2"
+    seed_work.mkdir(parents=True)
+    (seed_work / "seed-nvn2.bin").write_bytes(b"DKBN2SD1\x00\x00\x00\x00" + b"\x00" * 16)
+    (seed_work / "seed-nvn2-gs.bin").write_bytes(b"DKBGS001\x00\x00\x00\x00")
+
+    fake_prep = xlate_dir / "dkb_ps5_shader_prep"
+    fake_prep.write_text("#!/bin/sh\n", encoding="utf-8")
+    monkeypatch.setattr(prepare_ps5_shaders, "build_ps5_shader_prep_tool", lambda *a, **kw: fake_prep)
+
+    seen_scratch_dirs: list[Path] = []
+    key_hex = "33" * 32
+
+    def _fake_run(cmd, env=None, check=False, **kwargs):
+        sc = Path(env["DKB_SHADER_CACHE"])
+        seen_scratch_dirs.append(sc)
+        assert sc != out_dir
+        assert sc.name.startswith("dkb_ps5_sc_")
+        (sc / f"{key_hex}.spv").write_bytes(struct.pack("<5I", 0x07230203, 0x00010500, 0, 1, 0))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(prepare_ps5_shaders.subprocess, "run", _fake_run)
+
+    manifest = prepare_ps5_shaders.prepare_offline_ps5_shader_cache(
+        romfs_dir=romfs_dir,
+        out_dir=out_dir,
+        caps=caps,
+        xlate_dir=xlate_dir,
+    )
+    assert len(seen_scratch_dirs) == 1
+    assert not seen_scratch_dirs[0].exists(), "Scratch dir must be cleaned up after packing"
+    assert (out_dir / "shader-cache.pack").is_file()
+    assert manifest["packed_count"] == 1
+
+    # Verify cleanup also happens in finally: when translation fails (removing dkb_xlate.id bypasses reuse).
+    (out_dir / "dkb_xlate.id").unlink()
+
+    def _failing_run(cmd, env=None, check=False, **kwargs):
+        sc = Path(env["DKB_SHADER_CACHE"])
+        assert (sc / "shader-cache.pack").is_file(), "Existing pack must be copied into scratch"
+        seen_scratch_dirs.append(sc)
+        raise RuntimeError("simulated prep failure")
+
+    monkeypatch.setattr(prepare_ps5_shaders.subprocess, "run", _failing_run)
+    with pytest.raises(RuntimeError, match="simulated prep failure"):
+        prepare_ps5_shaders.prepare_offline_ps5_shader_cache(
+            romfs_dir=romfs_dir,
+            out_dir=out_dir,
+            caps=caps,
+            xlate_dir=xlate_dir,
+            force=False,
+        )
+    assert len(seen_scratch_dirs) == 2
+    assert not seen_scratch_dirs[1].exists(), "Scratch dir must be cleaned up in finally: on error"
