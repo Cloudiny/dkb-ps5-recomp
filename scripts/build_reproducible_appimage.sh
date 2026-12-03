@@ -6,9 +6,13 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-echo "[1/5] Checking vendored upstream PC port (third_party/dkb-pc-recomp)..."
+echo "[1/5] Checking vendored upstream PC port (third_party/dkb-pc-recomp) & UFS2Tool..."
 if [ ! -f "$ROOT_DIR/third_party/dkb-pc-recomp/recomp/gen.py" ]; then
     echo "ERROR: Missing third_party/dkb-pc-recomp/ (expected inside repository)." >&2
+    exit 1
+fi
+if [ ! -f "$ROOT_DIR/tools/ufs2tool/UFS2Tool.dll" ]; then
+    echo "ERROR: Missing tools/ufs2tool/UFS2Tool.dll (expected inside repository)." >&2
     exit 1
 fi
 

@@ -46,14 +46,35 @@ def is_supported_game_file(path: Path) -> bool:
     return _normalized_suffix(path) in SUPPORTED_FILE_SUFFIXES
 
 
+def is_encrypted_switch_file(path: Path) -> bool:
+    """Return True if *path* is an encrypted Switch container (``.xci`` or ``.nsp``)."""
+    return _normalized_suffix(path) in ENCRYPTED_SWITCH_SUFFIXES
+
+
 def _is_exefs_dir(d: Path) -> bool:
     return d.is_dir() and all((d / name).is_file() for name in EXEFS_REQUIRED)
 
 
+def _update_sort_key(path: Path) -> tuple[int, str]:
+    try:
+        return (int(path.name), path.name)
+    except ValueError:
+        return (-1, path.name)
+
+
 def locate_extracted_dump(root: Path, max_depth: int = 3) -> Path | None:
-    """Find a directory containing ``exefs/{main,sdk,rtld,main.npdm}`` under *root*."""
+    """Find a directory containing ``exefs/{main,sdk,rtld,main.npdm}`` under *root*.
+
+    Prefers the highest-version ``updates/<ver>/exefs`` over ``base/exefs`` so
+    `.ffpkg` staging always matches the updated ExeFS compiled into ``eboot.bin``.
+    """
     if not root.is_dir():
         return None
+    updates_dir = root / "updates"
+    if updates_dir.is_dir():
+        for upd in sorted((p for p in updates_dir.iterdir() if p.is_dir()), key=_update_sort_key, reverse=True):
+            if _is_exefs_dir(upd / "exefs"):
+                return upd
     if _is_exefs_dir(root / "exefs"):
         return root
     queue: list[tuple[Path, int]] = [(root, 0)]
@@ -65,7 +86,13 @@ def locate_extracted_dump(root: Path, max_depth: int = 3) -> Path | None:
             children = sorted(p for p in cur.iterdir() if p.is_dir())
         except OSError:
             continue
+        # Visit updates/ before base/ at every level
+        children.sort(key=lambda p: (0 if p.name.lower() == "updates" else 1, p.name))
         for child in children:
+            if child.name.lower() == "updates":
+                for upd in sorted((p for p in child.iterdir() if p.is_dir()), key=_update_sort_key, reverse=True):
+                    if _is_exefs_dir(upd / "exefs"):
+                        return upd
             if _is_exefs_dir(child / "exefs"):
                 return child
             queue.append((child, depth + 1))
@@ -131,6 +158,7 @@ def resolve_game_source(
     work_dir: Path,
     upstream_root: Path | None = None,
     keys_path: Path | None = None,
+    allow_encrypted: bool = True,
     log_cb: Callable[[str], None] | None = None,
 ) -> Path:
     """Resolve a user-supplied folder OR file into an extracted game directory with ``exefs/``.
@@ -139,7 +167,8 @@ def resolve_game_source(
     - Directory containing ``exefs/`` + ``romfs/`` (directly or nested up to 3 levels), or a
       directory containing a single supported container file (``.nup``/``.nx``/``.xci``/``.nsp``).
     - Single ``.nup`` / ``.nx`` Switch 2 container (extracted via upstream ``tools/extract_nup.py``).
-    - Single ``.xci`` / ``.nsp`` Switch container (extracted via upstream ``tools/extract.py`` + ``prod.keys``).
+    - Single ``.xci`` / ``.nsp`` Switch container (extracted via upstream ``tools/extract.py`` + ``prod.keys``
+      when ``allow_encrypted=True``).
     - Compressed archive (``.zip``, ``.7z``, ``.tar``, ``.tar.gz``, ``.tgz``, ``.tar.xz``, ``.tar.bz2``).
     """
 
@@ -178,6 +207,11 @@ def resolve_game_source(
         )
 
     suffix = _normalized_suffix(src)
+    if suffix in ENCRYPTED_SWITCH_SUFFIXES and not allow_encrypted:
+        raise ValueError(
+            f"Encrypted Switch container '{src.name}' ({suffix}) is rejected by decrypted-only policy. "
+            "Please provide an extracted decrypted game dump folder (exefs/ + romfs/) or an unencrypted .nup/.nx/archive."
+        )
     safe_stem = "".join(c if (c.isalnum() or c in "-_.") else "_" for c in src.stem)[:64] or "dump"
     extract_root = work_dir / f"extracted-{safe_stem}"
     stamp_path = extract_root / ".dkb_extract_stamp.json"
@@ -265,6 +299,7 @@ def resolve_game_source(
                 work_dir=work_dir,
                 upstream_root=upstream_root,
                 keys_path=keys_path,
+                allow_encrypted=allow_encrypted,
                 log_cb=log_cb,
             )
         raise RuntimeError(
