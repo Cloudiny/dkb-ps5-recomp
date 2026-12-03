@@ -108,6 +108,7 @@ def resolve_romfs_source(romfs_dir: Path) -> tuple[str, Path, list[Path]]:
 
     for candidate in (
         resolved,
+        resolved / "romfs",
         resolved / "updates" / "458752" / "romfs",
         resolved / "base" / "romfs",
     ):

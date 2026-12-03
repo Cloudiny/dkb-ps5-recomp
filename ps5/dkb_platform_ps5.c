@@ -62,6 +62,171 @@ static int ps5_path_readable(const char *path) {
     return stat(path, &st) == 0;
 }
 
+static int write_all_fd(int fd, const void *data, size_t n);
+
+static int ps5_strieq(const char *a, const char *b) {
+    if (!a || !b) {
+        return 0;
+    }
+    while (*a && *b) {
+        unsigned char ca = (unsigned char)*a++;
+        unsigned char cb = (unsigned char)*b++;
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + ('a' - 'A'));
+        if (ca != cb) {
+            return 0;
+        }
+    }
+    return (*a == '\0' && *b == '\0') ? 1 : 0;
+}
+
+/* Read an INI key from <ini_path> before cfg_init() runs (for early prompt-overlay selection). */
+static int ps5_read_ini_key(const char *ini_path, const char *key, char *out, size_t cap) {
+    if (!ini_path || !key || !out || cap == 0) {
+        return 0;
+    }
+    out[0] = '\0';
+    FILE *fp = fopen(ini_path, "rb");
+    if (!fp) {
+        return 0;
+    }
+    char line[512];
+    int found = 0;
+    while (fgets(line, sizeof(line), fp)) {
+        char *p = line;
+        while (*p == ' ' || *p == '\t') {
+            ++p;
+        }
+        if (*p == '\0' || *p == '\n' || *p == '\r' || *p == '#' || *p == ';' || *p == '[') {
+            continue;
+        }
+        char *eq = strchr(p, '=');
+        if (!eq) {
+            continue;
+        }
+        char *kend = eq;
+        while (kend > p && (kend[-1] == ' ' || kend[-1] == '\t')) {
+            --kend;
+        }
+        *kend = '\0';
+        if (!ps5_strieq(p, key)) {
+            continue;
+        }
+        char *v = eq + 1;
+        while (*v == ' ' || *v == '\t') {
+            ++v;
+        }
+        size_t vlen = strlen(v);
+        while (vlen > 0 && (v[vlen - 1] == '\n' || v[vlen - 1] == '\r' ||
+                            v[vlen - 1] == ' ' || v[vlen - 1] == '\t')) {
+            v[--vlen] = '\0';
+        }
+        if (vlen >= 2 && v[0] == '"' && v[vlen - 1] == '"') {
+            v[vlen - 1] = '\0';
+            ++v;
+            vlen -= 2;
+        }
+        if (vlen > 0 && vlen < cap) {
+            memcpy(out, v, vlen + 1u);
+            found = 1;
+        }
+    }
+    fclose(fp);
+    return found;
+}
+
+/* PS5 libc.prx flushes stderr synchronously on every fprintf()/fwrite(), causing 700-1800 ms
+ * VFS stalls during runtime/RADV log bursts. Silence stdout/stderr to /dev/null by default
+ * unless <data_root>/verbose.flag exists or DKB_PS5_VERBOSE=1 is set, while keeping
+ * dkb_ps5_klog() and <data_root>/logs/dkb.log + dkb_ps5.log working via raw write(). */
+static volatile int32_t g_stdio_state = 0;
+
+static void ps5_configure_stdio_once(const char *root) {
+    if (__builtin_expect(__atomic_load_n(&g_stdio_state, __ATOMIC_ACQUIRE) == 2, 1)) {
+        return;
+    }
+    int32_t exp = 0;
+    if (!__atomic_compare_exchange_n(&g_stdio_state, &exp, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        while (__atomic_load_n(&g_stdio_state, __ATOMIC_ACQUIRE) != 2) {
+            plat_pause();
+        }
+        return;
+    }
+    const char *vb = getenv("DKB_PS5_VERBOSE");
+    int verbose = (vb && atoi(vb) != 0);
+    if (!verbose && root && *root) {
+        char flag_path[320];
+        snprintf(flag_path, sizeof(flag_path), "%s/verbose.flag", root);
+        verbose = ps5_path_readable(flag_path);
+    }
+    if (verbose) {
+        (void)ps5_klog_capture_stderr("[dkb-ps5] ");
+    } else {
+        (void)freopen("/dev/null", "w", stdout);
+        (void)freopen("/dev/null", "w", stderr);
+    }
+    __atomic_store_n(&g_stdio_state, 2, __ATOMIC_RELEASE);
+}
+
+/* Seed writable <data_root>/dkb.ini once from /app0/dkb.ini when running from a .ffpkg. */
+static void ps5_seed_ini_from_app0(const char *root) {
+    if (!root || !*root) {
+        return;
+    }
+    char dst_ini[320];
+    snprintf(dst_ini, sizeof(dst_ini), "%s/dkb.ini", root);
+    if (ps5_path_readable(dst_ini)) {
+        return;
+    }
+    const char *src_ini = "/app0/dkb.ini";
+    int sfd = open(src_ini, O_RDONLY | O_CLOEXEC);
+    if (sfd < 0) {
+        return;
+    }
+    struct stat st;
+    if (fstat(sfd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > (1LL << 20)) {
+        close(sfd);
+        return;
+    }
+    char tmp_ini[360];
+    snprintf(tmp_ini, sizeof(tmp_ini), "%s/dkb.ini.seed.tmp", root);
+    int dfd = open(tmp_ini, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+    if (dfd < 0) {
+        close(sfd);
+        return;
+    }
+    char buf[4096];
+    int ok = 1;
+    for (;;) {
+        ssize_t r = read(sfd, buf, sizeof(buf));
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            ok = 0;
+            break;
+        }
+        if (r == 0) {
+            break;
+        }
+        if (!write_all_fd(dfd, buf, (size_t)r)) {
+            ok = 0;
+            break;
+        }
+    }
+    if (close(dfd) != 0) {
+        ok = 0;
+    }
+    close(sfd);
+    if (ok && rename(tmp_ini, dst_ini) == 0) {
+        char msg[384];
+        snprintf(msg, sizeof(msg), "[dkb-ps5] seeded %s from %s\n", dst_ini, src_ini);
+        dkb_ps5_klog(msg);
+    } else {
+        (void)unlink(tmp_ini);
+    }
+}
+
 const char *dkb_ps5_data_root(void) {
     if (__builtin_expect(__atomic_load_n(&g_data_root_state, __ATOMIC_ACQUIRE) == 2, 1)) {
         return g_data_root;
@@ -349,17 +514,14 @@ static void ps5_init_user_save_dir_once(void) {
     char romfs_dir[320];
     char mods_dir[320];
     char idx_path[320];
+    char idx_parent[256];
     char shader_dir[320];
     char pipe_path[320];
     snprintf(saves_root, sizeof(saves_root), "%s/saves", root);
     snprintf(logs_dir, sizeof(logs_dir), "%s/logs", root);
     snprintf(tmp_dir, sizeof(tmp_dir), "%s/tmp", root);
     snprintf(mesa_dir, sizeof(mesa_dir), "%s/mesa-cache", root);
-    snprintf(exefs_dir, sizeof(exefs_dir), "%s/game/exefs", root);
-    snprintf(romfs_dir, sizeof(romfs_dir), "%s/game/romfs", root);
     snprintf(mods_dir, sizeof(mods_dir), "%s/mods", root);
-    snprintf(idx_path, sizeof(idx_path), "%s/romfs-index.bin", root);
-    snprintf(shader_dir, sizeof(shader_dir), "%s/shader-cache", root);
     snprintf(pipe_path, sizeof(pipe_path), "%s/pipeline-cache.bin", root);
 
     (void)mkdir(root, 0777);
@@ -369,7 +531,52 @@ static void ps5_init_user_save_dir_once(void) {
     (void)mkdir(mesa_dir, 0777);
     (void)mkdir(mods_dir, 0777);
 
-    /* Ensure all runtime paths follow the resolved storage root (/data, /mnt/ext1, /mnt/ext0, /mnt/usb0). */
+    ps5_configure_stdio_once(root);
+    ps5_open_log_file_once();
+    ps5_seed_ini_from_app0(root);
+
+    /* Read-only /app0 .ffpkg assets with automatic fallback to writable <data_root>. */
+    if (ps5_path_readable("/app0/game/exefs/main.npdm")) {
+        snprintf(exefs_dir, sizeof(exefs_dir), "/app0/game/exefs");
+    } else {
+        snprintf(exefs_dir, sizeof(exefs_dir), "%s/game/exefs", root);
+    }
+
+    int app0_romfs = ps5_path_readable("/app0/game/romfs/romfs.bin") ||
+                     ps5_path_readable("/app0/game/romfs/index.json");
+    if (app0_romfs) {
+        snprintf(romfs_dir, sizeof(romfs_dir), "/app0/game/romfs");
+    } else {
+        snprintf(romfs_dir, sizeof(romfs_dir), "%s/game/romfs", root);
+    }
+
+    if (app0_romfs && ps5_path_readable("/app0/romfs-index.bin")) {
+        snprintf(idx_path, sizeof(idx_path), "/app0/romfs-index.bin");
+        snprintf(idx_parent, sizeof(idx_parent), "/app0");
+    } else {
+        snprintf(idx_path, sizeof(idx_path), "%s/romfs-index.bin", root);
+        snprintf(idx_parent, sizeof(idx_parent), "%s", root);
+        if (!ps5_path_readable(idx_path) && ps5_path_readable("/app0/romfs-index.bin")) {
+            snprintf(idx_path, sizeof(idx_path), "/app0/romfs-index.bin");
+            snprintf(idx_parent, sizeof(idx_parent), "/app0");
+        }
+    }
+
+    {
+        char writable_pack[360];
+        char writable_flag[360];
+        snprintf(writable_pack, sizeof(writable_pack), "%s/shader-cache/shader-cache.pack", root);
+        snprintf(writable_flag, sizeof(writable_flag), "%s/shader-cache/.writable", root);
+        if (ps5_path_readable(writable_pack) || ps5_path_readable(writable_flag)) {
+            snprintf(shader_dir, sizeof(shader_dir), "%s/shader-cache", root);
+        } else if (ps5_path_readable("/app0/shader-cache/shader-cache.pack")) {
+            snprintf(shader_dir, sizeof(shader_dir), "/app0/shader-cache");
+        } else {
+            snprintf(shader_dir, sizeof(shader_dir), "%s/shader-cache", root);
+        }
+    }
+
+    /* Ensure all runtime paths follow the resolved /app0 or storage root (/data, /mnt/ext1, /mnt/ext0, /mnt/usb0). */
     (void)setenv("DKB_EXEFS", exefs_dir, 1);
     (void)setenv("DKB_ROMFS", romfs_dir, 1);
     (void)setenv("DKB_ROMFS_INDEX", idx_path, 1);
@@ -377,6 +584,53 @@ static void ps5_init_user_save_dir_once(void) {
     (void)setenv("DKB_SHADER_CACHE", shader_dir, 1);
     (void)setenv("DKB_PIPELINE_CACHE", pipe_path, 1);
     (void)setenv("MESA_SHADER_CACHE_DIR", mesa_dir, 1);
+
+    /* Prompt overlays (romfs-patches-ps / romfs-patches-ps-nintendo): prefer <data_root>,
+     * fall back to /app0 when bundled in .ffpkg and index_dir differs from chosen root. */
+    {
+        char ini_path[320];
+        char pad_prompts_val[64] = {0};
+        char pad_layout_val[64] = {0};
+        snprintf(ini_path, sizeof(ini_path), "%s/dkb.ini", root);
+        const char *env_prompts = getenv("DKB_PAD_PROMPTS");
+        const char *env_layout = getenv("DKB_PAD_LAYOUT");
+        if (env_prompts && *env_prompts) {
+            snprintf(pad_prompts_val, sizeof(pad_prompts_val), "%s", env_prompts);
+        } else {
+            (void)ps5_read_ini_key(ini_path, "pad_prompts", pad_prompts_val, sizeof(pad_prompts_val));
+        }
+        if (env_layout && *env_layout) {
+            snprintf(pad_layout_val, sizeof(pad_layout_val), "%s", env_layout);
+        } else {
+            (void)ps5_read_ini_key(ini_path, "pad_layout", pad_layout_val, sizeof(pad_layout_val));
+        }
+
+        if (!getenv("DKB_ROMFS_PATCHES") && !ps5_strieq(pad_prompts_val, "switch")) {
+            const char *patch_name = ps5_strieq(pad_layout_val, "nintendo")
+                                         ? "romfs-patches-ps-nintendo"
+                                         : "romfs-patches-ps";
+            char data_patches[384];
+            char data_manifest[420];
+            char app0_patches[128];
+            char app0_manifest[160];
+            const char *chosen_patches = NULL;
+            const char *chosen_base = NULL;
+            snprintf(data_patches, sizeof(data_patches), "%s/%s", root, patch_name);
+            snprintf(data_manifest, sizeof(data_manifest), "%s/manifest.tsv", data_patches);
+            snprintf(app0_patches, sizeof(app0_patches), "/app0/%s", patch_name);
+            snprintf(app0_manifest, sizeof(app0_manifest), "%s/manifest.tsv", app0_patches);
+            if (ps5_path_readable(data_manifest)) {
+                chosen_patches = data_patches;
+                chosen_base = root;
+            } else if (ps5_path_readable(app0_manifest)) {
+                chosen_patches = app0_patches;
+                chosen_base = "/app0";
+            }
+            if (chosen_patches && strcmp(chosen_base, idx_parent) != 0) {
+                (void)setenv("DKB_ROMFS_PATCHES", chosen_patches, 1);
+            }
+        }
+    }
 
     (void)sceUserServiceInitialize(NULL);
     int32_t uid = 0;
@@ -388,8 +642,10 @@ static void ps5_init_user_save_dir_once(void) {
     (void)mkdir(g_user_save_dir, 0777);
     (void)setenv("DKB_PROFILE_DIR", g_user_save_dir, 1);
 
-    char msg[384];
-    snprintf(msg, sizeof(msg), "[dkb-ps5] storage: root=%s save-dir=%s (uid=0x%08x)\n", root, g_user_save_dir, (unsigned)uid);
+    char msg[1024];
+    snprintf(msg, sizeof(msg),
+             "[dkb-ps5] storage: root=%s exefs=%s romfs=%s idx=%s shader=%s save-dir=%s (uid=0x%08x)\n",
+             root, exefs_dir, romfs_dir, idx_path, shader_dir, g_user_save_dir, (unsigned)uid);
     dkb_ps5_klog(msg);
 
     __atomic_store_n(&g_user_dir_state, 2, __ATOMIC_RELEASE);
@@ -423,7 +679,7 @@ void dkb_ps5_init_platform(void) {
     }
     int32_t exp = 0;
     if (__atomic_compare_exchange_n(&g_plat_init_state, &exp, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-        (void)ps5_klog_capture_stderr("[dkb-ps5] ");
+        ps5_configure_stdio_once(dkb_ps5_data_root());
         ps5_open_log_file_once();
         (void)sceSystemServiceHideSplashScreen();
         ps5_init_tsc_once();
