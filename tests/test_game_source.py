@@ -135,23 +135,23 @@ def test_resolve_xci_requires_keys_and_delegates(tmp_path: Path) -> None:
 
 
 def test_gui_obsidian_gold_and_folder_file_controls(monkeypatch: pytest.MonkeyPatch) -> None:
+    del monkeypatch
     pyqt6 = pytest.importorskip("PyQt6.QtWidgets")
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
     import builder.gui as gui_mod
 
     app = pyqt6.QApplication.instance() or pyqt6.QApplication([])
-    win = gui_mod.PS5DkbBuilderWindow(lang="en")
-    assert "#16100a" in gui_mod.DKB_STYLESHEET
-    assert "#f5c451" in gui_mod.DKB_STYLESHEET
-    assert "&&" in win.grp_paths.title()
-    assert win.btn_browse_game.text() == "Folder..."
-    assert win.btn_browse_game_file.text() == "File..."
-    assert not win.txt_title_dir.text().startswith("/tmp/.mount_")
+    win = gui_mod.PS5DkbBuilderWindow(lang="en", show_connect_modal=False)
+    assert "#0d0b14" in gui_mod.DKB_STYLESHEET
+    assert "#ffd43b" in gui_mod.DKB_STYLESHEET
+    assert win.btn_browse_folder.text() == "Folder..."
+    assert win.btn_browse_file.text() == "Archive..."
+    assert not win.out_edit.text().startswith("/tmp/.mount_")
 
     win.set_language("es")
-    assert win.btn_browse_game.text() == "Carpeta..."
-    assert win.btn_browse_game_file.text() == "Archivo..."
-    assert win.cmb_lang.currentIndex() == 1
+    assert win.btn_browse_folder.text() == "Carpeta..."
+    assert win.btn_browse_file.text() == "Archivo..."
+    assert win.btn_lang_es.property("active") == "true"
     win.close()
     app.processEvents()

@@ -484,39 +484,45 @@ def test_gui_imports_gracefully_without_pyqt6_and_constructs_offscreen(
     pyqt6 = pytest.importorskip("PyQt6.QtWidgets")
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     app = pyqt6.QApplication.instance() or pyqt6.QApplication([])
-    win = gui_mod.PS5DkbBuilderWindow(lang="en")
+    win = gui_mod.PS5DkbBuilderWindow(lang="en", show_connect_modal=False)
     assert "PPSA99200" in win.windowTitle()
     en_title = win.windowTitle()
-    assert win.cmb_prompts_layout.currentData() == "western"
-    assert win.cmb_fg.currentData() == "off"
-    assert win.cmb_storage.currentData() == "/data"
-    idx_m2 = win.cmb_storage.findData("/mnt/ext1")
+    assert win.stack.count() == 3
+    assert win.layout_combo.currentData() == "western"
+    assert win.fg_combo.currentData() == "off"
+    assert win.storage_combo.currentData() == "/data"
+    assert win.chk_ffpkg.isChecked()
+    assert win.chk_pretranslate.isChecked()
+    assert win.chk_prompts.isChecked()
+    idx_m2 = win.storage_combo.findData("/mnt/ext1")
     assert idx_m2 >= 0
-    win.cmb_storage.setCurrentIndex(idx_m2)
+    win.storage_combo.setCurrentIndex(idx_m2)
     assert win._current_storage_root() == "/mnt/ext1"
-    assert "/mnt/ext1/dkb-ps5/saves/" in win.grp_ftp.title()
-    assert not hasattr(win, "chk_shaders")
-    assert not hasattr(win, "chk_prompts")
-    assert not hasattr(win, "chk_game")
+    assert "/mnt/ext1/dkb-ps5" in win.p3_desc.text()
+    assert "/mnt/ext1/homebrew/PPSA99200.ffpkg" in win.tree_box.toPlainText()
+    assert not hasattr(win, "txt_keys_file")
     assert not hasattr(win, "cmb_art_fit")
     assert not hasattr(win, "spn_art_zoom")
     assert not hasattr(win, "spn_logo_scale")
     assert hasattr(win, "bananas_crest")
-    for btn in (win.btn_check, win.btn_build, win.btn_prompts, win.btn_deploy):
+    for btn in (win.btn_verify, win.btn_ftp_only, win.btn_build, win.btn_build_deploy):
         assert not btn.icon().isNull()
 
     # Connect dialog renders cleanly and exposes PS5 storage picker
-    dlg = gui_mod._ConnectPs5Dialog(win, lang="es", initial_host="10.0.0.195", initial_port=2121)
+    dlg = gui_mod.PS5ConnectDialog(win, lang="es", host="", port=2121)
     assert "PS5" in dlg.windowTitle()
+    assert dlg.ip_edit.text() == ""
+    assert dlg.ip_edit.placeholderText() == "192.168.1.50"
     dlg.close()
 
     win.set_language("es")
     es_title = win.windowTitle()
-    assert es_title != en_title or "Constructor" in es_title or "PPSA99200" in es_title
-    assert win.cmb_prompts_layout.currentData() == "western"
-    assert "Estándar PS5" in win.cmb_prompts_layout.currentText()
+    assert "PPSA99200" in es_title
+    assert win.layout_combo.currentData() == "western"
+    assert "Estándar PS5" in win.layout_combo.currentText()
     assert win._current_storage_root() == "/mnt/ext1"
-    assert "/mnt/ext1/dkb-ps5/saves/" in win.grp_ftp.title()
+    assert "/mnt/ext1/dkb-ps5" in win.p3_desc.text()
+    assert en_title != ""
     win.close()
     app.processEvents()
 

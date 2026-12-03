@@ -1,0 +1,475 @@
+# dkb-ps5-recomp — v0.2.0 offscreen 3-page GUI smoke tests & static undefined-name analysis.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Offscreen PyQt6 smoke tests for Universal 3-Page PS5DkbBuilderWindow and static AST check."""
+
+from __future__ import annotations
+
+import ast
+import builtins
+import os
+import py_compile
+import re
+from pathlib import Path
+
+import pytest
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+BUILDER_DIR = PROJECT_ROOT / "builder"
+
+
+def _collect_assigned_names(target: ast.AST) -> set[str]:
+    names: set[str] = set()
+    if isinstance(target, ast.Name):
+        names.add(target.id)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            names.update(_collect_assigned_names(elt))
+    elif isinstance(target, ast.Starred):
+        names.update(_collect_assigned_names(target.value))
+    return names
+
+
+def _check_module_undefined_names(path: Path) -> list[str]:
+    """Static AST scope analyzer verifying zero undefined symbols (NameError risks) in *path*."""
+    source = path.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(path))
+    builtin_names = set(dir(builtins)) | {"__name__", "__file__", "__doc__", "__package__", "__spec__"}
+    future_annotations = any(
+        isinstance(node, ast.ImportFrom)
+        and node.module == "__future__"
+        and any(alias.name == "annotations" for alias in node.names)
+        for node in tree.body
+    )
+
+    errors: list[str] = []
+
+    def gather_locals(stmts: list[ast.stmt], *, recurse_non_scope: bool = True) -> set[str]:
+        defined: set[str] = set()
+        for st in stmts:
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                defined.add(st.name)
+            elif isinstance(st, ast.Import):
+                for alias in st.names:
+                    defined.add(alias.asname or alias.name.split(".")[0])
+            elif isinstance(st, ast.ImportFrom):
+                for alias in st.names:
+                    if alias.name != "*":
+                        defined.add(alias.asname or alias.name)
+            elif isinstance(st, ast.Assign):
+                for tgt in st.targets:
+                    defined.update(_collect_assigned_names(tgt))
+            elif isinstance(st, ast.AnnAssign):
+                defined.update(_collect_assigned_names(st.target))
+            elif isinstance(st, ast.AugAssign):
+                defined.update(_collect_assigned_names(st.target))
+            elif isinstance(st, (ast.For, ast.AsyncFor)):
+                defined.update(_collect_assigned_names(st.target))
+                if recurse_non_scope:
+                    defined.update(gather_locals(st.body))
+                    defined.update(gather_locals(st.orelse))
+            elif isinstance(st, ast.While) and recurse_non_scope:
+                defined.update(gather_locals(st.body))
+                defined.update(gather_locals(st.orelse))
+            elif isinstance(st, (ast.With, ast.AsyncWith)):
+                for item in st.items:
+                    if item.optional_vars is not None:
+                        defined.update(_collect_assigned_names(item.optional_vars))
+                if recurse_non_scope:
+                    defined.update(gather_locals(st.body))
+            elif isinstance(st, ast.If) and recurse_non_scope:
+                defined.update(gather_locals(st.body))
+                defined.update(gather_locals(st.orelse))
+            elif isinstance(st, ast.Try) and recurse_non_scope:
+                defined.update(gather_locals(st.body))
+                for h in st.handlers:
+                    if h.name:
+                        defined.add(h.name)
+                    defined.update(gather_locals(h.body))
+                defined.update(gather_locals(st.orelse))
+                defined.update(gather_locals(st.finalbody))
+            elif isinstance(st, ast.Global):
+                defined.update(st.names)
+        return defined
+
+    def gather_walrus(node: ast.AST) -> set[str]:
+        found: set[str] = set()
+        for child in ast.walk(node):
+            if isinstance(child, ast.NamedExpr):
+                found.add(child.target.id)
+        return found
+
+    def visit_block(
+        stmts: list[ast.stmt],
+        env: list[set[str]],
+        *,
+        is_class_scope: bool = False,
+    ) -> None:
+        # Class bodies are not visible as enclosing scopes to nested functions/methods
+        fn_env = env[:-1] if is_class_scope else env
+        for st in stmts:
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for dec in st.decorator_list:
+                    visit_expr(dec, env)
+                for d in st.args.defaults:
+                    visit_expr(d, env)
+                for d in st.args.kw_defaults:
+                    if d is not None:
+                        visit_expr(d, env)
+                if not future_annotations:
+                    for arg in (*st.args.posonlyargs, *st.args.args, *st.args.kwonlyargs):
+                        if arg.annotation:
+                            visit_expr(arg.annotation, env)
+                    if st.args.vararg and st.args.vararg.annotation:
+                        visit_expr(st.args.vararg.annotation, env)
+                    if st.args.kwarg and st.args.kwarg.annotation:
+                        visit_expr(st.args.kwarg.annotation, env)
+                    if st.returns:
+                        visit_expr(st.returns, env)
+
+                arg_names = {a.arg for a in (*st.args.posonlyargs, *st.args.args, *st.args.kwonlyargs)}
+                if st.args.vararg:
+                    arg_names.add(st.args.vararg.arg)
+                if st.args.kwarg:
+                    arg_names.add(st.args.kwarg.arg)
+                local_names = arg_names | gather_locals(st.body) | gather_walrus(st)
+                visit_block(st.body, [*fn_env, local_names], is_class_scope=False)
+            elif isinstance(st, ast.ClassDef):
+                for dec in st.decorator_list:
+                    visit_expr(dec, env)
+                for base in st.bases:
+                    visit_expr(base, env)
+                for kw in st.keywords:
+                    visit_expr(kw.value, env)
+                cls_names = gather_locals(st.body)
+                visit_block(st.body, [*fn_env, cls_names], is_class_scope=True)
+            elif isinstance(st, ast.AnnAssign):
+                if not future_annotations:
+                    visit_expr(st.annotation, env)
+                if st.value is not None:
+                    visit_expr(st.value, env)
+            elif isinstance(st, ast.Try):
+                visit_block(st.body, env, is_class_scope=is_class_scope)
+                for h in st.handlers:
+                    if h.type is not None:
+                        visit_expr(h.type, env)
+                    h_env = [*env, {h.name}] if h.name else env
+                    visit_block(h.body, h_env, is_class_scope=is_class_scope)
+                visit_block(st.orelse, env, is_class_scope=is_class_scope)
+                visit_block(st.finalbody, env, is_class_scope=is_class_scope)
+            else:
+                for field_name, child in ast.iter_fields(st):
+                    if field_name == "ctx":
+                        continue
+                    if isinstance(child, list):
+                        if all(isinstance(x, ast.stmt) for x in child):
+                            visit_block(child, env, is_class_scope=is_class_scope)
+                        else:
+                            for x in child:
+                                if isinstance(x, ast.AST):
+                                    visit_node(x, env)
+                    elif isinstance(child, ast.AST):
+                        visit_node(child, env)
+
+    def visit_node(node: ast.AST, env: list[set[str]]) -> None:
+        if isinstance(node, ast.stmt):
+            visit_block([node], env)
+        else:
+            visit_expr(node, env)
+
+    def visit_expr(node: ast.AST, env: list[set[str]]) -> None:
+        if isinstance(node, ast.Name):
+            if isinstance(node.ctx, ast.Load):
+                if not any(node.id in scope for scope in env) and node.id not in builtin_names:
+                    errors.append(f"{path.name}:{node.lineno}: undefined symbol {node.id!r}")
+            return
+        if isinstance(node, ast.Lambda):
+            for d in node.args.defaults:
+                visit_expr(d, env)
+            for d in node.args.kw_defaults:
+                if d is not None:
+                    visit_expr(d, env)
+            arg_names = {a.arg for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)}
+            if node.args.vararg:
+                arg_names.add(node.args.vararg.arg)
+            if node.args.kwarg:
+                arg_names.add(node.args.kwarg.arg)
+            visit_expr(node.body, [*env, arg_names])
+            return
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            cur_env = list(env)
+            comp_locals: set[str] = set()
+            for idx, gen in enumerate(node.generators):
+                visit_expr(gen.iter, cur_env)
+                comp_locals.update(_collect_assigned_names(gen.target))
+                if idx == 0:
+                    cur_env.append(comp_locals)
+                for cond in gen.ifs:
+                    visit_expr(cond, cur_env)
+            if isinstance(node, ast.DictComp):
+                visit_expr(node.key, cur_env)
+                visit_expr(node.value, cur_env)
+            else:
+                visit_expr(node.elt, cur_env)
+            return
+        if isinstance(node, ast.NamedExpr):
+            visit_expr(node.value, env)
+            return
+        for child in ast.iter_child_nodes(node):
+            visit_expr(child, env)
+
+    mod_names = gather_locals(tree.body) | gather_walrus(tree)
+    visit_block(tree.body, [mod_names])
+    return errors
+
+
+def test_all_builder_modules_compile_and_have_no_undefined_names() -> None:
+    builder_files = sorted(BUILDER_DIR.glob("*.py"))
+    assert builder_files, "Expected builder/*.py modules"
+    all_errors: list[str] = []
+    for py_file in builder_files:
+        py_compile.compile(str(py_file), doraise=True)
+        all_errors.extend(_check_module_undefined_names(py_file))
+    assert all_errors == [], f"Undefined symbols detected:\n" + "\n".join(all_errors)
+
+
+def test_gui_v020_3page_decrypted_only_and_foreign_name_hygiene() -> None:
+    pyqt6 = pytest.importorskip("PyQt6.QtWidgets")
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    import builder.gui as gui_mod
+
+    gui_text = Path(gui_mod.__file__).read_text(encoding="utf-8")
+    assert "prod.keys" in gui_text  # only in explanatory hint/error string, zero key input widgets
+    assert "QLineEdit" in gui_text
+    assert "txt_keys_file" not in gui_text
+    assert "QTabWidget" not in gui_text
+    assert "allow_encrypted=False" in gui_text
+    for forbidden_name in ("Orbitals", "EoW", "HWAoI", "Zonai", "Tri-Rod"):
+        assert not re.search(rf"\b{re.escape(forbidden_name)}\b", gui_text, re.IGNORECASE), (
+            f"Foreign port name {forbidden_name!r} found in builder/gui.py"
+        )
+
+    app = pyqt6.QApplication.instance() or pyqt6.QApplication([])
+    win = gui_mod.PS5DkbBuilderWindow(lang="en", show_connect_modal=False)
+
+    assert win.stack.count() == 3
+    assert win.stack.currentIndex() == 0
+    assert win.log_box.objectName() == "LogBox"
+    assert win.progress_bar.objectName() == "BuildProgress"
+    assert win.tree_box.objectName() == "TreeBox"
+    assert hasattr(gui_mod, "PS5ConnectDialog")
+    assert "xci" not in gui_mod.DECRYPTED_FILE_FILTER.lower()
+    assert "nsp" not in gui_mod.DECRYPTED_FILE_FILTER.lower()
+
+    # Check PS5ConnectDialog populates storage picker from probe_fn and returns selection
+    dlg = gui_mod.PS5ConnectDialog(
+        win,
+        lang="en",
+        host="",
+        port=2121,
+        probe_fn=lambda _h, _p: [
+            ("/data", "SSD Interno (/data)", "Internal SSD (/data)"),
+            ("/mnt/ext1", "M.2 NVMe (/mnt/ext1)", "M.2 NVMe (/mnt/ext1)"),
+            ("/mnt/usb0", "USB (/mnt/usb0)", "USB (/mnt/usb0)"),
+        ],
+    )
+    assert dlg.ip_edit.text() == ""
+    assert dlg.ip_edit.placeholderText() == "192.168.1.50"
+    dlg._on_connected(["/data", "/mnt/ext1", "/mnt/usb0"])
+    assert dlg.connected is True
+    assert dlg.cmb_storage.count() == 3
+    assert dlg.cmb_storage.currentData() == "/mnt/ext1"
+    dlg.close()
+
+    # TreeBox toggles between .ffpkg and loose FTP and includes per-user save isolation
+    assert "PPSA99200.ffpkg" in win.tree_box.toPlainText()
+    assert "saves/user_<ps5_uid>/" in win.tree_box.toPlainText()
+    win.chk_ffpkg.setChecked(False)
+    assert "/data/homebrew/PPSA99200/" in win.tree_box.toPlainText()
+    assert "saves/user_<ps5_uid>/" in win.tree_box.toPlainText()
+    win.chk_ffpkg.setChecked(True)
+
+    win.close()
+    app.processEvents()
+
+
+def test_gui_v020_set_busy_locks_and_restores_controls() -> None:
+    pyqt6 = pytest.importorskip("PyQt6.QtWidgets")
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    import builder.gui as gui_mod
+
+    app = pyqt6.QApplication.instance() or pyqt6.QApplication([])
+    win = gui_mod.PS5DkbBuilderWindow(lang="en", show_connect_modal=False)
+
+    win._set_busy(True, label="Packing .ffpkg...")
+    assert not win.stack.isEnabled()
+    for btn in (
+        win.btn_verify,
+        win.btn_ftp_only,
+        win.btn_build,
+        win.btn_build_deploy,
+        win.btn_apply_art,
+        win.btn_connect_sb,
+        win.btn_lang_es,
+        win.btn_lang_en,
+        *win._nav_buttons,
+    ):
+        assert not btn.isEnabled()
+    assert win.log_box.isEnabled()
+    assert not win.progress_bar.isHidden()
+
+    win._set_busy(False)
+    assert win.stack.isEnabled()
+    for btn in (
+        win.btn_verify,
+        win.btn_ftp_only,
+        win.btn_build,
+        win.btn_build_deploy,
+        win.btn_apply_art,
+        win.btn_connect_sb,
+        win.btn_lang_es,
+        win.btn_lang_en,
+        *win._nav_buttons,
+    ):
+        assert btn.isEnabled()
+    assert win.progress_bar.isHidden()
+
+    win.close()
+    app.processEvents()
+
+
+def test_gui_v020_rejects_encrypted_input_and_missing_cover_logo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pyqt6 = pytest.importorskip("PyQt6.QtWidgets")
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    import builder.gui as gui_mod
+
+    app = pyqt6.QApplication.instance() or pyqt6.QApplication([])
+    win = gui_mod.PS5DkbBuilderWindow(lang="en", show_connect_modal=False)
+
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        pyqt6.QMessageBox,
+        "warning",
+        staticmethod(lambda _parent, _title, msg: warnings.append(str(msg))),
+    )
+    monkeypatch.setattr(
+        gui_mod,
+        "run_build_pipeline",
+        lambda **_kw: (_ for _ in ()).throw(AssertionError("run_build_pipeline must not be called")),
+    )
+
+    # 1. Encrypted .xci and .nsp must be rejected cleanly
+    for ext in (".xci", ".nsp"):
+        enc_file = tmp_path / f"game{ext}"
+        enc_file.write_bytes(b"ENC")
+        assert gui_mod.validate_decrypted_input(str(enc_file)) == "err_decrypted_only"
+        win.game_edit.setText(str(enc_file))
+        win._select_page(2)
+        win._on_build(deploy_after=False)
+        assert win.stack.currentIndex() == 0
+        assert warnings and "Encrypted .xci / .nsp" in warnings[-1]
+
+    # 2. Valid decrypted folder but missing Cover/Logo -> blocks build and switches to Page 2 (_select_page(1))
+    dec_dir = tmp_path / "dec_game"
+    (dec_dir / "exefs").mkdir(parents=True)
+    for name in ("main", "sdk", "rtld", "main.npdm"):
+        (dec_dir / "exefs" / name).write_bytes(b"OK")
+    (dec_dir / "romfs").mkdir(parents=True)
+    assert gui_mod.validate_decrypted_input(str(dec_dir)) is None
+
+    win.game_edit.setText(str(dec_dir))
+    win.cover_edit.setText("")
+    win.logo_edit.setText("")
+    win._select_page(0)
+    win._on_build(deploy_after=False)
+    assert win.stack.currentIndex() == 1
+    assert "Cover and Logo" in warnings[-1]
+
+    # 3. Cover set, Logo still missing -> still blocks build and stays on Page 2
+    cover = tmp_path / "cover.png"
+    cover.write_bytes(b"\x89PNG\r\n\x1a\n")
+    win.cover_edit.setText(str(cover))
+    win._select_page(0)
+    win._on_build(deploy_after=False)
+    assert win.stack.currentIndex() == 1
+    assert "Cover and Logo" in warnings[-1]
+
+    win.close()
+    app.processEvents()
+
+
+def test_gui_v020_build_and_deploy_worker_wiring(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pyqt6 = pytest.importorskip("PyQt6.QtWidgets")
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    import builder.gui as gui_mod
+
+    app = pyqt6.QApplication.instance() or pyqt6.QApplication([])
+    win = gui_mod.PS5DkbBuilderWindow(lang="en", show_connect_modal=False)
+
+    # Stage decrypted dump, cover, logo, and output dir
+    dec_dir = tmp_path / "dec_game"
+    (dec_dir / "exefs").mkdir(parents=True)
+    for name in ("main", "sdk", "rtld", "main.npdm"):
+        (dec_dir / "exefs" / name).write_bytes(b"OK")
+    (dec_dir / "romfs").mkdir(parents=True)
+    cover = tmp_path / "cover.png"
+    cover.write_bytes(b"\x89PNG\r\n\x1a\n")
+    logo = tmp_path / "logo.png"
+    logo.write_bytes(b"\x89PNG\r\n\x1a\n")
+    title_dir = tmp_path / "out" / "PPSA99200-vulkan"
+
+    win.game_edit.setText(str(dec_dir))
+    win.out_edit.setText(str(title_dir))
+    win.cover_edit.setText(str(cover))
+    win.logo_edit.setText(str(logo))
+    win.fg_combo.setCurrentIndex(1)  # fsr3
+    win.fps_combo.setCurrentIndex(1)  # 120 Hz
+    win.chk_dry_run.setChecked(True)
+
+    recorded: dict[str, object] = {}
+
+    def _fake_pipeline(**kwargs):
+        recorded["pipeline"] = kwargs
+        (title_dir / "sce_module").mkdir(parents=True, exist_ok=True)
+        (title_dir / "sce_sys").mkdir(parents=True, exist_ok=True)
+        (title_dir / "eboot.bin").write_bytes(b"EBOOT")
+        (title_dir / "dkb.ini").write_text("[display]\n", encoding="utf-8")
+        return title_dir / "eboot.bin"
+
+    def _fake_ffpkg(tdir, **kwargs):
+        recorded["ffpkg"] = {"title_dir": tdir, **kwargs}
+        p = tdir.parent / "PPSA99200.ffpkg"
+        p.write_bytes(b"FFPKG")
+        return p
+
+    def _fake_deploy_ffpkg(host, port, ffpkg_path, **kwargs):
+        recorded["deploy_ffpkg"] = {"host": host, "port": port, "ffpkg_path": ffpkg_path, **kwargs}
+        from builder.ftp_deploy import DeployResult
+
+        return DeployResult(uploaded=["/data/homebrew/PPSA99200.ffpkg"], dry_run=True)
+
+    monkeypatch.setattr(gui_mod, "run_build_pipeline", _fake_pipeline)
+    monkeypatch.setattr(gui_mod, "build_ffpkg", _fake_ffpkg)
+    monkeypatch.setattr(gui_mod, "deploy_ffpkg", _fake_deploy_ffpkg)
+
+    win._on_build(deploy_after=True)
+    assert win._worker is not None
+    win._worker.wait(5000)
+    app.processEvents()
+
+    assert not win._is_busy()
+    assert win.stack.isEnabled()
+    assert recorded["pipeline"]["frame_gen"] == "fsr3"
+    assert recorded["pipeline"]["hz"] == 120
+    assert recorded["pipeline"]["keys_path"] is None
+    assert recorded["ffpkg"]["storage_root"] == "/data"
+    assert recorded["deploy_ffpkg"]["dry_run"] is True
+    assert "finished cleanly" in win.log_box.toPlainText()
+
+    win.close()
+    app.processEvents()

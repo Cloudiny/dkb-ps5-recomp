@@ -1,13 +1,15 @@
-# dkb-ps5-recomp — Bilingual ES/EN PyQt6 GUI for PS5DkbBuilder (Obsidian & Gold theme).
+# dkb-ps5-recomp — Bilingual ES/EN PyQt6 GUI (Universal 3-Page PS5 Builder, Obsidian & Banana-Gold Crystal theme).
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Desktop GUI (PS5DkbBuilderWindow) for building and safely deploying PPSA99200."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
-import subprocess
 import sys
+import tempfile
+import urllib.request
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -16,19 +18,18 @@ from builder import PROJECT_ROOT, TITLE_ID, __version__
 from builder.artwork import ArtworkOptions, generate_dkb_artwork
 from builder.bc7_dds import generate_ps5_home_dds
 from builder.cli import (
-    _run_logged,
     collect_readiness,
     default_cli_prompts_dir,
     default_shaders_dir,
     default_title_dir,
     format_check_report,
-    resolve_sdk_dir,
     resolve_upstream_root,
     run_build_pipeline,
-    writable_work_root,
 )
+from builder.ffpkg import build_ffpkg
 from builder.ftp_deploy import (
     STORAGE_LABELS,
+    deploy_ffpkg,
     deploy_full_title,
     discover_ps5_storages,
     normalize_storage_root,
@@ -37,132 +38,437 @@ from builder.ftp_deploy import (
 )
 from builder.game_source import resolve_game_source
 
+APP_NAME = "PS5DkbBuilder"
+APP_TITLE = "Donkey Kong Bananza"
+DATA_SLUG = "dkb-ps5"
+INI_NAME = "dkb.ini"
+PORT_SLUG = "dkb"
+TARGET_NAME = "dkb458752"
+
+# Decrypted-only extensions allowed in the Builder GUI (no .xci/.nsp, no prod.keys)
+DECRYPTED_FILE_FILTER = "Decrypted Game (*.nup *.nx *.zip *.7z *.tar *.tar.gz *.tgz *.tar.xz)"
+FORBIDDEN_ENCRYPTED_EXTS = (".xci", ".nsp")
+
+# Obsidian & Banana-Gold Crystal desktop palette (Donkey Kong Bananza PS5)
+THEME_QSS = """
+QMainWindow, QDialog {
+    background-color: #0d0b14;
+    color: #f7f1e3;
+    font-family: "Inter", "Noto Sans", "Segoe UI", sans-serif;
+    font-size: 13px;
+}
+QWidget#Sidebar {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #110e1b, stop:1 #090710);
+    border-right: 1px solid #352b4a;
+}
+QFrame#BrandHeader { background: transparent; }
+QLabel#BrandTitle {
+    color: #ffd43b;
+    font-family: "Cinzel", "Georgia", "DejaVu Serif", serif;
+    font-size: 17px;
+    font-weight: 800;
+    letter-spacing: 1.1px;
+}
+QLabel#BrandSub {
+    color: #ffb703;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.7px;
+}
+QFrame#LangPill {
+    background-color: #171324;
+    border: 1px solid #3c3154;
+    border-radius: 8px;
+}
+QPushButton#LangBtn {
+    background: transparent;
+    color: #c2b8d6;
+    border: none;
+    border-radius: 6px;
+    padding: 6px 10px;
+    font-weight: 700;
+    font-size: 12px;
+}
+QPushButton#LangBtn[active="true"] {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #ffb703, stop:1 #ffd43b);
+    color: #0d0b14;
+}
+QPushButton#NavCard {
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 10px;
+    text-align: left;
+    padding: 11px 12px;
+    color: #c2b8d6;
+    font-weight: 600;
+}
+QPushButton#NavCard:hover {
+    background-color: #1c172b;
+    border: 1px solid #483a66;
+    color: #f7f1e3;
+}
+QPushButton#NavCard[active="true"] {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #2d2117, stop:1 #1a1426);
+    border: 1px solid #ffb703;
+    border-left: 3px solid #ffd43b;
+    color: #ffd43b;
+}
+QFrame#StatusCard {
+    background-color: #171324;
+    border: 1px solid #3c3154;
+    border-radius: 10px;
+}
+QLabel#Eyebrow {
+    color: #ff7b29;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 1.1px;
+    text-transform: uppercase;
+}
+QLabel#PageTitle {
+    color: #ffd43b;
+    font-family: "Cinzel", "Georgia", "DejaVu Serif", serif;
+    font-size: 22px;
+    font-weight: 800;
+}
+QLabel#PageDesc {
+    color: #c8bfd9;
+    font-size: 12px;
+}
+QFrame#Card {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #171324, stop:1 #110e1b);
+    border: 1px solid #3c3154;
+    border-radius: 12px;
+}
+QFrame#ModalFrame {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #1c162b, stop:1 #0d0b14);
+    border: 2px solid #ffb703;
+    border-radius: 14px;
+}
+QLabel#CardTitle {
+    color: #ffd43b;
+    font-size: 15px;
+    font-weight: 700;
+}
+QLabel#CardHint {
+    color: #bfb5d1;
+    font-size: 12px;
+}
+QLabel#FieldLabel {
+    color: #f7f1e3;
+    font-size: 12px;
+    font-weight: 600;
+}
+QLineEdit, QComboBox, QSpinBox {
+    background-color: #090710;
+    color: #f7f1e3;
+    border: 1px solid #443860;
+    border-radius: 8px;
+    padding: 7px 10px;
+    selection-background-color: #ffb703;
+    selection-color: #0d0b14;
+}
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus {
+    border: 1px solid #ffd43b;
+}
+QComboBox::drop-down { border: none; width: 24px; }
+QComboBox QAbstractItemView {
+    background-color: #171324;
+    color: #f7f1e3;
+    border: 1px solid #ffb703;
+    selection-background-color: #2d2117;
+    selection-color: #ffd43b;
+}
+QCheckBox {
+    color: #f7f1e3;
+    spacing: 8px;
+    font-weight: 500;
+}
+QCheckBox::indicator {
+    width: 17px;
+    height: 17px;
+    border-radius: 4px;
+    border: 1px solid #59497a;
+    background-color: #090710;
+}
+QCheckBox::indicator:checked {
+    background-color: #ffb703;
+    border: 1px solid #ffd43b;
+}
+QPushButton {
+    background-color: #211b33;
+    color: #f7f1e3;
+    border: 1px solid #483a66;
+    border-radius: 8px;
+    padding: 8px 14px;
+    font-weight: 700;
+}
+QPushButton:hover {
+    background-color: #2e2445;
+    border-color: #ffb703;
+    color: #ffd43b;
+}
+QPushButton:disabled {
+    color: #6b627d;
+    background-color: #13101d;
+    border-color: #262036;
+}
+QPushButton#PrimaryBtn {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #ffb703, stop:0.55 #e88a00, stop:1 #c75a00);
+    border: 1px solid #ffd43b;
+    color: #0d0b14;
+    font-weight: 800;
+    padding: 9px 18px;
+}
+QPushButton#PrimaryBtn:hover {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #ffd43b, stop:0.55 #ffb703, stop:1 #ff7b29);
+    border: 1px solid #fff3bf;
+    color: #0d0b14;
+}
+QPushButton#PrimaryBtn:disabled {
+    color: #6b627d;
+    background: #1a1526;
+    border-color: #2e2640;
+}
+QProgressBar#BuildProgress {
+    background-color: #090710;
+    border: 1px solid #3c3154;
+    border-radius: 8px;
+    color: #ffd43b;
+    text-align: center;
+    font-weight: 700;
+    font-size: 11.5px;
+    min-height: 22px;
+    max-height: 22px;
+}
+QProgressBar#BuildProgress::chunk {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #ff7b29, stop:0.55 #ffb703, stop:1 #ffd43b);
+    border-radius: 7px;
+}
+QPlainTextEdit#LogBox {
+    background-color: #08060d;
+    color: #efe7d6;
+    border: 1px solid #352b4a;
+    border-radius: 10px;
+    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
+    font-size: 11.5px;
+    padding: 8px;
+}
+QPlainTextEdit#TreeBox {
+    background-color: #08060d;
+    color: #f7f1e3;
+    border: 1px solid #3c3154;
+    border-radius: 10px;
+    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
+    font-size: 11.5px;
+    padding: 10px;
+}
+QScrollArea { border: none; background: transparent; }
+"""
+
+DKB_STYLESHEET = THEME_QSS
+PORT_STYLESHEET = THEME_QSS
+
 UI_STRINGS: dict[str, dict[str, str]] = {
     "en": {
-        "title": f"Donkey Kong Bananza — PS5DkbBuilder v{__version__} ({TITLE_ID})",
-        "banner_title": "DONKEY KONG BANANZA",
-        "subtitle": "Native PS5 Fat/Slim Packager & Save-Safe FTP Deployer",
-        "badge": f"{TITLE_ID}  ·  v{__version__}",
-        "lang_label": "Language:",
-        "tab_main": "Build && PS5 Deploy",
-        "tab_art": "PS5 Cover && Logo",
-        "grp_paths": "1. Game Source (Folder or Archive) && Output",
-        "game_dir": "Game Dump (Folder / File):",
-        "game_placeholder": "Select extracted folder OR .nup / .nx / .xci / .nsp / .zip / .7z / .tar.gz",
-        "browse_folder": "Folder...",
-        "browse_file": "File...",
-        "keys_file": "prod.keys (only .xci/.nsp):",
-        "keys_placeholder": "Optional — auto-detected from ~/.switch/prod.keys",
-        "browse": "Browse...",
-        "title_dir": "PS5 Output Bundle:",
-        "grp_cfg": "2. Display, Frame Gen && DualSense Prompts",
-        "res": "Resolution:",
-        "hz": "Refresh Rate (Hz):",
-        "fg": "Frame Generation:",
+        "window_title": f"{APP_TITLE} — {APP_NAME} ({TITLE_ID} · v{__version__})",
+        "brand_title": "DKB PS5",
+        "brand_sub": f"{TITLE_ID} · v{__version__}",
+        "nav_1_title": "1. Build & Shaders",
+        "nav_1_sub": "Decrypted dump & offline shaders",
+        "nav_2_title": "2. PS5 Layout & Art",
+        "nav_2_sub": "Folder tree & cover / logo art",
+        "nav_3_title": "3. Deploy to PS5",
+        "nav_3_sub": "Storage picker & save-safe FTP",
+        "status_ready": "Ready to build",
+        "btn_connect_sidebar": "Connect to PS5",
+        "btn_connected_sidebar": "Connected",
+        "btn_reconnect_page": "Reconnect",
+        # Modal
+        "modal_title": "Connect to your PS5",
+        "modal_eyebrow": "PLAYSTATION 5 · FTPSRV",
+        "modal_heading": "Connect to your PS5",
+        "modal_desc": "Start ftpsrv on your PS5 to detect M.2 NVMe, Internal SSD, or USB storage and deploy directly.",
+        "ip_label": "PS5 Local IP",
+        "port_label": "FTP Port",
+        "storage_detected_label": "Storage detected — choose where to install game and saves:",
+        "btn_offline": "Continue Offline",
+        "btn_connect_now": "Connect Now",
+        "btn_use_storage": "Use selected storage",
+        "modal_connecting": "Connecting to PS5 ftpsrv...",
+        "modal_connected": "PS5 connected ({n} storage drive(s) detected).",
+        "modal_failed": "Connection failed: {err}",
+        # Page 1: Build & Shaders
+        "p1_eyebrow": "NATIVE RECOMPILATION · PLAYSTATION 5",
+        "p1_title": "Build & Offline Shader Pack",
+        "p1_desc": (
+            "Builds signed eboot.bin (Zen 2 + RADV NAVI21 Vulkan + FSR 3.1), DualSense button prompts, "
+            "and offline shader-cache.pack for Donkey Kong Bananza from your decrypted dump."
+        ),
+        "card_src_title": "Game Source (Decrypted Only)",
+        "card_src_hint": "Pick your extracted exefs + romfs folder OR decrypted .nup / .nx / archive (no .xci/.nsp or prod.keys).",
+        "lbl_game_input": "Decrypted Game (extracted folder / .nup / .nx / archive)",
+        "ph_game_input": "Select extracted Donkey Kong Bananza folder (exefs/ + romfs/) or decrypted .nup / archive",
+        "btn_browse_file": "Archive...",
+        "btn_browse_folder": "Folder...",
+        "lbl_output_dir": "Output Bundle Folder (eboot.bin + shader-cache.pack + .ffpkg)",
+        "btn_browse": "Browse...",
+        "card_preset_title": "PS5 Presets, FrameGen & All-in-One .ffpkg",
+        "card_preset_hint": "Recommended: 1080p or 1440p @ 60/120 Hz, optional AMD FSR 3.1 2x FrameGen, + ShadowMountPlus .ffpkg.",
+        "lbl_res": "Resolution",
+        "lbl_fps": "Refresh Rate (Hz)",
+        "lbl_fg": "Frame Generation",
         "fg_off": "Off",
         "fg_fsr3": "2x (AMD FSR 3.1)",
-        "fg_tooltip": "60 Hz outputs 30 real -> 60 FPS (smooth 2x pacing); 120 Hz interpolates up to 60 -> 120 FPS.",
-        "prompts_layout": "Prompt Layout:",
+        "lbl_layout": "Prompt Layout",
         "prompt_western": "PS5 Standard (✕ Confirm / ○ Cancel)",
         "prompt_nintendo": "Nintendo Layout (○ Confirm / ✕ Cancel)",
-        "prompts_tooltip": "Generates DualSense Font/Font*.bfarc.zs icons and chooses Confirm/Cancel button order.",
-        "grp_art": "Custom PS5 Cover && Logo Artwork (Optional — Never Bundled)",
-        "cover_img": "Cover Image (PNG/JPG):",
-        "logo_img": "Logo Image (PNG):",
-        "art_auto_note": "Auto-fitted internally for PS5 Home Screen (icon0.png, pic0, pic1 + 4K BC7 DDS).",
-        "btn_artwork": "Apply Artwork",
-        "grp_ftp": "3. PS5 FTP Deployment (Protected: {data_root}/saves/)",
-        "host": "PS5 IP / Host:",
-        "port": "FTP Port:",
-        "storage": "PS5 Storage:",
-        "detect_storage": "Detect PS5 Drives...",
-        "conn_eyebrow": "PLAYSTATION 5  ·  FTPSRV",
-        "conn_title": "Connect to your PS5",
-        "conn_desc": "Start ftpsrv on your PS5 to detect M.2 NVMe / USB drives and deploy directly.",
-        "conn_pick_storage": "Storage detected — choose where to install game & saves:",
-        "conn_use_storage": "Use selected storage",
-        "conn_probe_btn": "Connect & Scan Drives",
-        "conn_scanning": "Probing PS5 FTP storage roots...",
-        "conn_found": "PS5 connected ({n} storage drives detected).",
-        "conn_cancel": "Cancel",
-        "dry_run": "Dry Run (no network)",
-        "force": "Force re-upload (ignore SIZE)",
-        "ftp_mandatory_note": "Mandatory bundle: deploys eboot.bin -> {title_root} and shader-cache/, PS prompts & game data -> {data_root} (skips unchanged files by SIZE).",
-        "btn_check": "Check Environment",
-        "btn_build": "Build PS5 Bundle",
-        "btn_prompts": "Generate PS Prompts",
-        "btn_deploy": "Deploy to PS5 (FTP)",
-        "grp_log": "Live Build && Deployment Log",
-        "need_game": "Select a valid game dump folder or supported container/archive file first.",
-        "need_host": "Enter a PS5 IP/hostname (or enable Dry Run).",
-        "busy": "Another operation is currently running.",
-        "done": "Operation completed successfully.",
-        "failed": "Operation failed:",
+        "chk_pretranslate": "Include offline shader-cache.pack (pre-translated SPIR-V shaders)",
+        "chk_prompts": "Include PlayStation DualSense button prompts (Font/Font*.bfarc.zs)",
+        "chk_ffpkg": f"Package as All-in-One UFS2 .ffpkg for ShadowMountPlus ({TITLE_ID}.ffpkg — Recommended)",
+        # Page 2: Layout & Art
+        "p2_eyebrow": "VISUAL IDENTITY & FOLDER LAYOUT",
+        "p2_title": "PS5 Layout & Cover Art",
+        "p2_desc": "Add your own Cover and Logo images — automatically cropped and converted to exact PS5 specs (512x512 icon0.png + 4K BC7 pic0/pic1.dds).",
+        "card_art_title": "Custom PS5 Cover & Logo Art (Required)",
+        "card_art_hint": "Auto-sized to exact PS5 dimensions (zero bundled/foreign artwork, no manual sliders).",
+        "lbl_cover_url": "Cover / Icon URL (optional PNG/JPG)",
+        "btn_fetch_url": "Fetch Image",
+        "lbl_cover_file": "Local Cover Image (required — PNG/JPG auto-fitted to 4K BC7 pic0/pic1.dds)",
+        "lbl_logo_file": "Local Logo Overlay (required — transparent PNG centered on 512x512 icon0.png)",
+        "btn_apply_art": "Apply PS5 Artwork",
+        "card_tree_title": "Exact PS5 Folder Structure",
+        "card_tree_hint": "Target layout for the selected PS5 storage drive (per-user saves isolated in saves/user_<uid>/).",
+        # Page 3: Deploy
+        "p3_eyebrow": "SAFE DEPLOYMENT · FTPSRV",
+        "p3_title": "Deploy to PS5 (FTP)",
+        "p3_desc": "Only writes inside {title_root} and {data_root}. Never touches other titles or saves/user_<uid>/.",
+        "card_conn_title": "Console Connection & Storage",
+        "card_conn_hint": "Start ftpsrv on your PS5, connect, and choose M.2 NVMe (/mnt/ext1 recommended), Internal SSD, or USB.",
+        "lbl_storage": "PS5 Storage Target",
+        "btn_connect_page": "Connect to PS5",
+        "chk_dry_run": "Dry Run (no network)",
+        "chk_force": "Force re-upload (ignore SIZE)",
+        "deploy_auto_note": (
+            f"Safe deploy uploads {TITLE_ID}.ffpkg (when .ffpkg is checked) or the loose PS5 bundle + {INI_NAME} + "
+            "DualSense prompts + shader-cache.pack (skipping unchanged files by SIZE). Per-user saves in saves/user_<uid>/ are strictly protected."
+        ),
+        # Bottom bar
+        "btn_verify": "Verify Kit",
+        "btn_ftp_only": "FTP Upload Only",
+        "btn_build": "Build PS5",
+        "btn_build_deploy": "Build + Deploy to PS5",
+        "log_ready": f"[{DATA_SLUG}] {APP_NAME} v{__version__} ready ({TITLE_ID}). Select your decrypted game folder or connect your PS5.",
+        "err_no_game": "Select a decrypted game folder (exefs/ + romfs/) or decrypted .nup / archive first.",
+        "err_decrypted_only": (
+            "Encrypted .xci / .nsp files and prod.keys are not accepted in the GUI. "
+            "Provide a decrypted extracted folder (exefs/ + romfs/) or decrypted .nup / archive."
+        ),
+        "err_no_ip": "Enter your PS5 Local IP first (or enable Dry Run).",
+        "err_no_art": "Select a cover image (or fetch one from URL) first.",
+        "err_need_cover_logo": "Both Cover and Logo images are required before building. Select both in tab '2. PS5 Layout & Art'.",
         "missing_pyqt6": (
             "PyQt6 is not installed. Install it (e.g. `pip install PyQt6`) to launch the GUI, "
             "or use `python3 -m builder.cli --help`."
         ),
     },
     "es": {
-        "title": f"Donkey Kong Bananza — Constructor PS5DkbBuilder v{__version__} ({TITLE_ID})",
-        "banner_title": "DONKEY KONG BANANZA",
-        "subtitle": "Empaquetador Nativo PS5 Fat/Slim y Despliegue FTP Seguro",
-        "badge": f"{TITLE_ID}  ·  v{__version__}",
-        "lang_label": "Idioma:",
-        "tab_main": "Compilación y Despliegue PS5",
-        "tab_art": "Portada y Logo PS5",
-        "grp_paths": "1. Origen del Juego (Carpeta o Archivo) y Salida",
-        "game_dir": "Juego (Carpeta / Archivo):",
-        "game_placeholder": "Elige carpeta descomprimida O archivo .nup / .nx / .xci / .nsp / .zip / .7z / .tar.gz",
-        "browse_folder": "Carpeta...",
-        "browse_file": "Archivo...",
-        "keys_file": "prod.keys (solo .xci/.nsp):",
-        "keys_placeholder": "Opcional — detección automática en ~/.switch/prod.keys",
-        "browse": "Examinar...",
-        "title_dir": "Paquete de Salida PS5:",
-        "grp_cfg": "2. Pantalla, Frame Gen y Prompts DualSense",
-        "res": "Resolución:",
-        "hz": "Frecuencia (Hz):",
-        "fg": "Generación de Cuadros:",
+        "window_title": f"{APP_TITLE} — {APP_NAME} ({TITLE_ID} · v{__version__})",
+        "brand_title": "DKB PS5",
+        "brand_sub": f"{TITLE_ID} · v{__version__}",
+        "nav_1_title": "1. Build y Shaders",
+        "nav_1_sub": "Carpeta desencriptada y shaders",
+        "nav_2_title": "2. Layout y Arte PS5",
+        "nav_2_sub": "Estructura y portada / logo",
+        "nav_3_title": "3. Deploy a PS5",
+        "nav_3_sub": "Selector de disco y FTP seguro",
+        "status_ready": "Listo para compilar",
+        "btn_connect_sidebar": "Conectar a PS5",
+        "btn_connected_sidebar": "Conectado",
+        "btn_reconnect_page": "Reconectar",
+        # Modal
+        "modal_title": "Conectar a tu PS5",
+        "modal_eyebrow": "PLAYSTATION 5 · FTPSRV",
+        "modal_heading": "Conectar a tu PS5",
+        "modal_desc": "Inicia ftpsrv en tu PS5 para detectar M.2 NVMe, SSD Interno o USB e instalar directamente.",
+        "ip_label": "IP Local de PS5",
+        "port_label": "Puerto FTP",
+        "storage_detected_label": "Almacenamiento detectado — elige dónde instalar juego y partidas:",
+        "btn_offline": "Seguir sin conexión",
+        "btn_connect_now": "Conectar ahora",
+        "btn_use_storage": "Usar disco seleccionado",
+        "modal_connecting": "Conectando con ftpsrv en PS5...",
+        "modal_connected": "PS5 conectado ({n} unidad(es) detectada(s)).",
+        "modal_failed": "Error al conectar: {err}",
+        # Page 1: Build & Shaders
+        "p1_eyebrow": "RECOMPILACIÓN NATIVA · PLAYSTATION 5",
+        "p1_title": "Compilar y Empaquetar Shaders",
+        "p1_desc": (
+            "Genera eboot.bin firmado (Zen 2 + RADV NAVI21 Vulkan + FSR 3.1), prompts DualSense "
+            "y shader-cache.pack offline para Donkey Kong Bananza desde tu volcado desencriptado."
+        ),
+        "card_src_title": "Origen del Juego (Solo Desencriptado)",
+        "card_src_hint": "Elige tu carpeta ya extraída (exefs + romfs) O archivo .nup / .nx / comprimido desencriptado (sin .xci/.nsp ni prod.keys).",
+        "lbl_game_input": "Juego desencriptado (carpeta extraída / .nup / .nx / comprimido)",
+        "ph_game_input": "Selecciona carpeta Donkey Kong Bananza (exefs/ + romfs/) o .nup / archivo desencriptado",
+        "btn_browse_file": "Archivo...",
+        "btn_browse_folder": "Carpeta...",
+        "lbl_output_dir": "Carpeta de Salida (eboot.bin + shader-cache.pack + .ffpkg)",
+        "btn_browse": "Explorar...",
+        "card_preset_title": "Ajustes PS5, FrameGen y .ffpkg Todo-en-Uno",
+        "card_preset_hint": "Recomendado: 1080p o 1440p @ 60/120 Hz, AMD FSR 3.1 2x opcional, + .ffpkg ShadowMountPlus.",
+        "lbl_res": "Resolución",
+        "lbl_fps": "Frecuencia (Hz)",
+        "lbl_fg": "Frame Generation",
         "fg_off": "Desactivado",
         "fg_fsr3": "2x (AMD FSR 3.1)",
-        "fg_tooltip": "En 60 Hz muestra 30 reales -> 60 FPS (ritmo 2x estable); en 120 Hz interpola hasta 60 -> 120 FPS.",
-        "prompts_layout": "Disposición de Botones:",
+        "lbl_layout": "Disposición de Botones",
         "prompt_western": "Estándar PS5 (✕ Confirmar / ○ Cancelar)",
         "prompt_nintendo": "Estilo Nintendo (○ Confirmar / ✕ Cancelar)",
-        "prompts_tooltip": "Genera los iconos DualSense Font/Font*.bfarc.zs y define el orden Confirmar/Cancelar.",
-        "grp_art": "Portada y Logo PS5 Personalizados (Opcional — Nunca Empaquetados)",
-        "cover_img": "Imagen de Portada (PNG/JPG):",
-        "logo_img": "Imagen de Logo (PNG):",
-        "art_auto_note": "Ajuste y centrado automáticos internos para PS5 Home Screen (icon0.png, pic0, pic1 + DDS BC7 4K).",
-        "btn_artwork": "Aplicar Portada/Logo",
-        "grp_ftp": "3. Despliegue FTP en PS5 (Protegido: {data_root}/saves/)",
-        "host": "IP / Host de PS5:",
-        "port": "Puerto FTP:",
-        "storage": "Almacenamiento PS5:",
-        "detect_storage": "Detectar en PS5...",
-        "conn_eyebrow": "PLAYSTATION 5  ·  FTPSRV",
-        "conn_title": "Conectar a tu PS5",
-        "conn_desc": "Inicia ftpsrv en tu PS5 para detectar SSD M.2 / USB y desplegar directamente.",
-        "conn_pick_storage": "Almacenamiento detectado — elige dónde instalar juego y partidas:",
-        "conn_use_storage": "Usar este almacenamiento",
-        "conn_probe_btn": "Conectar y Escanear",
-        "conn_scanning": "Escaneando unidades FTP en PS5...",
-        "conn_found": "PS5 conectada ({n} unidades detectadas).",
-        "conn_cancel": "Cancelar",
-        "dry_run": "Simulación Dry Run (sin red)",
-        "force": "Forzar reenvío (ignorar SIZE)",
-        "ftp_mandatory_note": "Envío obligatorio: instala eboot.bin -> {title_root} y shader-cache/, prompts PS y datos -> {data_root} (omite iguales por SIZE).",
-        "btn_check": "Verificar Entorno",
-        "btn_build": "Compilar Paquete PS5",
-        "btn_prompts": "Generar Prompts PS",
-        "btn_deploy": "Desplegar en PS5 (FTP)",
-        "grp_log": "Registro de Compilación y Despliegue en Vivo",
-        "need_game": "Selecciona primero una carpeta del juego o un archivo compatible (.nup/.nx/.xci/.nsp/.zip/.7z).",
-        "need_host": "Ingresa la IP/host de tu PS5 (o activa Dry Run).",
-        "busy": "Ya hay una operación en curso.",
-        "done": "Operación completada correctamente.",
-        "failed": "La operación falló:",
+        "chk_pretranslate": "Incluir shader-cache.pack offline (shaders SPIR-V precompilados)",
+        "chk_prompts": "Incluir prompts DualSense de PlayStation (Font/Font*.bfarc.zs)",
+        "chk_ffpkg": f"Empaquetar como .ffpkg UFS2 Todo-en-Uno para ShadowMountPlus ({TITLE_ID}.ffpkg — Recomendado)",
+        # Page 2: Layout & Art
+        "p2_eyebrow": "IDENTIDAD VISUAL Y ESTRUCTURA",
+        "p2_title": "Layout PS5 y Arte de Portada",
+        "p2_desc": "Agrega tu propia Portada y Logo — se recortan y convierten automáticamente a medidas exactas de PS5 (icon0.png 512x512 + pic0/pic1.dds 4K BC7).",
+        "card_art_title": "Arte Personalizado PS5 (Portada y Logo Obligatorios)",
+        "card_art_hint": "Ajuste automático a medidas exactas de PS5 (cero arte incluido/ajeno, sin controles manuales).",
+        "lbl_cover_url": "URL de Portada / Ícono (PNG/JPG opcional)",
+        "btn_fetch_url": "Descargar",
+        "lbl_cover_file": "Portada Local (obligatoria — PNG/JPG autoajustada a 4K BC7 pic0/pic1.dds)",
+        "lbl_logo_file": "Logo Local (obligatorio — PNG transparente centrado en icon0.png 512x512)",
+        "btn_apply_art": "Aplicar Arte PS5",
+        "card_tree_title": "Estructura Exacta de Carpetas en PS5",
+        "card_tree_hint": "Distribución en el disco PS5 elegido (partidas aisladas por usuario en saves/user_<uid>/).",
+        # Page 3: Deploy
+        "p3_eyebrow": "DESPLIEGUE SEGURO · FTPSRV",
+        "p3_title": "Desplegar en PS5 (FTP)",
+        "p3_desc": "Solo escribe dentro de {title_root} y {data_root}. Nunca toca otros títulos ni saves/user_<uid>/.",
+        "card_conn_title": "Conexión con Consola y Almacenamiento",
+        "card_conn_hint": "Inicia ftpsrv en tu PS5, conecta y elige M.2 NVMe (/mnt/ext1 recomendado), SSD Interno o USB.",
+        "lbl_storage": "Disco Destino PS5",
+        "btn_connect_page": "Conectar a PS5",
+        "chk_dry_run": "Simulación (sin red)",
+        "chk_force": "Forzar re-subida (ignorar SIZE)",
+        "deploy_auto_note": (
+            f"El despliegue seguro sube {TITLE_ID}.ffpkg (si .ffpkg está activo) o el paquete PS5 + {INI_NAME} + "
+            "prompts DualSense + shader-cache.pack (omitiendo archivos iguales por SIZE). Las partidas en saves/user_<uid>/ están protegidas."
+        ),
+        # Bottom bar
+        "btn_verify": "Verificar Kit",
+        "btn_ftp_only": "Solo Subir FTP",
+        "btn_build": "Compilar PS5",
+        "btn_build_deploy": "Compilar + Subir a PS5",
+        "log_ready": f"[{DATA_SLUG}] {APP_NAME} v{__version__} listo ({TITLE_ID}). Elige tu carpeta desencriptada o conecta tu PS5.",
+        "err_no_game": "Selecciona primero una carpeta desencriptada (exefs/ + romfs/) o archivo .nup / comprimido desencriptado.",
+        "err_decrypted_only": (
+            "No se permiten archivos encriptados (.xci / .nsp) ni prod.keys en la GUI. "
+            "Usa una carpeta desencriptada (exefs/ + romfs/) o archivo .nup / comprimido desencriptado."
+        ),
+        "err_no_ip": "Ingresa primero la IP local de tu PS5 (o activa Simulación).",
+        "err_no_art": "Selecciona primero una imagen de portada (o descárgala desde URL).",
+        "err_need_cover_logo": "Se requieren tanto la Portada como el Logo antes de compilar. Selecciónalos en '2. Layout y Arte PS5'.",
         "missing_pyqt6": (
             "PyQt6 no está instalado. Instálalo (p. ej. `pip install PyQt6`) para abrir la GUI, "
             "o usa `python3 -m builder.cli --help`."
@@ -170,288 +476,109 @@ UI_STRINGS: dict[str, dict[str, str]] = {
     },
 }
 
-# Obsidian & Burnished Gold desktop launcher theme.
-DKB_STYLESHEET = """
-QMainWindow {
-    background-color: #16100a;
-}
-QWidget {
-    color: #f2ead8;
-    font-family: 'Segoe UI', 'SF Pro Text', 'Inter', 'Ubuntu', 'Noto Sans', sans-serif;
-    font-size: 12.5px;
-}
-QScrollArea, QScrollArea > QWidget > QWidget {
-    background-color: #16100a;
-    border: none;
-}
-QLabel {
-    background: transparent;
-    color: #e6dac4;
-    font-weight: 500;
-}
-#BannerCard {
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #231910, stop:0.6 #1b130c, stop:1 #16100a);
-    border: 1px solid #6b5338;
-    border-radius: 10px;
-}
-#BannerTitle {
-    background: transparent;
-    color: #f5c451;
-    font-family: 'Cinzel', 'Georgia', 'DejaVu Serif', serif;
-    font-size: 19px;
-    font-weight: 800;
-    letter-spacing: 1.4px;
-}
-#BannerSubtitle {
-    background: transparent;
-    color: #d6c8ad;
-    font-size: 12.5px;
-    font-weight: 500;
-}
-#VersionBadgePill {
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #2d2113, stop:1 #1a130a);
-    border: 1px solid #a87e3c;
-    border-radius: 12px;
-    color: #f5c451;
-    font-family: 'Cinzel', 'Georgia', 'DejaVu Serif', serif;
-    font-size: 11px;
-    font-weight: 700;
-    letter-spacing: 0.9px;
-    padding: 4px 12px;
-}
-QGroupBox {
-    background-color: #1c150e;
-    border: 1px solid #5c4932;
-    border-radius: 9px;
-    margin-top: 11px;
-    padding: 10px 12px 9px 12px;
-    font-size: 12.5px;
-    font-weight: 800;
-    color: #f5c451;
-    letter-spacing: 0.3px;
-}
-QGroupBox::title {
-    subcontrol-origin: margin;
-    subcontrol-position: top left;
-    left: 12px;
-    top: 1px;
-    padding: 0 7px;
-    background-color: #16100a;
-    color: #f5c451;
-}
-QTabWidget::pane {
-    background-color: #16100a;
-    border: 1px solid #5c4932;
-    border-radius: 0px 9px 9px 9px;
-    top: -1px;
-    padding: 8px;
-}
-QTabBar::tab {
-    background-color: #241b0f;
-    border: 1px solid #5c4932;
-    border-bottom: none;
-    border-top-left-radius: 7px;
-    border-top-right-radius: 7px;
-    padding: 7px 20px;
-    margin-right: 4px;
-    font-size: 12.5px;
-    font-weight: 700;
-    color: #c9b99a;
-}
-QTabBar::tab:hover {
-    background-color: #4e3d28;
-    color: #ffffff;
-}
-QTabBar::tab:selected {
-    background-color: #4e3d28;
-    border: 1px solid #e5ab47;
-    border-bottom: 1px solid #4e3d28;
-    color: #ffffff;
-}
-QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {
-    background-color: #140f0a;
-    border: 1px solid #5c4932;
-    border-radius: 5px;
-    padding: 5px 10px;
-    min-height: 20px;
-    color: #f2ead8;
-    selection-background-color: #cc8b28;
-    selection-color: #ffffff;
-}
-QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {
-    border: 1px solid #e5ab47;
-    background-color: #19120b;
-}
-QLineEdit::placeholder {
-    color: #8c7c65;
-}
-QComboBox QAbstractItemView {
-    background-color: #19130b;
-    border: 1px solid #e5ab47;
-    selection-background-color: #cc8b28;
-    selection-color: #ffffff;
-    color: #f2ead8;
-    padding: 4px;
-    outline: none;
-}
-QComboBox QAbstractItemView::item {
-    min-height: 24px;
-    padding: 3px 8px;
-}
-QPlainTextEdit {
-    background-color: #110c08;
-    border: 1px solid #4a3a28;
-    border-radius: 6px;
-    padding: 8px 10px;
-    color: #e8dec8;
-    font-family: 'JetBrains Mono', 'Cascadia Mono', 'DejaVu Sans Mono', monospace;
-    font-size: 11.5px;
-    selection-background-color: #cc8b28;
-    selection-color: #ffffff;
-}
-QCheckBox {
-    background: transparent;
-    color: #e6dac4;
-    spacing: 8px;
-    padding: 3px 2px;
-}
-QCheckBox::indicator {
-    width: 16px;
-    height: 16px;
-    border-radius: 4px;
-    border: 1px solid #755c3e;
-    background-color: #140f0a;
-}
-QCheckBox::indicator:hover {
-    border-color: #e5ab47;
-}
-QCheckBox::indicator:checked {
-    background-color: #cc8b28;
-    border: 1px solid #f5c451;
-}
-QPushButton {
-    background-color: #4e3d28;
-    border: 1px solid #6b5338;
-    border-radius: 6px;
-    padding: 7px 14px;
-    min-height: 20px;
-    font-size: 12.5px;
-    font-weight: 700;
-    color: #f2ead8;
-}
-QPushButton:hover {
-    background-color: #5c4830;
-    border-color: #e5ab47;
-    color: #ffffff;
-}
-QPushButton:pressed {
-    background-color: #382c1d;
-    border-color: #cc8b28;
-}
-QPushButton:disabled {
-    color: #7a6e58;
-    background-color: #2b2217;
-    border-color: #3d2f1f;
-}
-QPushButton#primaryBtn {
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #cc8b28, stop:0.5 #b3761e, stop:1 #8f5b12);
-    border: 1px solid #e5ab47;
-    border-radius: 7px;
-    padding: 9px 18px;
-    font-size: 13px;
-    font-weight: 800;
-    color: #ffffff;
-    letter-spacing: 0.4px;
-}
-QPushButton#primaryBtn:hover {
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #db9832, stop:0.5 #cc8b28, stop:1 #a66a16);
-    border: 1px solid #ffffff;
-    color: #ffffff;
-}
-QPushButton#primaryBtn:pressed {
-    background-color: #6e440b;
-    border: 1px solid #cc8b28;
-}
-QScrollBar:vertical {
-    background: #16100a;
-    width: 10px;
-    margin: 0;
-}
-QScrollBar::handle:vertical {
-    background: #4e3d28;
-    border-radius: 5px;
-    min-height: 28px;
-}
-QScrollBar::handle:vertical:hover {
-    background: #755c3e;
-}
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
-    height: 0px;
-}
-"""
 
-try:
-    from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, QThread, pyqtSignal
-    from PyQt6.QtGui import (
-        QColor,
-        QIcon,
-        QLinearGradient,
-        QPainter,
-        QPainterPath,
-        QPen,
-        QPixmap,
-    )
-    from PyQt6.QtWidgets import (
-        QApplication,
+def validate_decrypted_input(path_text: str) -> str | None:
+    """Return error key ('err_no_game' or 'err_decrypted_only') if invalid, else None."""
+    txt = path_text.strip()
+    if not txt:
+        return "err_no_game"
+    p = Path(txt).expanduser()
+    if p.suffix.lower() in FORBIDDEN_ENCRYPTED_EXTS:
+        return "err_decrypted_only"
+    if not p.exists():
+        return "err_no_game"
+    return None
+
+
+def _prefs_path() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg) if xdg else (Path.home() / ".config")
+    return base / APP_NAME / "prefs.json"
+
+
+def _load_saved_lang(default: str = "en") -> str:
+    try:
+        data = json.loads(_prefs_path().read_text(encoding="utf-8"))
+        val = str(data.get("lang", "")).strip().lower()
+        if val in UI_STRINGS:
+            return val
+    except Exception:
+        pass
+    return default
+
+
+def _save_lang(lang: str) -> None:
+    if lang not in UI_STRINGS:
+        return
+    try:
+        p = _prefs_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        data: dict[str, Any] = {}
+        if p.is_file():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                data = {}
+        data["lang"] = lang
+        p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _should_show_modal_by_default(show_connect_modal: bool | None) -> bool:
+    if show_connect_modal is not None:
+        return show_connect_modal
+    if os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen":
+        return False
+    if os.environ.get("DKB_GUI_NO_MODAL", "").strip() == "1":
+        return False
+    return True
+
+
+def _build_qt_classes() -> tuple[type[Any], type[Any]]:
+    from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, QThread, QTimer, pyqtSignal  # noqa: PLC0415
+    from PyQt6.QtGui import QColor, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap  # noqa: PLC0415
+    from PyQt6.QtWidgets import (  # noqa: PLC0415
         QCheckBox,
         QComboBox,
         QDialog,
         QFileDialog,
         QFrame,
         QGridLayout,
-        QGroupBox,
         QHBoxLayout,
         QLabel,
         QLineEdit,
         QMainWindow,
+        QMessageBox,
         QPlainTextEdit,
+        QProgressBar,
         QPushButton,
         QScrollArea,
         QSpinBox,
-        QTabWidget,
+        QStackedWidget,
         QVBoxLayout,
         QWidget,
     )
 
-    _IMPORT_OK = True
-except ImportError:
-    _IMPORT_OK = False
-    QDialog = object  # type: ignore[assignment,misc]
-    QMainWindow = object  # type: ignore[assignment,misc]
-    QThread = object  # type: ignore[assignment,misc]
-    QWidget = object  # type: ignore[assignment,misc]
-
-
-def _import_pyqt6():
-    """Runtime check for PyQt6 availability."""
-    from PyQt6 import QtCore, QtWidgets  # noqa: PLC0415
-
-    return QtCore, QtWidgets
-
-
-if _IMPORT_OK:
-
-    class _BananasCrestWidget(QWidget):
-        """Vector 3-banana Donkey Kong Bananza crest matching the in-game PS5 menu."""
+    class BananasCrestWidget(QWidget):
+        """Obsidian & Banana-Gold Crystal 3-banana crest emblem for DKB PS5."""
 
         def __init__(self, parent: QWidget | None = None) -> None:
             super().__init__(parent)
-            self.setFixedSize(50, 44)
+            self.setFixedSize(48, 48)
 
         def paintEvent(self, event: Any) -> None:  # noqa: N802
             del event
             painter = QPainter(self)
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+            # Obsidian crystal medallion backdrop
+            painter.setPen(QPen(QColor("#ffb703"), 2.0))
+            painter.setBrush(QColor("#141020"))
+            painter.drawEllipse(QRectF(2.0, 2.0, 44.0, 44.0))
+            painter.setPen(QPen(QColor("#ff7b29"), 1.1))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(QRectF(5.5, 5.5, 37.0, 37.0))
 
             def draw_banana(
                 p0: QPointF,
@@ -460,9 +587,6 @@ if _IMPORT_OK:
                 thickness: float,
                 bright: bool,
             ) -> None:
-                path = QPainterPath()
-                path.moveTo(p0)
-                path.quadTo(ctrl, p1)
                 mid = QPointF(
                     0.25 * p0.x() + 0.5 * ctrl.x() + 0.25 * p1.x(),
                     0.25 * p0.y() + 0.5 * ctrl.y() + 0.25 * p1.y(),
@@ -473,14 +597,9 @@ if _IMPORT_OK:
                 nx, ny = -ty / length, tx / length
                 if ny < 0:
                     nx, ny = -nx, -ny
-                outer_ctrl = QPointF(
-                    ctrl.x() + nx * thickness,
-                    ctrl.y() + ny * thickness,
-                )
-                inner_ctrl = QPointF(
-                    mid.x() - nx * thickness * 0.18,
-                    mid.y() - ny * thickness * 0.18,
-                )
+                outer_ctrl = QPointF(ctrl.x() + nx * thickness, ctrl.y() + ny * thickness)
+                inner_ctrl = QPointF(mid.x() - nx * thickness * 0.18, mid.y() - ny * thickness * 0.18)
+
                 body = QPainterPath()
                 body.moveTo(p0)
                 body.quadTo(outer_ctrl, p1)
@@ -488,879 +607,1274 @@ if _IMPORT_OK:
                 body.closeSubpath()
 
                 grad = QLinearGradient(p0, p1)
-                grad.setColorAt(0.0, QColor("#e39d14"))
-                grad.setColorAt(0.45, QColor("#fde338" if bright else "#f6c62b"))
-                grad.setColorAt(1.0, QColor("#eaad19"))
+                grad.setColorAt(0.0, QColor("#ff7b29"))
+                grad.setColorAt(0.45, QColor("#ffd43b" if bright else "#ffb703"))
+                grad.setColorAt(1.0, QColor("#f59f00"))
 
-                painter.setPen(QPen(QColor("#231206"), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+                painter.setPen(
+                    QPen(
+                        QColor("#1e120a"),
+                        1.7,
+                        Qt.PenStyle.SolidLine,
+                        Qt.PenCapStyle.RoundCap,
+                        Qt.PenJoinStyle.RoundJoin,
+                    )
+                )
                 painter.setBrush(grad)
                 painter.drawPath(body)
 
-                # Highlight rib along upper banana curve
                 sheen = QPainterPath()
                 sheen.moveTo(QPointF(p0.x() + (p1.x() - p0.x()) * 0.22, p0.y() + (p1.y() - p0.y()) * 0.22))
                 sheen.quadTo(
                     QPointF(outer_ctrl.x() * 0.72 + mid.x() * 0.28, outer_ctrl.y() * 0.72 + mid.y() * 0.28),
                     QPointF(p0.x() + (p1.x() - p0.x()) * 0.80, p0.y() + (p1.y() - p0.y()) * 0.80),
                 )
-                painter.setPen(QPen(QColor(255, 252, 205, 165), 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                painter.setPen(QPen(QColor(255, 248, 200, 175), 1.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.drawPath(sheen)
 
-                # Dark brown banana tip
                 painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor("#6d360d"))
-                painter.drawEllipse(p1, 2.2, 2.2)
+                painter.setBrush(QColor("#5e2c0a"))
+                painter.drawEllipse(p1, 1.8, 1.8)
 
-            stem = QPointF(15.0, 9.0)
-            draw_banana(stem, QPointF(30.0, 12.0), QPointF(44.0, 22.0), 8.5, False)
-            draw_banana(QPointF(14.0, 10.0), QPointF(24.0, 21.0), QPointF(37.0, 34.0), 9.5, True)
-            draw_banana(QPointF(12.5, 11.0), QPointF(12.0, 26.0), QPointF(21.0, 40.0), 8.5, False)
+            stem = QPointF(15.0, 12.0)
+            draw_banana(stem, QPointF(28.0, 14.0), QPointF(39.0, 22.0), 7.2, False)
+            draw_banana(QPointF(14.0, 13.0), QPointF(23.0, 23.0), QPointF(34.0, 34.0), 8.2, True)
+            draw_banana(QPointF(13.0, 14.0), QPointF(12.5, 27.0), QPointF(20.5, 39.0), 7.2, False)
 
-            # Joined woody stem cap at top-left of cluster
-            painter.setPen(QPen(QColor("#231206"), 1.6))
+            painter.setPen(QPen(QColor("#1e120a"), 1.4))
             painter.setBrush(QColor("#7d4414"))
-            painter.drawRoundedRect(QRectF(9.5, 4.5, 8.5, 7.0), 2.5, 2.5)
+            painter.drawRoundedRect(QRectF(10.0, 8.0, 7.5, 6.0), 2.0, 2.0)
             painter.end()
 
-    def _make_ps_button_icon(shape: str, size: int = 20) -> QIcon:
-        """Render crisp PlayStation Square/Triangle/Circle/Cross vector badge icons."""
+    def make_ps_icon(shape: str, size: int = 18) -> QIcon:
         px = QPixmap(size, size)
         px.fill(Qt.GlobalColor.transparent)
         painter = QPainter(px)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-
-        # Dark circular badge backdrop for clear contrast on both dark & gold buttons
-        painter.setPen(QPen(QColor(255, 255, 255, 55), 1.0))
-        painter.setBrush(QColor("#18100a"))
+        painter.setPen(QPen(QColor(255, 183, 3, 110), 1.0))
+        painter.setBrush(QColor("#0d0b14"))
         painter.drawEllipse(QRectF(1.0, 1.0, size - 2.0, size - 2.0))
-
         c = size / 2.0
-        r = size * 0.27
-        if shape == "square":
-            painter.setPen(QPen(QColor("#e882b8"), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRoundedRect(QRectF(c - r, c - r, r * 2.0, r * 2.0), 1.4, 1.4)
-        elif shape == "triangle":
-            painter.setPen(QPen(QColor("#46d6a6"), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
+        r = size * 0.26
+        if shape == "triangle":
+            painter.setPen(QPen(QColor("#46d6a6"), 1.9))
             tri = QPainterPath()
-            tri.moveTo(c, c - r * 1.12)
-            tri.lineTo(c + r * 1.08, c + r * 0.88)
-            tri.lineTo(c - r * 1.08, c + r * 0.88)
+            tri.moveTo(c, c - r * 1.1)
+            tri.lineTo(c + r * 1.05, c + r * 0.85)
+            tri.lineTo(c - r * 1.05, c + r * 0.85)
             tri.closeSubpath()
             painter.drawPath(tri)
+        elif shape == "square":
+            painter.setPen(QPen(QColor("#e882b8"), 1.9))
+            painter.drawRoundedRect(QRectF(c - r, c - r, r * 2.0, r * 2.0), 1.4, 1.4)
         elif shape == "circle":
-            painter.setPen(QPen(QColor("#f66c60"), 2.0))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor("#ff7b29"), 1.9))
             painter.drawEllipse(QRectF(c - r, c - r, r * 2.0, r * 2.0))
         elif shape == "cross":
-            painter.setPen(QPen(QColor("#70b4fc"), 2.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            painter.setPen(QPen(QColor("#70b4fc"), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
             painter.drawLine(QPointF(c - r, c - r), QPointF(c + r, c + r))
             painter.drawLine(QPointF(c + r, c - r), QPointF(c - r, c + r))
         painter.end()
         return QIcon(px)
 
-    class _BuilderWorker(QThread):
-        """Background worker executing build, prompt generation, or FTP deployment."""
+    class TaskWorker(QThread):
+        progress = pyqtSignal(int, str)
+        finished_ok = pyqtSignal(object)
+        failed = pyqtSignal(str)
 
-        log_line = pyqtSignal(str)
-        finished_ok = pyqtSignal(str)
-        finished_err = pyqtSignal(str)
-
-        def __init__(self, fn: Callable[[Callable[[str], None]], str]) -> None:
+        def __init__(self, fn: Callable[[Callable[[int, str], None]], Any]) -> None:
             super().__init__()
             self._fn = fn
 
+        def emit_progress(self, pct: int, msg: str) -> None:
+            self.progress.emit(pct, msg)
+
         def run(self) -> None:
             try:
-                summary = self._fn(self.log_line.emit)
-                self.finished_ok.emit(summary)
+                res = self._fn(self.emit_progress)
+                self.finished_ok.emit(res)
             except Exception as exc:  # noqa: BLE001
-                self.finished_err.emit(str(exc))
+                self.failed.emit(str(exc))
 
-    class _ConnectPs5Dialog(QDialog):
-        """Obsidian & Gold dialog to probe ftpsrv and select PS5 target storage (/data, /mnt/ext1, USB)."""
+    class PS5ConnectDialog(QDialog):
+        """Startup PS5 ftpsrv connection & storage-detection modal."""
 
         def __init__(
             self,
             parent: QWidget | None = None,
             *,
             lang: str = "en",
-            initial_host: str = "",
-            initial_port: int = 2121,
-            initial_storage: str = "/data",
-            probe_fn: Callable[[str, int], list[tuple[str, str, str]]] | None = None,
+            host: str = "",
+            port: int = 2121,
+            probe_fn: Callable[[str, int], list[Any]] | None = None,
         ) -> None:
             super().__init__(parent)
             self._lang = lang if lang in UI_STRINGS else "en"
             self._probe_fn = probe_fn or (lambda h, p: discover_ps5_storages(h, p, timeout=6.0))
-            self.selected_host = initial_host.strip()
-            self.selected_port = initial_port
-            self.selected_storage = normalize_storage_root(initial_storage)
-            self._detected: list[tuple[str, str, str]] = [("/data", *STORAGE_LABELS["/data"])]
-            self._probe_worker: _BuilderWorker | None = None
-            self._awaiting_confirm = False
+            self._worker: TaskWorker | None = None
+            self.selected_host = host.strip()
+            self.selected_port = port
+            self.selected_storage = "/mnt/ext1"
+            self.detected_drives: list[str] = []
+            self.connected = False
 
             t = UI_STRINGS[self._lang]
-            self.setWindowTitle(t["conn_title"])
+            self.setWindowTitle(t["modal_title"])
+            self.setStyleSheet(THEME_QSS)
             self.setModal(True)
-            self.setMinimumWidth(480)
-            self.setStyleSheet(DKB_STYLESHEET)
+            self.setMinimumWidth(520)
 
             outer = QVBoxLayout(self)
-            outer.setContentsMargins(16, 16, 16, 16)
-            card = QFrame()
-            card.setObjectName("BannerCard")
-            lay = QVBoxLayout(card)
-            lay.setContentsMargins(18, 16, 18, 16)
-            lay.setSpacing(10)
+            outer.setContentsMargins(14, 14, 14, 14)
+            frame = QFrame()
+            frame.setObjectName("ModalFrame")
+            lay = QVBoxLayout(frame)
+            lay.setContentsMargins(22, 20, 22, 20)
+            lay.setSpacing(12)
 
-            eyebrow = QLabel(t["conn_eyebrow"])
-            eyebrow.setStyleSheet("color: #f5c451; font-size: 11px; font-weight: 800; letter-spacing: 1px;")
-            lay.addWidget(eyebrow)
+            ey = QLabel(t["modal_eyebrow"])
+            ey.setObjectName("Eyebrow")
+            hd = QLabel(t["modal_heading"])
+            hd.setObjectName("PageTitle")
+            ds = QLabel(t["modal_desc"])
+            ds.setObjectName("PageDesc")
+            ds.setWordWrap(True)
+            lay.addWidget(ey)
+            lay.addWidget(hd)
+            lay.addWidget(ds)
 
-            title = QLabel(t["conn_title"])
-            title.setObjectName("BannerTitle")
-            lay.addWidget(title)
-
-            desc = QLabel(t["conn_desc"])
-            desc.setObjectName("BannerSubtitle")
-            desc.setWordWrap(True)
-            lay.addWidget(desc)
-
-            row_grid = QGridLayout()
-            row_grid.setSpacing(8)
-            row_grid.addWidget(QLabel(t["host"]), 0, 0)
-            self.txt_ip = QLineEdit(initial_host.strip() or "192.168.1.50")
-            row_grid.addWidget(self.txt_ip, 1, 0)
-            row_grid.addWidget(QLabel(t["port"]), 0, 1)
-            self.spn_ftp_port = QSpinBox()
-            self.spn_ftp_port.setRange(1, 65535)
-            self.spn_ftp_port.setValue(initial_port)
-            self.spn_ftp_port.setFixedWidth(100)
-            row_grid.addWidget(self.spn_ftp_port, 1, 1)
-            row_grid.setColumnStretch(0, 1)
-            lay.addLayout(row_grid)
-
-            self.storage_panel = QWidget()
-            sp_lay = QVBoxLayout(self.storage_panel)
-            sp_lay.setContentsMargins(0, 4, 0, 0)
-            sp_lay.setSpacing(6)
-            lbl_pick = QLabel(t["conn_pick_storage"])
-            lbl_pick.setWordWrap(True)
-            sp_lay.addWidget(lbl_pick)
-            self.cmb_detected = QComboBox()
-            for storage_root, (lbl_es, lbl_en) in STORAGE_LABELS.items():
-                self.cmb_detected.addItem(lbl_es if self._lang == "es" else lbl_en, storage_root)
-            idx = self.cmb_detected.findData(self.selected_storage)
-            if idx >= 0:
-                self.cmb_detected.setCurrentIndex(idx)
-            sp_lay.addWidget(self.cmb_detected)
-            self.storage_panel.hide()
-            lay.addWidget(self.storage_panel)
+            grid = QGridLayout()
+            grid.setHorizontalSpacing(12)
+            grid.setVerticalSpacing(6)
+            lbl_ip = QLabel(t["ip_label"])
+            lbl_ip.setObjectName("FieldLabel")
+            self.ip_edit = QLineEdit(self.selected_host)
+            self.ip_edit.setPlaceholderText("192.168.1.50")
+            self.ip_edit.setMinimumHeight(36)
+            lbl_pt = QLabel(t["port_label"])
+            lbl_pt.setObjectName("FieldLabel")
+            self.port_spin = QSpinBox()
+            self.port_spin.setRange(1, 65535)
+            self.port_spin.setValue(port)
+            self.port_spin.setMinimumHeight(36)
+            self.port_spin.setMinimumWidth(110)
+            grid.addWidget(lbl_ip, 0, 0)
+            grid.addWidget(lbl_pt, 0, 1)
+            grid.addWidget(self.ip_edit, 1, 0)
+            grid.addWidget(self.port_spin, 1, 1)
+            grid.setColumnStretch(0, 3)
+            grid.setColumnStretch(1, 1)
+            lay.addLayout(grid)
 
             self.lbl_status = QLabel("")
+            self.lbl_status.setObjectName("CardHint")
             self.lbl_status.setWordWrap(True)
-            self.lbl_status.setStyleSheet("color: #f5c451; font-size: 12px;")
             lay.addWidget(self.lbl_status)
 
-            btn_bar = QHBoxLayout()
-            btn_bar.setSpacing(10)
-            self.btn_cancel = QPushButton(t["conn_cancel"])
-            self.btn_cancel.clicked.connect(self.reject)
-            self.btn_go = QPushButton(t["conn_probe_btn"])
-            self.btn_go.setObjectName("primaryBtn")
-            self.btn_go.clicked.connect(self._on_go)
-            btn_bar.addWidget(self.btn_cancel)
-            btn_bar.addStretch(1)
-            btn_bar.addWidget(self.btn_go)
-            lay.addLayout(btn_bar)
-            outer.addWidget(card)
+            self.lbl_storage = QLabel(t["storage_detected_label"])
+            self.lbl_storage.setObjectName("FieldLabel")
+            self.lbl_storage.hide()
+            self.cmb_storage = QComboBox()
+            self.cmb_storage.setMinimumHeight(36)
+            self.cmb_storage.hide()
+            lay.addWidget(self.lbl_storage)
+            lay.addWidget(self.cmb_storage)
 
-        def _on_go(self) -> None:
-            if self._awaiting_confirm:
-                self.selected_host = self.txt_ip.text().strip()
-                self.selected_port = int(self.spn_ftp_port.value())
-                self.selected_storage = normalize_storage_root(str(self.cmb_detected.currentData() or "/data"))
+            btn_row = QHBoxLayout()
+            self.btn_offline = QPushButton(t["btn_offline"])
+            self.btn_primary = QPushButton(t["btn_connect_now"])
+            self.btn_primary.setObjectName("PrimaryBtn")
+            self.btn_offline.clicked.connect(self.reject)
+            self.btn_primary.clicked.connect(self._on_primary_click)
+            btn_row.addWidget(self.btn_offline)
+            btn_row.addStretch(1)
+            btn_row.addWidget(self.btn_primary)
+            lay.addLayout(btn_row)
+            outer.addWidget(frame)
+
+        def _on_primary_click(self) -> None:
+            t = UI_STRINGS[self._lang]
+            if self.connected and self.cmb_storage.count() > 0:
+                self.selected_storage = str(self.cmb_storage.currentData() or "/mnt/ext1")
+                self.selected_host = self.ip_edit.text().strip()
+                self.selected_port = int(self.port_spin.value())
                 self.accept()
                 return
-
-            host = self.txt_ip.text().strip()
-            port = int(self.spn_ftp_port.value())
+            host = self.ip_edit.text().strip()
             if not host:
-                self.lbl_status.setText(UI_STRINGS[self._lang]["need_host"])
+                self.lbl_status.setText(t["err_no_ip"])
                 return
+            port = int(self.port_spin.value())
+            self.btn_primary.setEnabled(False)
+            self.lbl_status.setText(t["modal_connecting"])
 
-            self.btn_go.setEnabled(False)
-            self.lbl_status.setStyleSheet("color: #f5c451; font-size: 12px;")
-            self.lbl_status.setText(UI_STRINGS[self._lang]["conn_scanning"])
+            def _probe(_emit: Callable[[int, str], None]) -> list[str]:
+                found = self._probe_fn(host, port)
+                return [item[0] if isinstance(item, tuple) else str(item) for item in found]
 
-            def _scan(log: Callable[[str], None]) -> str:
-                del log
-                self._detected = self._probe_fn(host, port)
-                return str(len(self._detected))
+            self._worker = TaskWorker(_probe)
+            self._worker.finished_ok.connect(self._on_connected)
+            self._worker.failed.connect(self._on_failed)
+            self._worker.start()
 
-            worker = _BuilderWorker(_scan)
-            worker.finished_ok.connect(self._on_scan_ok)
-            worker.finished_err.connect(self._on_scan_err)
-            self._probe_worker = worker
-            worker.start()
-
-        def _on_scan_ok(self, count_str: str) -> None:
-            self.btn_go.setEnabled(True)
+        def _on_connected(self, roots: list[str]) -> None:
             t = UI_STRINGS[self._lang]
-            self.cmb_detected.clear()
-            roots = [r for r, _, _ in self._detected]
-            for root, lbl_es, lbl_en in self._detected:
-                self.cmb_detected.addItem(lbl_es if self._lang == "es" else lbl_en, root)
-            prefer = (
-                self.selected_storage
-                if self.selected_storage in roots
-                else ("/mnt/ext1" if "/mnt/ext1" in roots else roots[0])
-            )
-            idx = self.cmb_detected.findData(prefer)
-            self.cmb_detected.setCurrentIndex(idx if idx >= 0 else 0)
-            self.storage_panel.show()
-            self._awaiting_confirm = True
-            self.btn_go.setText(t["conn_use_storage"])
-            self.lbl_status.setStyleSheet("color: #6ce89c; font-size: 12px; font-weight: 700;")
-            self.lbl_status.setText(t["conn_found"].format(n=count_str))
-
-        def _on_scan_err(self, err: str) -> None:
-            self.btn_go.setEnabled(True)
-            self.lbl_status.setStyleSheet("color: #f66c60; font-size: 12px;")
-            self.lbl_status.setText(f"{UI_STRINGS[self._lang]['failed']} {err}")
-
-
-class PS5DkbBuilderWindow(QMainWindow):
-    """Main bilingual ES/EN PyQt6 window for PS5DkbBuilder."""
-
-    def __init__(self, lang: str = "en") -> None:
-        if not _IMPORT_OK:
-            raise RuntimeError(UI_STRINGS.get(lang, UI_STRINGS["en"])["missing_pyqt6"])
-        super().__init__()
-        self._lang = lang if lang in UI_STRINGS else "en"
-        self._worker: Any | None = None
-        self.resize(960, 900)
-        self.setStyleSheet(DKB_STYLESHEET)
-        self._init_ui()
-        self.set_language(self._lang)
-
-    def _init_ui(self) -> None:
-        outer = QWidget(self)
-        self.setCentralWidget(outer)
-        outer_lay = QVBoxLayout(outer)
-        outer_lay.setContentsMargins(14, 12, 14, 12)
-        outer_lay.setSpacing(8)
-
-        # Header Banner Card (pinned at top, Obsidian & Burnished Gold style)
-        banner = QFrame()
-        banner.setObjectName("BannerCard")
-        banner_lay = QHBoxLayout(banner)
-        banner_lay.setContentsMargins(16, 10, 16, 10)
-        banner_lay.setSpacing(12)
-
-        self.bananas_crest = _BananasCrestWidget(banner)
-        banner_lay.addWidget(self.bananas_crest, 0, Qt.AlignmentFlag.AlignVCenter)
-
-        title_col = QVBoxLayout()
-        title_col.setSpacing(2)
-        self.lbl_banner_title = QLabel()
-        self.lbl_banner_title.setObjectName("BannerTitle")
-        self.lbl_subtitle = QLabel()
-        self.lbl_subtitle.setObjectName("BannerSubtitle")
-        title_col.addWidget(self.lbl_banner_title)
-        title_col.addWidget(self.lbl_subtitle)
-        banner_lay.addLayout(title_col, 1)
-
-        right_col = QVBoxLayout()
-        right_col.setSpacing(5)
-        right_col.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self.lbl_badge = QLabel()
-        self.lbl_badge.setObjectName("VersionBadgePill")
-        self.lbl_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        right_col.addWidget(self.lbl_badge)
-
-        lang_row = QHBoxLayout()
-        lang_row.setSpacing(6)
-        self.lbl_lang = QLabel()
-        self.cmb_lang = QComboBox()
-        self.cmb_lang.addItem("English (EN)", "en")
-        self.cmb_lang.addItem("Español (ES)", "es")
-        self.cmb_lang.setCurrentIndex(0 if self._lang == "en" else 1)
-        self.cmb_lang.currentIndexChanged.connect(self._on_lang_changed)
-        lang_row.addWidget(self.lbl_lang)
-        lang_row.addWidget(self.cmb_lang)
-        right_col.addLayout(lang_row)
-        banner_lay.addLayout(right_col)
-        outer_lay.addWidget(banner)
-
-        # Tabbed configuration panels (Obsidian & Gold QTabWidget — zero clipping/scrolling)
-        self.tabs = QTabWidget(outer)
-        outer_lay.addWidget(self.tabs, 3)
-
-        tab_main = QWidget()
-        root = QVBoxLayout(tab_main)
-        root.setContentsMargins(6, 4, 6, 4)
-        root.setSpacing(8)
-
-        tab_art = QWidget()
-        art_tab_lay = QVBoxLayout(tab_art)
-        art_tab_lay.setContentsMargins(6, 4, 6, 4)
-        art_tab_lay.setSpacing(8)
-
-        self.tabs.addTab(tab_main, "")
-        self.tabs.addTab(tab_art, "")
-
-        # 1. Paths group (Folder OR File + optional prod.keys + writable Output Bundle)
-        self.grp_paths = QGroupBox()
-        paths_grid = QGridLayout(self.grp_paths)
-        paths_grid.setHorizontalSpacing(10)
-        paths_grid.setVerticalSpacing(8)
-        paths_grid.setColumnStretch(1, 1)
-
-        self.lbl_game_dir = QLabel()
-        self.txt_game_dir = QLineEdit(os.environ.get("DKB_GAME_DIR", ""))
-        self.btn_browse_game = QPushButton()
-        self.btn_browse_game.clicked.connect(self._browse_game_dir)
-        self.btn_browse_game_file = QPushButton()
-        self.btn_browse_game_file.clicked.connect(self._browse_game_file)
-
-        self.lbl_keys_file = QLabel()
-        default_keys = Path.home() / ".switch" / "prod.keys"
-        self.txt_keys_file = QLineEdit(str(default_keys) if default_keys.is_file() else "")
-        self.btn_browse_keys = QPushButton()
-        self.btn_browse_keys.clicked.connect(self._browse_keys_file)
-
-        self.lbl_title_dir = QLabel()
-        self.txt_title_dir = QLineEdit(str(default_title_dir()))
-        self.btn_browse_title = QPushButton()
-        self.btn_browse_title.clicked.connect(self._browse_title_dir)
-
-        paths_grid.addWidget(self.lbl_game_dir, 0, 0)
-        paths_grid.addWidget(self.txt_game_dir, 0, 1)
-        paths_grid.addWidget(self.btn_browse_game, 0, 2)
-        paths_grid.addWidget(self.btn_browse_game_file, 0, 3)
-
-        paths_grid.addWidget(self.lbl_keys_file, 1, 0)
-        paths_grid.addWidget(self.txt_keys_file, 1, 1, 1, 2)
-        paths_grid.addWidget(self.btn_browse_keys, 1, 3)
-
-        paths_grid.addWidget(self.lbl_title_dir, 2, 0)
-        paths_grid.addWidget(self.txt_title_dir, 2, 1, 1, 2)
-        paths_grid.addWidget(self.btn_browse_title, 2, 3)
-        root.addWidget(self.grp_paths)
-
-        # 2. Config group
-        self.grp_cfg = QGroupBox()
-        cfg_grid = QGridLayout(self.grp_cfg)
-        cfg_grid.setHorizontalSpacing(12)
-        cfg_grid.setVerticalSpacing(8)
-        cfg_grid.setColumnStretch(1, 1)
-        cfg_grid.setColumnStretch(3, 1)
-
-        self.lbl_res = QLabel()
-        self.cmb_res = QComboBox()
-        self.cmb_res.addItems(["2560x1440", "1920x1080"])
-
-        self.lbl_hz = QLabel()
-        self.cmb_hz = QComboBox()
-        self.cmb_hz.addItems(["60", "120"])
-
-        self.lbl_fg = QLabel()
-        self.cmb_fg = QComboBox()
-        self.cmb_fg.addItem("Off", "off")
-        self.cmb_fg.addItem("2x (AMD FSR 3.1)", "fsr3")
-
-        self.lbl_prompts_layout = QLabel()
-        self.cmb_prompts_layout = QComboBox()
-        self.cmb_prompts_layout.addItem("PS5 Standard (✕ Confirm / ○ Cancel)", "western")
-        self.cmb_prompts_layout.addItem("Nintendo Layout (○ Confirm / ✕ Cancel)", "nintendo")
-
-        cfg_grid.addWidget(self.lbl_res, 0, 0)
-        cfg_grid.addWidget(self.cmb_res, 0, 1)
-        cfg_grid.addWidget(self.lbl_hz, 0, 2)
-        cfg_grid.addWidget(self.cmb_hz, 0, 3)
-        cfg_grid.addWidget(self.lbl_fg, 1, 0)
-        cfg_grid.addWidget(self.cmb_fg, 1, 1)
-        cfg_grid.addWidget(self.lbl_prompts_layout, 1, 2)
-        cfg_grid.addWidget(self.cmb_prompts_layout, 1, 3)
-        root.addWidget(self.grp_cfg)
-
-        # 3. Custom Cover & Logo Artwork group (user-supplied, never bundled; auto-fitted internally)
-        self.grp_art = QGroupBox()
-        art_grid = QGridLayout(self.grp_art)
-        art_grid.setHorizontalSpacing(10)
-        art_grid.setVerticalSpacing(10)
-        art_grid.setColumnStretch(1, 1)
-
-        self.lbl_cover_img = QLabel()
-        self.txt_cover_img = QLineEdit()
-        self.btn_browse_cover = QPushButton()
-        self.btn_browse_cover.clicked.connect(self._browse_cover_img)
-
-        self.lbl_logo_img = QLabel()
-        self.txt_logo_img = QLineEdit()
-        self.btn_browse_logo = QPushButton()
-        self.btn_browse_logo.clicked.connect(self._browse_logo_img)
-
-        self.lbl_art_auto = QLabel()
-        self.lbl_art_auto.setStyleSheet("color: #9e917b; font-size: 11px;")
-        self.lbl_art_auto.setWordWrap(True)
-
-        art_grid.addWidget(self.lbl_cover_img, 0, 0)
-        art_grid.addWidget(self.txt_cover_img, 0, 1)
-        art_grid.addWidget(self.btn_browse_cover, 0, 2)
-        art_grid.addWidget(self.lbl_logo_img, 1, 0)
-        art_grid.addWidget(self.txt_logo_img, 1, 1)
-        art_grid.addWidget(self.btn_browse_logo, 1, 2)
-        art_grid.addWidget(self.lbl_art_auto, 2, 0, 1, 2)
-        self.btn_artwork = QPushButton()
-        self.btn_artwork.setObjectName("primaryBtn")
-        self.btn_artwork.clicked.connect(self._run_artwork)
-        art_grid.addWidget(self.btn_artwork, 2, 2)
-        art_tab_lay.addWidget(self.grp_art)
-        art_tab_lay.addStretch(1)
-
-        # 4. FTP group (storage selector + mandatory bundle cleanly deployed with SIZE skip)
-        self.grp_ftp = QGroupBox()
-        ftp_grid = QGridLayout(self.grp_ftp)
-        ftp_grid.setHorizontalSpacing(10)
-        ftp_grid.setVerticalSpacing(8)
-        ftp_grid.setColumnStretch(1, 2)
-        ftp_grid.setColumnStretch(3, 1)
-
-        self.lbl_host = QLabel()
-        self.txt_host = QLineEdit(os.environ.get("PS5_HOST", ""))
-        self.txt_host.setPlaceholderText("192.168.1.50")
-        self.lbl_port = QLabel()
-        self.spn_port = QSpinBox()
-        self.spn_port.setRange(1, 65535)
-        self.spn_port.setValue(2121)
-        self.btn_detect_storage = QPushButton()
-        self.btn_detect_storage.clicked.connect(self._open_connect_dialog)
-
-        self.lbl_storage = QLabel()
-        self.cmb_storage = QComboBox()
-        for storage_root, (lbl_es, lbl_en) in STORAGE_LABELS.items():
-            self.cmb_storage.addItem(lbl_es if self._lang == "es" else lbl_en, storage_root)
-        self.cmb_storage.currentIndexChanged.connect(self._on_storage_changed)
-
-        self.chk_dry_run = QCheckBox()
-        self.chk_force = QCheckBox()
-        self.lbl_ftp_mandatory = QLabel()
-        self.lbl_ftp_mandatory.setStyleSheet("color: #9e917b; font-size: 11px;")
-        self.lbl_ftp_mandatory.setWordWrap(True)
-
-        ftp_grid.addWidget(self.lbl_host, 0, 0)
-        ftp_grid.addWidget(self.txt_host, 0, 1)
-        ftp_grid.addWidget(self.lbl_port, 0, 2)
-        ftp_grid.addWidget(self.spn_port, 0, 3)
-        ftp_grid.addWidget(self.btn_detect_storage, 0, 4)
-        ftp_grid.addWidget(self.lbl_storage, 1, 0)
-        ftp_grid.addWidget(self.cmb_storage, 1, 1, 1, 4)
-        ftp_grid.addWidget(self.chk_dry_run, 2, 0, 1, 2)
-        ftp_grid.addWidget(self.chk_force, 2, 2, 1, 3)
-        ftp_grid.addWidget(self.lbl_ftp_mandatory, 3, 0, 1, 5)
-        root.addWidget(self.grp_ftp)
-
-        # Action buttons with PlayStation □ △ ○ ✕ icons (always pinned and visible below cards)
-        btn_row = QHBoxLayout()
-        btn_row.setSpacing(10)
-        self.btn_check = QPushButton()
-        self.btn_build = QPushButton()
-        self.btn_build.setObjectName("primaryBtn")
-        self.btn_prompts = QPushButton()
-        self.btn_deploy = QPushButton()
-        self.btn_deploy.setObjectName("primaryBtn")
-
-        self.btn_check.setIcon(_make_ps_button_icon("square"))
-        self.btn_build.setIcon(_make_ps_button_icon("triangle"))
-        self.btn_prompts.setIcon(_make_ps_button_icon("circle"))
-        self.btn_deploy.setIcon(_make_ps_button_icon("cross"))
-
-        self.btn_check.clicked.connect(self._run_check)
-        self.btn_build.clicked.connect(self._run_build)
-        self.btn_prompts.clicked.connect(self._run_prompts)
-        self.btn_deploy.clicked.connect(self._run_deploy)
-
-        for btn in (self.btn_check, self.btn_build, self.btn_prompts, self.btn_deploy):
-            btn.setIconSize(QSize(20, 20))
-            btn_row.addWidget(btn)
-        outer_lay.addLayout(btn_row)
-
-        # Live log (pinned at bottom)
-        self.grp_log = QGroupBox()
-        log_layout = QVBoxLayout(self.grp_log)
-        log_layout.setContentsMargins(8, 6, 8, 6)
-        self.txt_log = QPlainTextEdit()
-        self.txt_log.setReadOnly(True)
-        self.txt_log.setMinimumHeight(92)
-        self.txt_log.setMaximumHeight(160)
-        log_layout.addWidget(self.txt_log)
-        outer_lay.addWidget(self.grp_log, 1)
-
-    def _on_lang_changed(self) -> None:
-        code = self.cmb_lang.currentData()
-        if code in UI_STRINGS:
-            self.set_language(code)
-
-    def set_language(self, lang: str) -> None:
-        """Update all visible labels, titles, and buttons to *lang* (``en`` or ``es``)."""
-        self._lang = lang if lang in UI_STRINGS else "en"
-        want_idx = 0 if self._lang == "en" else 1
-        if self.cmb_lang.currentIndex() != want_idx:
-            self.cmb_lang.blockSignals(True)
-            self.cmb_lang.setCurrentIndex(want_idx)
-            self.cmb_lang.blockSignals(False)
-        t = UI_STRINGS[self._lang]
-        self.setWindowTitle(t["title"])
-        self.lbl_banner_title.setText(t["banner_title"])
-        self.lbl_subtitle.setText(t["subtitle"])
-        self.lbl_badge.setText(t["badge"])
-        self.lbl_lang.setText(t["lang_label"])
-        self.tabs.setTabText(0, t["tab_main"])
-        self.tabs.setTabText(1, t["tab_art"])
-        self.grp_paths.setTitle(t["grp_paths"])
-        self.lbl_game_dir.setText(t["game_dir"])
-        self.txt_game_dir.setPlaceholderText(t["game_placeholder"])
-        self.btn_browse_game.setText(t["browse_folder"])
-        self.btn_browse_game_file.setText(t["browse_file"])
-        self.lbl_keys_file.setText(t["keys_file"])
-        self.txt_keys_file.setPlaceholderText(t["keys_placeholder"])
-        self.btn_browse_keys.setText(t["browse"])
-        self.lbl_title_dir.setText(t["title_dir"])
-        self.btn_browse_title.setText(t["browse"])
-        self.grp_cfg.setTitle(t["grp_cfg"])
-        self.lbl_res.setText(t["res"])
-        self.lbl_hz.setText(t["hz"])
-        self.lbl_fg.setText(t["fg"])
-        self.cmb_fg.setItemText(0, t["fg_off"])
-        self.cmb_fg.setItemText(1, t["fg_fsr3"])
-        self.cmb_fg.setToolTip(t["fg_tooltip"])
-        self.lbl_prompts_layout.setText(t["prompts_layout"])
-        self.cmb_prompts_layout.setItemText(0, t["prompt_western"])
-        self.cmb_prompts_layout.setItemText(1, t["prompt_nintendo"])
-        self.cmb_prompts_layout.setToolTip(t["prompts_tooltip"])
-        self.grp_art.setTitle(t["grp_art"])
-        self.lbl_cover_img.setText(t["cover_img"])
-        self.btn_browse_cover.setText(t["browse"])
-        self.lbl_logo_img.setText(t["logo_img"])
-        self.btn_browse_logo.setText(t["browse"])
-        self.lbl_art_auto.setText(t["art_auto_note"])
-        self.btn_artwork.setText(t["btn_artwork"])
-        title_root, data_root = storage_paths(self._current_storage_root())
-        self.grp_ftp.setTitle(t["grp_ftp"].format(data_root=data_root))
-        self.lbl_host.setText(t["host"])
-        self.lbl_port.setText(t["port"])
-        self.btn_detect_storage.setText(t["detect_storage"])
-        self.lbl_storage.setText(t["storage"])
-        cur_storage_idx = self.cmb_storage.currentIndex()
-        for i, (_, (lbl_es, lbl_en)) in enumerate(STORAGE_LABELS.items()):
-            self.cmb_storage.setItemText(i, lbl_es if self._lang == "es" else lbl_en)
-        if cur_storage_idx >= 0:
-            self.cmb_storage.setCurrentIndex(cur_storage_idx)
-        self.chk_dry_run.setText(t["dry_run"])
-        self.chk_force.setText(t["force"])
-        self.lbl_ftp_mandatory.setText(
-            t["ftp_mandatory_note"].format(title_root=title_root, data_root=data_root)
-        )
-        self.btn_check.setText(t["btn_check"])
-        self.btn_build.setText(t["btn_build"])
-        self.btn_prompts.setText(t["btn_prompts"])
-        self.btn_deploy.setText(t["btn_deploy"])
-        self.grp_log.setTitle(t["grp_log"])
-
-    def _append_log(self, text: str) -> None:
-        self.txt_log.appendPlainText(text)
-
-    def _set_busy(self, busy: bool) -> None:
-        for btn in (self.btn_check, self.btn_build, self.btn_prompts, self.btn_artwork, self.btn_deploy):
-            btn.setEnabled(not busy)
-
-    def _start_worker(self, task: Callable[[Callable[[str], None]], str]) -> None:
-        t = UI_STRINGS[self._lang]
-        if self._worker is not None and self._worker.isRunning():
-            self._append_log(t["busy"])
-            return
-        self._set_busy(True)
-        worker = _BuilderWorker(task)
-        worker.log_line.connect(self._append_log)
-        worker.finished_ok.connect(self._on_worker_ok)
-        worker.finished_err.connect(self._on_worker_err)
-        self._worker = worker
-        worker.start()
-
-    def _on_worker_ok(self, msg: str) -> None:
-        self._set_busy(False)
-        self._append_log(f"[OK] {msg or UI_STRINGS[self._lang]['done']}")
-
-    def _on_worker_err(self, err: str) -> None:
-        self._set_busy(False)
-        self._append_log(f"[ERR] {UI_STRINGS[self._lang]['failed']} {err}")
-
-    def _browse_game_dir(self) -> None:
-        chosen = QFileDialog.getExistingDirectory(self, UI_STRINGS[self._lang]["game_dir"])
-        if chosen:
-            self.txt_game_dir.setText(chosen)
-
-    def _browse_game_file(self) -> None:
-        chosen, _ = QFileDialog.getOpenFileName(
-            self,
-            UI_STRINGS[self._lang]["game_dir"],
-            "",
-            "Game Dumps & Archives (*.nup *.nx *.xci *.nsp *.zip *.7z *.tar *.tar.gz *.tgz *.tar.xz *.tar.bz2);;All Files (*)",
-        )
-        if chosen:
-            self.txt_game_dir.setText(chosen)
-
-    def _browse_keys_file(self) -> None:
-        chosen, _ = QFileDialog.getOpenFileName(
-            self,
-            UI_STRINGS[self._lang]["keys_file"],
-            "",
-            "Keys (*.keys);;All Files (*)",
-        )
-        if chosen:
-            self.txt_keys_file.setText(chosen)
-
-    def _browse_title_dir(self) -> None:
-        chosen = QFileDialog.getExistingDirectory(self, UI_STRINGS[self._lang]["title_dir"])
-        if chosen:
-            self.txt_title_dir.setText(chosen)
-
-    def _browse_cover_img(self) -> None:
-        chosen, _ = QFileDialog.getOpenFileName(
-            self,
-            UI_STRINGS[self._lang]["cover_img"],
-            "",
-            "Images (*.png *.jpg *.jpeg *.webp);;All Files (*)",
-        )
-        if chosen:
-            self.txt_cover_img.setText(chosen)
-
-    def _browse_logo_img(self) -> None:
-        chosen, _ = QFileDialog.getOpenFileName(
-            self,
-            UI_STRINGS[self._lang]["logo_img"],
-            "",
-            "Images (*.png *.webp);;All Files (*)",
-        )
-        if chosen:
-            self.txt_logo_img.setText(chosen)
-
-    def _current_artwork_options(self) -> ArtworkOptions | None:
-        cover_txt = self.txt_cover_img.text().strip()
-        logo_txt = self.txt_logo_img.text().strip()
-        if not cover_txt and not logo_txt:
-            return None
-        return ArtworkOptions(
-            cover_image=Path(cover_txt) if cover_txt else None,
-            logo_image=Path(logo_txt) if logo_txt else None,
-        )
-
-    def _current_keys_path(self) -> Path | None:
-        txt = self.txt_keys_file.text().strip()
-        return Path(txt) if txt else None
-
-    def _current_storage_root(self) -> str:
-        return normalize_storage_root(str(self.cmb_storage.currentData() or "/data"))
-
-    def _on_storage_changed(self) -> None:
-        t = UI_STRINGS[self._lang]
-        title_root, data_root = storage_paths(self._current_storage_root())
-        self.grp_ftp.setTitle(t["grp_ftp"].format(data_root=data_root))
-        self.lbl_ftp_mandatory.setText(
-            t["ftp_mandatory_note"].format(title_root=title_root, data_root=data_root)
-        )
-
-    def _open_connect_dialog(self) -> None:
-        dlg = _ConnectPs5Dialog(
-            self,
-            lang=self._lang,
-            initial_host=self.txt_host.text().strip(),
-            initial_port=int(self.spn_port.value()),
-            initial_storage=self._current_storage_root(),
-        )
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            if dlg.selected_host:
-                self.txt_host.setText(dlg.selected_host)
-            self.spn_port.setValue(dlg.selected_port)
-            idx = self.cmb_storage.findData(dlg.selected_storage)
+            self.btn_primary.setEnabled(True)
+            self.connected = True
+            self.detected_drives = roots or ["/mnt/ext1", "/data"]
+            self.cmb_storage.clear()
+            for root in self.detected_drives:
+                lbl_es, lbl_en = STORAGE_LABELS.get(root, (f"Almacenamiento ({root})", f"Storage ({root})"))
+                self.cmb_storage.addItem(lbl_es if self._lang == "es" else lbl_en, root)
+            prefer = "/mnt/ext1" if "/mnt/ext1" in self.detected_drives else self.detected_drives[0]
+            idx = self.cmb_storage.findData(prefer)
             if idx >= 0:
                 self.cmb_storage.setCurrentIndex(idx)
-            self._on_storage_changed()
+            self.lbl_status.setStyleSheet("color: #ffd43b; font-weight: 700;")
+            self.lbl_status.setText(t["modal_connected"].format(n=len(self.detected_drives)))
+            self.lbl_storage.show()
+            self.cmb_storage.show()
+            self.btn_primary.setText(t["btn_use_storage"])
 
-    def _run_artwork(self) -> None:
-        title_dir = Path(self.txt_title_dir.text().strip() or str(default_title_dir()))
-        opts = self._current_artwork_options()
+        def _on_failed(self, err: str) -> None:
+            t = UI_STRINGS[self._lang]
+            self.btn_primary.setEnabled(True)
+            self.lbl_status.setStyleSheet("color: #ff7b29;")
+            self.lbl_status.setText(t["modal_failed"].format(err=err))
 
-        def _task(log: Callable[[str], None]) -> str:
-            out_dir = title_dir / "sce_sys"
-            written = generate_dkb_artwork(out_dir, options=opts)
-            log(f"Generated PS5 PNG artwork in {out_dir}: {', '.join(sorted(written.keys()))}")
-            log("Encoding 4K DX10 BC7_UNORM DDS covers (pic0.dds, pic1.dds) for PS5 Home Screen...")
-            dds_written = generate_ps5_home_dds(out_dir, options=opts)
-            log(f"Generated 4K BC7 DDS covers: {', '.join(sorted(dds_written.keys()))}")
-            return str(out_dir)
+    class PS5DkbBuilderWindow(QMainWindow):
+        """Universal 3-page PS5 Builder GUI for Donkey Kong Bananza PPSA99200 (Decrypted Only)."""
 
-        self._start_worker(_task)
+        def __init__(self, *, lang: str | None = None, show_connect_modal: bool | None = None) -> None:
+            super().__init__()
+            resolved_lang = lang if (lang in UI_STRINGS) else _load_saved_lang("en")
+            self._lang = resolved_lang
+            self._worker: TaskWorker | None = None
+            self._ps5_connected = False
+            self._storage_root = "/data"
+            self._nav_buttons: list[QPushButton] = []
 
-    def _run_check(self) -> None:
-        lang = self._lang
+            self.setStyleSheet(THEME_QSS)
+            self.resize(1120, 780)
+            self._build_ui()
+            self._apply_lang()
+            self._select_page(0)
+            self._refresh_tree()
+            self._log(UI_STRINGS[self._lang]["log_ready"])
 
-        def _task(log: Callable[[str], None]) -> str:
-            report, _ = format_check_report(collect_readiness(), lang=lang)
-            for line in report.splitlines():
-                log(line)
-            return UI_STRINGS[lang]["done"]
+            if _should_show_modal_by_default(show_connect_modal):
+                QTimer.singleShot(150, self._open_connect_modal)
 
-        self._start_worker(_task)
+        def _build_ui(self) -> None:
+            central = QWidget()
+            self.setCentralWidget(central)
+            root_lay = QHBoxLayout(central)
+            root_lay.setContentsMargins(0, 0, 0, 0)
+            root_lay.setSpacing(0)
 
-    def _resolve_aux_dirs(self, title_dir: Path, prompts_layout: str) -> tuple[Path, Path]:
-        """Keep generated prompts & shader-cache inside *title_dir* when using a custom output path."""
-        custom = title_dir.resolve() != default_title_dir().resolve()
-        prompts_name = prompts_dir_name_for_layout(prompts_layout)
-        local_prompts = title_dir / prompts_name
-        local_shaders = title_dir / "shader-cache"
-        prompts_dir = local_prompts if (custom or local_prompts.is_dir()) else default_cli_prompts_dir(prompts_layout)
-        shaders_dir = local_shaders if (custom or (local_shaders / "shader-cache.pack").is_file()) else default_shaders_dir()
-        return prompts_dir, shaders_dir
+            # ---- Left Sidebar (246px) ----
+            sidebar = QWidget()
+            sidebar.setObjectName("Sidebar")
+            sidebar.setFixedWidth(246)
+            sb_lay = QVBoxLayout(sidebar)
+            sb_lay.setContentsMargins(14, 16, 14, 14)
+            sb_lay.setSpacing(12)
 
-    def _run_build(self) -> None:
-        t = UI_STRINGS[self._lang]
-        game_text = self.txt_game_dir.text().strip()
-        if not game_text or not Path(game_text).expanduser().exists():
-            self._append_log(f"[ERR] {t['need_game']}")
-            return
+            brand = QFrame()
+            brand.setObjectName("BrandHeader")
+            b_lay = QHBoxLayout(brand)
+            b_lay.setContentsMargins(2, 2, 2, 2)
+            b_lay.setSpacing(10)
+            self.bananas_crest = BananasCrestWidget(brand)
+            b_lay.addWidget(self.bananas_crest)
+            bt_col = QVBoxLayout()
+            bt_col.setSpacing(1)
+            self.lbl_brand_title = QLabel()
+            self.lbl_brand_title.setObjectName("BrandTitle")
+            self.lbl_brand_sub = QLabel()
+            self.lbl_brand_sub.setObjectName("BrandSub")
+            bt_col.addWidget(self.lbl_brand_title)
+            bt_col.addWidget(self.lbl_brand_sub)
+            b_lay.addLayout(bt_col)
+            b_lay.addStretch(1)
+            sb_lay.addWidget(brand)
 
-        game_source = Path(game_text).expanduser()
-        title_dir = Path(self.txt_title_dir.text().strip() or str(default_title_dir()))
-        keys_path = self._current_keys_path()
-        res = self.cmb_res.currentText()
-        hz = int(self.cmb_hz.currentText())
-        fg = str(self.cmb_fg.currentData() or "off")
-        storage_root = self._current_storage_root()
-        prompts_layout = str(self.cmb_prompts_layout.currentData() or "western")
-        prompts_dir, shaders_dir = self._resolve_aux_dirs(title_dir, prompts_layout)
-        artwork_opts = self._current_artwork_options()
+            lang_pill = QFrame()
+            lang_pill.setObjectName("LangPill")
+            lp_lay = QHBoxLayout(lang_pill)
+            lp_lay.setContentsMargins(3, 3, 3, 3)
+            lp_lay.setSpacing(3)
+            self.btn_lang_es = QPushButton("Español (ES)")
+            self.btn_lang_es.setObjectName("LangBtn")
+            self.btn_lang_en = QPushButton("English (EN)")
+            self.btn_lang_en.setObjectName("LangBtn")
+            self.btn_lang_es.clicked.connect(lambda: self._set_lang("es"))
+            self.btn_lang_en.clicked.connect(lambda: self._set_lang("en"))
+            lp_lay.addWidget(self.btn_lang_es)
+            lp_lay.addWidget(self.btn_lang_en)
+            sb_lay.addWidget(lang_pill)
 
-        def _task(log: Callable[[str], None]) -> str:
-            log(f"Building {TITLE_ID} ({res} @ {hz}Hz, frame_gen={fg}, storage={storage_root}) from {game_source.name}...")
-            eboot = run_build_pipeline(
-                game_dir=game_source,
-                title_dir=title_dir,
-                res=res,
-                hz=hz,
-                frame_gen=fg,
-                storage_root=storage_root,
-                include_prompts=True,
-                prompts_layout=prompts_layout,
-                prompts_dir=prompts_dir,
-                include_shaders=True,
-                shaders_dir=shaders_dir,
-                artwork_options=artwork_opts,
-                keys_path=keys_path,
-                log_cb=log,
+            for idx, shape in enumerate(("triangle", "square", "cross")):
+                btn = QPushButton()
+                btn.setObjectName("NavCard")
+                btn.setIcon(make_ps_icon(shape, 20))
+                btn.setIconSize(QSize(20, 20))
+                btn.clicked.connect(lambda _checked=False, i=idx: self._select_page(i))
+                sb_lay.addWidget(btn)
+                self._nav_buttons.append(btn)
+
+            sb_lay.addStretch(1)
+
+            status_card = QFrame()
+            status_card.setObjectName("StatusCard")
+            sc_lay = QVBoxLayout(status_card)
+            sc_lay.setContentsMargins(12, 10, 12, 10)
+            sc_lay.setSpacing(6)
+            self.lbl_sidebar_status = QLabel()
+            self.lbl_sidebar_status.setObjectName("CardHint")
+            self.lbl_sidebar_status.setWordWrap(True)
+            self.btn_connect_sb = QPushButton()
+            self.btn_connect_sb.clicked.connect(self._open_connect_modal)
+            sc_lay.addWidget(self.lbl_sidebar_status)
+            sc_lay.addWidget(self.btn_connect_sb)
+            sb_lay.addWidget(status_card)
+
+            root_lay.addWidget(sidebar)
+
+            # ---- Right Workspace (3 Pages + Progress + Log + Action Bar) ----
+            right = QWidget()
+            r_lay = QVBoxLayout(right)
+            r_lay.setContentsMargins(18, 16, 18, 14)
+            r_lay.setSpacing(10)
+
+            self.stack = QStackedWidget()
+            self.stack.addWidget(self._build_page_1())
+            self.stack.addWidget(self._build_page_2())
+            self.stack.addWidget(self._build_page_3())
+            r_lay.addWidget(self.stack, 1)
+
+            self.progress_bar = QProgressBar()
+            self.progress_bar.setObjectName("BuildProgress")
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(0)
+            self.progress_bar.hide()
+            r_lay.addWidget(self.progress_bar)
+
+            self.log_box = QPlainTextEdit()
+            self.log_box.setObjectName("LogBox")
+            self.log_box.setReadOnly(True)
+            self.log_box.setFixedHeight(126)
+            r_lay.addWidget(self.log_box)
+
+            act_row = QHBoxLayout()
+            act_row.setSpacing(10)
+            self.btn_verify = QPushButton()
+            self.btn_verify.setIcon(make_ps_icon("square"))
+            self.btn_ftp_only = QPushButton()
+            self.btn_ftp_only.setIcon(make_ps_icon("circle"))
+            self.btn_build = QPushButton()
+            self.btn_build.setIcon(make_ps_icon("triangle"))
+            self.btn_build_deploy = QPushButton()
+            self.btn_build_deploy.setObjectName("PrimaryBtn")
+            self.btn_build_deploy.setIcon(make_ps_icon("cross"))
+
+            self.btn_verify.clicked.connect(self._on_verify)
+            self.btn_ftp_only.clicked.connect(self._on_deploy_only)
+            self.btn_build.clicked.connect(lambda: self._on_build(deploy_after=False))
+            self.btn_build_deploy.clicked.connect(lambda: self._on_build(deploy_after=True))
+
+            for b in (self.btn_verify, self.btn_ftp_only, self.btn_build, self.btn_build_deploy):
+                b.setIconSize(QSize(18, 18))
+            act_row.addWidget(self.btn_verify)
+            act_row.addWidget(self.btn_ftp_only)
+            act_row.addStretch(1)
+            act_row.addWidget(self.btn_build)
+            act_row.addWidget(self.btn_build_deploy)
+            r_lay.addLayout(act_row)
+
+            root_lay.addWidget(right, 1)
+
+        def _wrap_scroll(self, inner: QWidget) -> QScrollArea:
+            sa = QScrollArea()
+            sa.setWidgetResizable(True)
+            sa.setWidget(inner)
+            return sa
+
+        def _build_page_1(self) -> QWidget:
+            page = QWidget()
+            lay = QVBoxLayout(page)
+            lay.setContentsMargins(0, 0, 4, 0)
+            lay.setSpacing(12)
+
+            self.p1_eyebrow = QLabel()
+            self.p1_eyebrow.setObjectName("Eyebrow")
+            self.p1_title = QLabel()
+            self.p1_title.setObjectName("PageTitle")
+            self.p1_desc = QLabel()
+            self.p1_desc.setObjectName("PageDesc")
+            self.p1_desc.setWordWrap(True)
+            lay.addWidget(self.p1_eyebrow)
+            lay.addWidget(self.p1_title)
+            lay.addWidget(self.p1_desc)
+
+            # Card 1: Decrypted Game Source (NO prod.keys, NO .xci/.nsp)
+            c1 = QFrame()
+            c1.setObjectName("Card")
+            c1_lay = QVBoxLayout(c1)
+            c1_lay.setContentsMargins(16, 14, 16, 14)
+            c1_lay.setSpacing(8)
+            self.c1_title = QLabel()
+            self.c1_title.setObjectName("CardTitle")
+            self.c1_hint = QLabel()
+            self.c1_hint.setObjectName("CardHint")
+            self.c1_hint.setWordWrap(True)
+            self.lbl_game_input = QLabel()
+            self.lbl_game_input.setObjectName("FieldLabel")
+            row_game = QHBoxLayout()
+            self.game_edit = QLineEdit(os.environ.get("DKB_GAME_DIR", ""))
+            self.btn_browse_folder = QPushButton()
+            self.btn_browse_file = QPushButton()
+            self.btn_browse_folder.clicked.connect(self._browse_game_folder)
+            self.btn_browse_file.clicked.connect(self._browse_game_file)
+            row_game.addWidget(self.game_edit, 1)
+            row_game.addWidget(self.btn_browse_folder)
+            row_game.addWidget(self.btn_browse_file)
+
+            self.lbl_output_dir = QLabel()
+            self.lbl_output_dir.setObjectName("FieldLabel")
+            row_out = QHBoxLayout()
+            self.out_edit = QLineEdit(str(default_title_dir()))
+            self.btn_browse_out = QPushButton()
+            self.btn_browse_out.clicked.connect(self._browse_out_dir)
+            row_out.addWidget(self.out_edit, 1)
+            row_out.addWidget(self.btn_browse_out)
+
+            c1_lay.addWidget(self.c1_title)
+            c1_lay.addWidget(self.c1_hint)
+            c1_lay.addWidget(self.lbl_game_input)
+            c1_lay.addLayout(row_game)
+            c1_lay.addWidget(self.lbl_output_dir)
+            c1_lay.addLayout(row_out)
+            lay.addWidget(c1)
+
+            # Card 2: DKB PS5 Presets (1080p/1440p, 60/120Hz, FSR 3.1 FrameGen, Prompts, Shaders, .ffpkg)
+            c2 = QFrame()
+            c2.setObjectName("Card")
+            c2_lay = QVBoxLayout(c2)
+            c2_lay.setContentsMargins(16, 14, 16, 14)
+            c2_lay.setSpacing(10)
+            self.c2_title = QLabel()
+            self.c2_title.setObjectName("CardTitle")
+            self.c2_hint = QLabel()
+            self.c2_hint.setObjectName("CardHint")
+            self.c2_hint.setWordWrap(True)
+
+            grid = QGridLayout()
+            grid.setSpacing(8)
+            self.lbl_res = QLabel()
+            self.lbl_res.setObjectName("FieldLabel")
+            self.res_combo = QComboBox()
+            for r in ("1920x1080", "2560x1440"):
+                self.res_combo.addItem(r, r)
+
+            self.lbl_fps = QLabel()
+            self.lbl_fps.setObjectName("FieldLabel")
+            self.fps_combo = QComboBox()
+            self.fps_combo.addItem("60 Hz", 60)
+            self.fps_combo.addItem("120 Hz", 120)
+
+            self.lbl_fg = QLabel()
+            self.lbl_fg.setObjectName("FieldLabel")
+            self.fg_combo = QComboBox()
+            self.fg_combo.addItem("Off", "off")
+            self.fg_combo.addItem("2x (AMD FSR 3.1)", "fsr3")
+
+            self.lbl_layout = QLabel()
+            self.lbl_layout.setObjectName("FieldLabel")
+            self.layout_combo = QComboBox()
+            self.layout_combo.addItem("PS5 Standard (✕ Confirm / ○ Cancel)", "western")
+            self.layout_combo.addItem("Nintendo Layout (○ Confirm / ✕ Cancel)", "nintendo")
+            self.layout_combo.currentIndexChanged.connect(lambda _v: self._refresh_tree())
+
+            grid.addWidget(self.lbl_res, 0, 0)
+            grid.addWidget(self.lbl_fps, 0, 1)
+            grid.addWidget(self.res_combo, 1, 0)
+            grid.addWidget(self.fps_combo, 1, 1)
+            grid.addWidget(self.lbl_fg, 2, 0)
+            grid.addWidget(self.lbl_layout, 2, 1)
+            grid.addWidget(self.fg_combo, 3, 0)
+            grid.addWidget(self.layout_combo, 3, 1)
+            grid.setColumnStretch(0, 1)
+            grid.setColumnStretch(1, 1)
+
+            self.chk_pretranslate = QCheckBox()
+            self.chk_pretranslate.setChecked(True)
+            self.chk_pretranslate.toggled.connect(lambda _v: self._refresh_tree())
+            self.chk_prompts = QCheckBox()
+            self.chk_prompts.setChecked(True)
+            self.chk_prompts.toggled.connect(self._on_prompts_toggled)
+            self.chk_ffpkg = QCheckBox()
+            self.chk_ffpkg.setChecked(True)
+            self.chk_ffpkg.toggled.connect(lambda _v: self._refresh_tree())
+
+            c2_lay.addWidget(self.c2_title)
+            c2_lay.addWidget(self.c2_hint)
+            c2_lay.addLayout(grid)
+            c2_lay.addWidget(self.chk_pretranslate)
+            c2_lay.addWidget(self.chk_prompts)
+            c2_lay.addWidget(self.chk_ffpkg)
+            lay.addWidget(c2)
+            lay.addStretch(1)
+            return self._wrap_scroll(page)
+
+        def _build_page_2(self) -> QWidget:
+            page = QWidget()
+            lay = QVBoxLayout(page)
+            lay.setContentsMargins(0, 0, 4, 0)
+            lay.setSpacing(12)
+
+            self.p2_eyebrow = QLabel()
+            self.p2_eyebrow.setObjectName("Eyebrow")
+            self.p2_title = QLabel()
+            self.p2_title.setObjectName("PageTitle")
+            self.p2_desc = QLabel()
+            self.p2_desc.setObjectName("PageDesc")
+            self.p2_desc.setWordWrap(True)
+            lay.addWidget(self.p2_eyebrow)
+            lay.addWidget(self.p2_title)
+            lay.addWidget(self.p2_desc)
+
+            c_art = QFrame()
+            c_art.setObjectName("Card")
+            a_lay = QVBoxLayout(c_art)
+            a_lay.setContentsMargins(16, 14, 16, 14)
+            a_lay.setSpacing(8)
+            self.c_art_title = QLabel()
+            self.c_art_title.setObjectName("CardTitle")
+            self.c_art_hint = QLabel()
+            self.c_art_hint.setObjectName("CardHint")
+            self.c_art_hint.setWordWrap(True)
+
+            self.lbl_cover_url = QLabel()
+            self.lbl_cover_url.setObjectName("FieldLabel")
+            row_url = QHBoxLayout()
+            self.url_edit = QLineEdit()
+            self.url_edit.setPlaceholderText("https://.../cover.png")
+            self.btn_fetch_url = QPushButton()
+            self.btn_fetch_url.clicked.connect(self._on_fetch_art_url)
+            row_url.addWidget(self.url_edit, 1)
+            row_url.addWidget(self.btn_fetch_url)
+
+            self.lbl_cover_file = QLabel()
+            self.lbl_cover_file.setObjectName("FieldLabel")
+            row_cov = QHBoxLayout()
+            self.cover_edit = QLineEdit()
+            self.btn_browse_cover = QPushButton()
+            self.btn_browse_cover.clicked.connect(self._browse_cover)
+            row_cov.addWidget(self.cover_edit, 1)
+            row_cov.addWidget(self.btn_browse_cover)
+
+            self.lbl_logo_file = QLabel()
+            self.lbl_logo_file.setObjectName("FieldLabel")
+            row_logo = QHBoxLayout()
+            self.logo_edit = QLineEdit()
+            self.btn_browse_logo = QPushButton()
+            self.btn_browse_logo.clicked.connect(self._browse_logo)
+            row_logo.addWidget(self.logo_edit, 1)
+            row_logo.addWidget(self.btn_browse_logo)
+
+            self.btn_apply_art = QPushButton()
+            self.btn_apply_art.clicked.connect(self._on_apply_artwork)
+
+            a_lay.addWidget(self.c_art_title)
+            a_lay.addWidget(self.c_art_hint)
+            a_lay.addWidget(self.lbl_cover_url)
+            a_lay.addLayout(row_url)
+            a_lay.addWidget(self.lbl_cover_file)
+            a_lay.addLayout(row_cov)
+            a_lay.addWidget(self.lbl_logo_file)
+            a_lay.addLayout(row_logo)
+            a_lay.addWidget(self.btn_apply_art, 0, Qt.AlignmentFlag.AlignLeft)
+            lay.addWidget(c_art)
+
+            c_tree = QFrame()
+            c_tree.setObjectName("Card")
+            t_lay = QVBoxLayout(c_tree)
+            t_lay.setContentsMargins(16, 14, 16, 14)
+            t_lay.setSpacing(6)
+            self.c_tree_title = QLabel()
+            self.c_tree_title.setObjectName("CardTitle")
+            self.c_tree_hint = QLabel()
+            self.c_tree_hint.setObjectName("CardHint")
+            self.tree_box = QPlainTextEdit()
+            self.tree_box.setObjectName("TreeBox")
+            self.tree_box.setReadOnly(True)
+            self.tree_box.setMinimumHeight(200)
+            t_lay.addWidget(self.c_tree_title)
+            t_lay.addWidget(self.c_tree_hint)
+            t_lay.addWidget(self.tree_box)
+            lay.addWidget(c_tree)
+            lay.addStretch(1)
+            return self._wrap_scroll(page)
+
+        def _build_page_3(self) -> QWidget:
+            page = QWidget()
+            lay = QVBoxLayout(page)
+            lay.setContentsMargins(0, 0, 4, 0)
+            lay.setSpacing(12)
+
+            self.p3_eyebrow = QLabel()
+            self.p3_eyebrow.setObjectName("Eyebrow")
+            self.p3_title = QLabel()
+            self.p3_title.setObjectName("PageTitle")
+            self.p3_desc = QLabel()
+            self.p3_desc.setObjectName("PageDesc")
+            self.p3_desc.setWordWrap(True)
+            lay.addWidget(self.p3_eyebrow)
+            lay.addWidget(self.p3_title)
+            lay.addWidget(self.p3_desc)
+
+            c_conn = QFrame()
+            c_conn.setObjectName("Card")
+            c_lay = QVBoxLayout(c_conn)
+            c_lay.setContentsMargins(16, 14, 16, 14)
+            c_lay.setSpacing(10)
+            self.c_conn_title = QLabel()
+            self.c_conn_title.setObjectName("CardTitle")
+            self.c_conn_hint = QLabel()
+            self.c_conn_hint.setObjectName("CardHint")
+            self.c_conn_hint.setWordWrap(True)
+
+            grid = QGridLayout()
+            grid.setSpacing(8)
+            self.lbl_ip_p3 = QLabel()
+            self.lbl_ip_p3.setObjectName("FieldLabel")
+            self.ip_edit = QLineEdit(os.environ.get("PS5_HOST", ""))
+            self.ip_edit.setPlaceholderText("192.168.1.50")
+            self.lbl_port_p3 = QLabel()
+            self.lbl_port_p3.setObjectName("FieldLabel")
+            self.port_spin = QSpinBox()
+            self.port_spin.setRange(1, 65535)
+            self.port_spin.setValue(2121)
+            self.lbl_storage_p3 = QLabel()
+            self.lbl_storage_p3.setObjectName("FieldLabel")
+            self.storage_combo = QComboBox()
+            for root in ("/data", "/mnt/ext1", "/mnt/ext0", "/mnt/usb0"):
+                lbl_es, lbl_en = STORAGE_LABELS.get(root, (root, root))
+                self.storage_combo.addItem(lbl_es if self._lang == "es" else lbl_en, root)
+            self.storage_combo.currentIndexChanged.connect(self._on_storage_changed)
+            self.btn_connect_p3 = QPushButton()
+            self.btn_connect_p3.clicked.connect(self._open_connect_modal)
+
+            grid.addWidget(self.lbl_ip_p3, 0, 0)
+            grid.addWidget(self.lbl_port_p3, 0, 1)
+            grid.addWidget(self.ip_edit, 1, 0)
+            grid.addWidget(self.port_spin, 1, 1)
+            grid.addWidget(self.lbl_storage_p3, 2, 0)
+            grid.addWidget(self.storage_combo, 3, 0)
+            grid.addWidget(self.btn_connect_p3, 3, 1)
+            grid.setColumnStretch(0, 3)
+            grid.setColumnStretch(1, 1)
+
+            opt_row = QHBoxLayout()
+            self.chk_dry_run = QCheckBox()
+            self.chk_force = QCheckBox()
+            opt_row.addWidget(self.chk_dry_run)
+            opt_row.addWidget(self.chk_force)
+            opt_row.addStretch(1)
+
+            self.lbl_deploy_note = QLabel()
+            self.lbl_deploy_note.setObjectName("CardHint")
+            self.lbl_deploy_note.setWordWrap(True)
+
+            c_lay.addWidget(self.c_conn_title)
+            c_lay.addWidget(self.c_conn_hint)
+            c_lay.addLayout(grid)
+            c_lay.addLayout(opt_row)
+            c_lay.addWidget(self.lbl_deploy_note)
+            lay.addWidget(c_conn)
+            lay.addStretch(1)
+            return self._wrap_scroll(page)
+
+        def set_language(self, lang: str) -> None:
+            """Public bilingual switcher ('en'|'es') updating all visible labels."""
+            self._set_lang(lang)
+
+        def _set_lang(self, lang: str) -> None:
+            if lang not in UI_STRINGS:
+                return
+            self._lang = lang
+            _save_lang(lang)
+            self._apply_lang()
+            self._refresh_tree()
+
+        def _apply_lang(self) -> None:
+            t = UI_STRINGS[self._lang]
+            self.setWindowTitle(t["window_title"])
+            self.lbl_brand_title.setText(t["brand_title"])
+            self.lbl_brand_sub.setText(t["brand_sub"])
+
+            for btn, active in ((self.btn_lang_es, self._lang == "es"), (self.btn_lang_en, self._lang == "en")):
+                btn.setProperty("active", "true" if active else "false")
+                btn.style().unpolish(btn)
+                btn.style().polish(btn)
+
+            nav_texts = (
+                f"{t['nav_1_title']}\n{t['nav_1_sub']}",
+                f"{t['nav_2_title']}\n{t['nav_2_sub']}",
+                f"{t['nav_3_title']}\n{t['nav_3_sub']}",
             )
-            return str(eboot)
+            for btn, txt in zip(self._nav_buttons, nav_texts, strict=True):
+                btn.setText(txt)
 
-        self._start_worker(_task)
+            if self._ps5_connected:
+                ip = self.ip_edit.text().strip()
+                self.lbl_sidebar_status.setText(f"● PS5: {ip}\n{self._storage_root}")
+                self.lbl_sidebar_status.setStyleSheet("color: #ffd43b; font-weight: 700;")
+                self.btn_connect_sb.setText(f"✓ {t['btn_connected_sidebar']}")
+            else:
+                self.lbl_sidebar_status.setText(t["status_ready"])
+                self.lbl_sidebar_status.setStyleSheet("")
+                self.btn_connect_sb.setText(t["btn_connect_sidebar"])
 
-    def _run_prompts(self) -> None:
-        t = UI_STRINGS[self._lang]
-        game_text = self.txt_game_dir.text().strip()
-        if not game_text or not Path(game_text).expanduser().exists():
-            self._append_log(f"[ERR] {t['need_game']}")
-            return
-        game_source = Path(game_text).expanduser()
-        title_dir = Path(self.txt_title_dir.text().strip() or str(default_title_dir()))
-        keys_path = self._current_keys_path()
-        layout = str(self.cmb_prompts_layout.currentData() or "western")
-        out_dir, _ = self._resolve_aux_dirs(title_dir, layout)
+            # Page 1
+            self.p1_eyebrow.setText(t["p1_eyebrow"])
+            self.p1_title.setText(t["p1_title"])
+            self.p1_desc.setText(t["p1_desc"])
+            self.c1_title.setText(t["card_src_title"])
+            self.c1_hint.setText(t["card_src_hint"])
+            self.lbl_game_input.setText(t["lbl_game_input"])
+            self.game_edit.setPlaceholderText(t["ph_game_input"])
+            self.btn_browse_folder.setText(t["btn_browse_folder"])
+            self.btn_browse_file.setText(t["btn_browse_file"])
+            self.lbl_output_dir.setText(t["lbl_output_dir"])
+            self.btn_browse_out.setText(t["btn_browse"])
+            self.c2_title.setText(t["card_preset_title"])
+            self.c2_hint.setText(t["card_preset_hint"])
+            self.lbl_res.setText(t["lbl_res"])
+            self.lbl_fps.setText(t["lbl_fps"])
+            self.lbl_fg.setText(t["lbl_fg"])
+            self.fg_combo.setItemText(0, t["fg_off"])
+            self.fg_combo.setItemText(1, t["fg_fsr3"])
+            self.lbl_layout.setText(t["lbl_layout"])
+            self.layout_combo.setItemText(0, t["prompt_western"])
+            self.layout_combo.setItemText(1, t["prompt_nintendo"])
+            self.chk_pretranslate.setText(t["chk_pretranslate"])
+            self.chk_prompts.setText(t["chk_prompts"])
+            self.chk_ffpkg.setText(t["chk_ffpkg"])
 
-        def _task(log: Callable[[str], None]) -> str:
-            upstream_root = resolve_upstream_root()
-            effective = game_source
-            if effective.is_file() or not (effective / "exefs").is_dir():
-                effective = resolve_game_source(
-                    effective,
-                    work_dir=title_dir.parent / "extracted-dumps",
-                    upstream_root=upstream_root,
-                    keys_path=keys_path,
-                    log_cb=log,
+            # Page 2
+            self.p2_eyebrow.setText(t["p2_eyebrow"])
+            self.p2_title.setText(t["p2_title"])
+            self.p2_desc.setText(t["p2_desc"])
+            self.c_art_title.setText(t["card_art_title"])
+            self.c_art_hint.setText(t["card_art_hint"])
+            self.lbl_cover_url.setText(t["lbl_cover_url"])
+            self.btn_fetch_url.setText(t["btn_fetch_url"])
+            self.lbl_cover_file.setText(t["lbl_cover_file"])
+            self.btn_browse_cover.setText(t["btn_browse"])
+            self.lbl_logo_file.setText(t["lbl_logo_file"])
+            self.btn_browse_logo.setText(t["btn_browse"])
+            self.btn_apply_art.setText(t["btn_apply_art"])
+            self.c_tree_title.setText(t["card_tree_title"])
+            self.c_tree_hint.setText(t["card_tree_hint"])
+
+            # Page 3
+            title_root, data_root = storage_paths(self._current_storage_root())
+            self.p3_eyebrow.setText(t["p3_eyebrow"])
+            self.p3_title.setText(t["p3_title"])
+            self.p3_desc.setText(t["p3_desc"].format(title_root=title_root, data_root=data_root))
+            self.c_conn_title.setText(t["card_conn_title"])
+            self.c_conn_hint.setText(t["card_conn_hint"])
+            self.lbl_ip_p3.setText(t["ip_label"])
+            self.lbl_port_p3.setText(t["port_label"])
+            self.lbl_storage_p3.setText(t["lbl_storage"])
+            self.btn_connect_p3.setText(t["btn_reconnect_page"] if self._ps5_connected else t["btn_connect_page"])
+            self.chk_dry_run.setText(t["chk_dry_run"])
+            self.chk_force.setText(t["chk_force"])
+            self.lbl_deploy_note.setText(t["deploy_auto_note"])
+
+            cur_idx = self.storage_combo.currentIndex()
+            for i in range(self.storage_combo.count()):
+                root = str(self.storage_combo.itemData(i))
+                lbl_es, lbl_en = STORAGE_LABELS.get(root, (root, root))
+                self.storage_combo.setItemText(i, lbl_es if self._lang == "es" else lbl_en)
+            if cur_idx >= 0:
+                self.storage_combo.setCurrentIndex(cur_idx)
+
+            # Bottom bar
+            self.btn_verify.setText(t["btn_verify"])
+            self.btn_ftp_only.setText(t["btn_ftp_only"])
+            self.btn_build.setText(t["btn_build"])
+            self.btn_build_deploy.setText(t["btn_build_deploy"])
+
+        def _select_page(self, idx: int) -> None:
+            self.stack.setCurrentIndex(idx)
+            for i, btn in enumerate(self._nav_buttons):
+                btn.setProperty("active", "true" if i == idx else "false")
+                btn.style().unpolish(btn)
+                btn.style().polish(btn)
+
+        def _current_storage_root(self) -> str:
+            return normalize_storage_root(str(self.storage_combo.currentData() or "/data"))
+
+        def _on_prompts_toggled(self, checked: bool) -> None:
+            self.layout_combo.setEnabled(checked)
+            self._refresh_tree()
+
+        def _on_storage_changed(self, _idx: int) -> None:
+            self._storage_root = self._current_storage_root()
+            self._apply_lang()
+            self._refresh_tree()
+
+        def _refresh_tree(self) -> None:
+            title_root, data_root = storage_paths(self._current_storage_root())
+            layout = str(self.layout_combo.currentData() or "western")
+            prompts_name = prompts_dir_name_for_layout(layout)
+            prompts_line = (
+                f"  ├── {prompts_name}/                (DualSense prompts)\n"
+                if self.chk_prompts.isChecked()
+                else ""
+            )
+            shaders_line = (
+                "  ├── shader-cache/shader-cache.pack   (offline SPIR-V shaders)\n"
+                if self.chk_pretranslate.isChecked()
+                else ""
+            )
+            if self.chk_ffpkg.isChecked():
+                tree = (
+                    f"{self._storage_root}/homebrew/{TITLE_ID}.ffpkg   [ShadowMountPlus UFS2 -> /app0 read-only]\n"
+                    f"  ├── eboot.bin\n"
+                    f"  ├── {PORT_SLUG}_data_root.txt\n"
+                    f"  ├── {INI_NAME}                       (default offline seed)\n"
+                    f"  ├── sce_module/libc.prx\n"
+                    f"  ├── sce_sys/{{param.json, icon0.png, pic0.dds, pic1.dds}}\n"
+                    f"  ├── romfs-index.bin\n"
+                    f"  ├── game/exefs/{{main, main.npdm, rtld, sdk}}\n"
+                    f"  ├── game/romfs/romfs.bin             (packed Donkey Kong Bananza RomFS)\n"
+                    f"{prompts_line}"
+                    f"{shaders_line}"
+                    f"  └── aoc-0/                           (optional DLC)\n\n"
+                    f"{data_root}/                       [Writable PS5 user data]\n"
+                    f"  ├── {INI_NAME}                       (in-game PS5 menu settings)\n"
+                    f"  ├── saves/user_<ps5_uid>/            (isolated per PS5 user profile!)\n"
+                    f"  ├── mesa-cache/\n"
+                    f"  └── logs/"
                 )
-            env = os.environ.copy()
-            env["DKB_PS5_SDK_SRC"] = str(resolve_sdk_dir())
-            env["DKB_UPSTREAM_SRC"] = str(upstream_root)
-            cmd = [
-                sys.executable,
-                str(PROJECT_ROOT / "scripts" / "gen_ps_prompts.py"),
-                "--romfs-dir",
-                str(effective),
-                "--out-dir",
-                str(out_dir),
-                "--layout",
-                layout,
-            ]
-            _run_logged(cmd, cwd=writable_work_root(), env=env, log_cb=log)
-            return str(out_dir)
+            else:
+                tree = (
+                    f"{title_root}/\n"
+                    f"  ├── eboot.bin\n"
+                    f"  ├── {PORT_SLUG}_data_root.txt\n"
+                    f"  ├── sce_module/libc.prx\n"
+                    f"  └── sce_sys/{{param.json, icon0.png, pic0.dds, pic1.dds}}\n\n"
+                    f"{data_root}/\n"
+                    f"  ├── {INI_NAME}\n"
+                    f"  ├── romfs-index.bin\n"
+                    f"  ├── game/exefs/{{main, main.npdm, rtld, sdk}}\n"
+                    f"  ├── game/romfs/romfs.bin\n"
+                    f"{prompts_line}"
+                    f"{shaders_line}"
+                    f"  ├── saves/user_<ps5_uid>/            (isolated per PS5 user profile!)\n"
+                    f"  ├── mesa-cache/\n"
+                    f"  └── logs/"
+                )
+            self.tree_box.setPlainText(tree)
 
-        self._start_worker(_task)
-
-    def _run_deploy(self) -> None:
-        t = UI_STRINGS[self._lang]
-        host = self.txt_host.text().strip()
-        dry_run = self.chk_dry_run.isChecked()
-        if not dry_run and not host:
-            self._append_log(f"[ERR] {t['need_host']}")
-            return
-
-        port = int(self.spn_port.value())
-        title_dir = Path(self.txt_title_dir.text().strip() or str(default_title_dir()))
-        force = self.chk_force.isChecked()
-        storage_root = self._current_storage_root()
-        prompts_layout = str(self.cmb_prompts_layout.currentData() or "western")
-        prompts_dir, shaders_dir = self._resolve_aux_dirs(title_dir, prompts_layout)
-
-        def _task(log: Callable[[str], None]) -> str:
-            res = deploy_full_title(
-                host=host,
-                port=port,
-                title_dir=title_dir,
-                storage_root=storage_root,
-                prompts_dir=prompts_dir,
-                prompts_layout=prompts_layout,
-                shader_cache_dir=shaders_dir,
-                include_shaders=True,
-                include_prompts=True,
-                include_game=True,
-                force=force,
-                dry_run=dry_run,
-                progress_cb=log,
+        def _open_connect_modal(self) -> None:
+            dlg = PS5ConnectDialog(
+                self,
+                lang=self._lang,
+                host=self.ip_edit.text().strip(),
+                port=int(self.port_spin.value()),
             )
-            return f"uploaded={len(res.uploaded)}, skipped={len(res.skipped)}, dry_run={res.dry_run}"
+            if dlg.exec() == QDialog.DialogCode.Accepted and dlg.connected:
+                self._ps5_connected = True
+                self.ip_edit.setText(dlg.selected_host)
+                self.port_spin.setValue(dlg.selected_port)
+                try:
+                    self._storage_root = normalize_storage_root(dlg.selected_storage)
+                except ValueError:
+                    self._storage_root = "/data"
+                idx = self.storage_combo.findData(self._storage_root)
+                if idx >= 0:
+                    self.storage_combo.setCurrentIndex(idx)
+                self._apply_lang()
+                self._refresh_tree()
+                self._log(f"[ps5] Connected to {dlg.selected_host}:{dlg.selected_port} (storage={self._storage_root})")
 
-        self._start_worker(_task)
+        def _browse_game_folder(self) -> None:
+            d = QFileDialog.getExistingDirectory(self, UI_STRINGS[self._lang]["lbl_game_input"])
+            if d:
+                self.game_edit.setText(d)
+
+        def _browse_game_file(self) -> None:
+            f, _ = QFileDialog.getOpenFileName(
+                self, UI_STRINGS[self._lang]["lbl_game_input"], "", DECRYPTED_FILE_FILTER
+            )
+            if f:
+                self.game_edit.setText(f)
+
+        def _browse_out_dir(self) -> None:
+            d = QFileDialog.getExistingDirectory(self, UI_STRINGS[self._lang]["lbl_output_dir"])
+            if d:
+                self.out_edit.setText(d)
+
+        def _browse_cover(self) -> None:
+            f, _ = QFileDialog.getOpenFileName(
+                self, UI_STRINGS[self._lang]["lbl_cover_file"], "", "Images (*.png *.jpg *.jpeg *.webp)"
+            )
+            if f:
+                self.cover_edit.setText(f)
+
+        def _browse_logo(self) -> None:
+            f, _ = QFileDialog.getOpenFileName(
+                self, UI_STRINGS[self._lang]["lbl_logo_file"], "", "PNG Images (*.png)"
+            )
+            if f:
+                self.logo_edit.setText(f)
+
+        def _log(self, msg: str) -> None:
+            self.log_box.appendPlainText(msg)
+
+        def _is_busy(self) -> bool:
+            return self._worker is not None and self._worker.isRunning()
+
+        def _set_busy(self, busy: bool, label: str = "") -> None:
+            for b in (
+                self.btn_verify,
+                self.btn_ftp_only,
+                self.btn_build,
+                self.btn_build_deploy,
+                self.btn_apply_art,
+                self.btn_connect_sb,
+                self.btn_lang_es,
+                self.btn_lang_en,
+                *self._nav_buttons,
+            ):
+                b.setEnabled(not busy)
+            self.stack.setEnabled(not busy)
+            if busy:
+                self.progress_bar.setValue(0)
+                self.progress_bar.setFormat(f"%p% · {label}" if label else "%p%")
+                self.progress_bar.show()
+            else:
+                self.progress_bar.hide()
+
+        def _on_progress(self, pct: int, msg: str) -> None:
+            self.progress_bar.setValue(max(0, min(100, pct)))
+            if msg:
+                self._log(msg)
+
+        def _on_fetch_art_url(self) -> None:
+            url = self.url_edit.text().strip()
+            if not url.startswith(("http://", "https://")):
+                self._log(f"[warn] {UI_STRINGS[self._lang]['err_no_art']}")
+                return
+            try:
+                out_dir = Path(tempfile.gettempdir()) / f"{DATA_SLUG}_art_dl"
+                out_dir.mkdir(parents=True, exist_ok=True)
+                ext = ".png" if url.lower().endswith(".png") else ".jpg"
+                dst = out_dir / f"cover{ext}"
+                req = urllib.request.Request(url, headers={"User-Agent": f"{APP_NAME}/{__version__}"})
+                with urllib.request.urlopen(req, timeout=20) as resp:  # noqa: S310
+                    dst.write_bytes(resp.read())
+                self.cover_edit.setText(str(dst))
+                self._log(f"[art] Downloaded cover image -> {dst}")
+            except Exception as exc:  # noqa: BLE001
+                self._log(f"[err] Fetch failed: {exc}")
+
+        def _on_apply_artwork(self) -> None:
+            cover_txt = self.cover_edit.text().strip()
+            logo_txt = self.logo_edit.text().strip()
+            if not cover_txt or not Path(cover_txt).is_file():
+                QMessageBox.warning(self, TITLE_ID, UI_STRINGS[self._lang]["err_no_art"])
+                return
+            title_dir = Path(self.out_edit.text().strip() or str(default_title_dir()))
+            sce_sys = title_dir / "sce_sys"
+            opts = ArtworkOptions(
+                cover_image=Path(cover_txt),
+                logo_image=Path(logo_txt) if logo_txt and Path(logo_txt).is_file() else None,
+            )
+            try:
+                generate_dkb_artwork(sce_sys, options=opts)
+                generate_ps5_home_dds(sce_sys, options=opts)
+                self._log(f"[ok] Applied 512x512 icon0.png + 4K BC7 pic0/pic1.dds -> {sce_sys}")
+            except Exception as exc:  # noqa: BLE001
+                self._log(f"[err] Artwork failed: {exc}")
+
+        def _on_verify(self) -> None:
+            if self._is_busy():
+                return
+            report, _ = format_check_report(collect_readiness(), lang=self._lang)
+            self._log(report)
+
+        def _resolve_aux_dirs(self, title_dir: Path, prompts_layout: str) -> tuple[Path, Path]:
+            custom = title_dir.resolve() != default_title_dir().resolve()
+            prompts_name = prompts_dir_name_for_layout(prompts_layout)
+            local_prompts = title_dir / prompts_name
+            local_shaders = title_dir / "shader-cache"
+            prompts_dir = (
+                local_prompts
+                if (custom or local_prompts.is_dir())
+                else default_cli_prompts_dir(prompts_layout)
+            )
+            shaders_dir = (
+                local_shaders
+                if (custom or (local_shaders / "shader-cache.pack").is_file())
+                else default_shaders_dir()
+            )
+            return prompts_dir, shaders_dir
+
+        def _on_deploy_only(self) -> None:
+            if self._is_busy():
+                return
+            host = self.ip_edit.text().strip()
+            dry_run = self.chk_dry_run.isChecked()
+            if not dry_run and not host:
+                self._select_page(2)
+                QMessageBox.warning(self, TITLE_ID, UI_STRINGS[self._lang]["err_no_ip"])
+                return
+            title_dir = Path(self.out_edit.text().strip() or str(default_title_dir()))
+            layout = str(self.layout_combo.currentData() or "western")
+            prompts_dir, shaders_dir = self._resolve_aux_dirs(title_dir, layout)
+            include_shaders = self.chk_pretranslate.isChecked()
+            include_prompts = self.chk_prompts.isChecked()
+            use_ffpkg = self.chk_ffpkg.isChecked()
+            force = self.chk_force.isChecked()
+            port = int(self.port_spin.value())
+            storage_root = self._current_storage_root()
+            self._set_busy(True, label="FTP Deploy...")
+
+            def _do_deploy(emit: Callable[[int, str], None]) -> Any:
+                if use_ffpkg:
+                    ffpkg_path = title_dir.parent / f"{TITLE_ID}.ffpkg"
+                    ini_cand = title_dir / INI_NAME
+                    return deploy_ffpkg(
+                        host,
+                        port,
+                        ffpkg_path,
+                        storage_root=storage_root,
+                        dkb_ini=ini_cand if ini_cand.is_file() else None,
+                        dry_run=dry_run,
+                        progress_cb=lambda m: emit(50, m),
+                    )
+                game_txt = self.game_edit.text().strip()
+                loose_game = Path(game_txt).expanduser() if game_txt and Path(game_txt).expanduser().is_dir() else None
+                return deploy_full_title(
+                    host,
+                    port,
+                    title_dir,
+                    storage_root=storage_root,
+                    prompts_dir=prompts_dir,
+                    prompts_layout=layout,
+                    shader_cache_dir=shaders_dir,
+                    game_dir=loose_game,
+                    include_shaders=include_shaders,
+                    include_prompts=include_prompts,
+                    include_game=True,
+                    force=force,
+                    dry_run=dry_run,
+                    progress_cb=lambda m: emit(50, m),
+                )
+
+            self._worker = TaskWorker(_do_deploy)
+            self._worker.progress.connect(self._on_progress)
+            self._worker.finished_ok.connect(self._on_deploy_done)
+            self._worker.failed.connect(self._on_task_failed)
+            self._worker.start()
+
+        def _on_deploy_done(self, res: Any) -> None:
+            self._set_busy(False)
+            self._log(
+                f"[ok] FTP deploy complete: {len(res.uploaded)} uploaded, {len(res.skipped)} skipped "
+                "(saves/user_<uid>/ protected)."
+            )
+
+        def _on_build(self, *, deploy_after: bool) -> None:
+            if self._is_busy():
+                return
+            err_key = validate_decrypted_input(self.game_edit.text())
+            if err_key is not None:
+                self._select_page(0)
+                self._log(f"[warn] {UI_STRINGS[self._lang][err_key]}")
+                QMessageBox.warning(self, TITLE_ID, UI_STRINGS[self._lang][err_key])
+                return
+            cover_txt = self.cover_edit.text().strip()
+            logo_txt = self.logo_edit.text().strip()
+            if not (cover_txt and Path(cover_txt).is_file() and logo_txt and Path(logo_txt).is_file()):
+                self._select_page(1)
+                self._log(f"[warn] {UI_STRINGS[self._lang]['err_need_cover_logo']}")
+                QMessageBox.warning(self, TITLE_ID, UI_STRINGS[self._lang]["err_need_cover_logo"])
+                return
+            if deploy_after and not self.chk_dry_run.isChecked() and not self.ip_edit.text().strip():
+                self._select_page(2)
+                self._log(f"[warn] {UI_STRINGS[self._lang]['err_no_ip']}")
+                QMessageBox.warning(self, TITLE_ID, UI_STRINGS[self._lang]["err_no_ip"])
+                return
+
+            game_source = Path(self.game_edit.text().strip()).expanduser()
+            title_dir = Path(self.out_edit.text().strip() or str(default_title_dir()))
+            res = str(self.res_combo.currentData() or "1920x1080")
+            hz = int(self.fps_combo.currentData() or 60)
+            fg = str(self.fg_combo.currentData() or "off")
+            layout = str(self.layout_combo.currentData() or "western")
+            include_shaders = self.chk_pretranslate.isChecked()
+            include_prompts = self.chk_prompts.isChecked()
+            use_ffpkg = self.chk_ffpkg.isChecked()
+            storage_root = self._current_storage_root()
+            host = self.ip_edit.text().strip()
+            port = int(self.port_spin.value())
+            force = self.chk_force.isChecked()
+            dry_run = self.chk_dry_run.isChecked()
+            artwork_opts = ArtworkOptions(cover_image=Path(cover_txt), logo_image=Path(logo_txt))
+            self._set_busy(True, label="PS5 Build...")
+
+            def _do_build(emit: Callable[[int, str], None]) -> Any:
+                emit(10, f"[build] Building {TITLE_ID} ({res} @ {hz}Hz, fg={fg}, storage={storage_root})...")
+                effective_game = game_source
+                if effective_game.is_file() or (
+                    not (effective_game / "exefs").is_dir()
+                    and not (effective_game / "updates" / "458752" / "exefs").is_dir()
+                ):
+                    effective_game = resolve_game_source(
+                        effective_game,
+                        work_dir=title_dir.parent / "extracted-dumps",
+                        upstream_root=resolve_upstream_root(),
+                        keys_path=None,
+                        allow_encrypted=False,
+                        log_cb=lambda m: emit(22, m),
+                    )
+
+                prompts_dir, shaders_dir = self._resolve_aux_dirs(title_dir, layout)
+                run_build_pipeline(
+                    game_dir=effective_game,
+                    title_dir=title_dir,
+                    res=res,
+                    hz=hz,
+                    frame_gen=fg,
+                    storage_root=storage_root,
+                    include_prompts=include_prompts,
+                    prompts_layout=layout,
+                    prompts_dir=prompts_dir,
+                    include_shaders=include_shaders,
+                    shaders_dir=shaders_dir,
+                    artwork_options=artwork_opts,
+                    keys_path=None,
+                    log_cb=lambda m: emit(55, m),
+                )
+
+                ffpkg_out: Path | None = None
+                if use_ffpkg:
+                    emit(72, f"[ffpkg] Packing All-in-One UFS2 {TITLE_ID}.ffpkg...")
+                    romfs_idx = next(
+                        (
+                            p
+                            for p in (
+                                title_dir / "romfs-index.bin",
+                                title_dir / ".work" / "build" / TARGET_NAME / "romfs-index.bin",
+                                PROJECT_ROOT / "build" / TARGET_NAME / "romfs-index.bin",
+                            )
+                            if p.is_file()
+                        ),
+                        None,
+                    )
+                    ffpkg_out = build_ffpkg(
+                        title_dir,
+                        game_dir=effective_game,
+                        romfs_index=romfs_idx,
+                        shader_cache_dir=shaders_dir if include_shaders else None,
+                        prompts_dir=prompts_dir if include_prompts and prompts_dir.is_dir() else None,
+                        storage_root=storage_root,
+                        include_shaders=include_shaders,
+                        include_prompts=include_prompts,
+                        progress_cb=lambda m: emit(84, m),
+                    )
+
+                if deploy_after:
+                    emit(90, f"[ftp] Deploying to PS5 ({storage_root})...")
+                    if use_ffpkg and ffpkg_out is not None:
+                        ini_cand = title_dir / INI_NAME
+                        deploy_ffpkg(
+                            host,
+                            port,
+                            ffpkg_out,
+                            storage_root=storage_root,
+                            dkb_ini=ini_cand if ini_cand.is_file() else None,
+                            dry_run=dry_run,
+                            progress_cb=lambda m: emit(95, m),
+                        )
+                    else:
+                        deploy_full_title(
+                            host,
+                            port,
+                            title_dir,
+                            storage_root=storage_root,
+                            prompts_dir=prompts_dir,
+                            prompts_layout=layout,
+                            shader_cache_dir=shaders_dir,
+                            game_dir=effective_game,
+                            include_shaders=include_shaders,
+                            include_prompts=include_prompts,
+                            include_game=True,
+                            force=force,
+                            dry_run=dry_run,
+                            progress_cb=lambda m: emit(95, m),
+                        )
+                emit(100, "[ok] Pipeline complete!")
+                return ffpkg_out or (title_dir / "eboot.bin")
+
+            self._worker = TaskWorker(_do_build)
+            self._worker.progress.connect(self._on_progress)
+            self._worker.finished_ok.connect(self._on_build_done)
+            self._worker.failed.connect(self._on_task_failed)
+            self._worker.start()
+
+        def _on_build_done(self, _res: Any) -> None:
+            self.progress_bar.setValue(100)
+            self._set_busy(False)
+            self._log("[ok] PS5 build pipeline finished cleanly!")
+
+        def _on_task_failed(self, err: str) -> None:
+            self._set_busy(False)
+            self._log(f"[err] {err}")
+
+    return PS5ConnectDialog, PS5DkbBuilderWindow
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Launch PS5DkbBuilder PyQt6 desktop GUI.")
-    parser.add_argument("--lang", choices=("en", "es"), default="en", help="Initial GUI language (en|es).")
-    args = parser.parse_args(argv)
+try:
+    PS5ConnectDialog, PS5DkbBuilderWindow = _build_qt_classes()
+    _IMPORT_OK = True
+except ImportError:
+    _IMPORT_OK = False
+    PS5ConnectDialog = object  # type: ignore[assignment,misc]
+    PS5DkbBuilderWindow = object  # type: ignore[assignment,misc]
+
+
+def launch_gui(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=f"{APP_TITLE} — {APP_NAME}")
+    parser.add_argument("--lang", choices=("es", "en"), default=None, help="Initial GUI language (es|en).")
+    parser.add_argument("--no-modal", action="store_true", help="Skip startup PS5 FTP modal.")
+    args, qt_args = parser.parse_known_args(argv)
 
     try:
-        _, qt_widgets = _import_pyqt6()
+        from PyQt6.QtWidgets import QApplication  # noqa: PLC0415
     except ImportError:
-        print(UI_STRINGS[args.lang]["missing_pyqt6"], file=sys.stderr)
+        lang = args.lang if args.lang in UI_STRINGS else "en"
+        print(UI_STRINGS[lang]["missing_pyqt6"], file=sys.stderr)
         return 1
 
-    app = qt_widgets.QApplication.instance() or qt_widgets.QApplication(sys.argv[:1])
-    win = PS5DkbBuilderWindow(lang=args.lang)
+    app = QApplication.instance() or QApplication([sys.argv[0], *qt_args])
+    win_cls = PS5DkbBuilderWindow if _IMPORT_OK else _build_qt_classes()[1]
+    show_modal = False if args.no_modal else None
+    win = win_cls(lang=args.lang, show_connect_modal=show_modal)
     win.show()
     return int(app.exec())
 
 
+main = launch_gui
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(launch_gui())
