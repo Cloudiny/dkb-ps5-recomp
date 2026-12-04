@@ -44,7 +44,8 @@ typedef struct DkbPs5PadQuat {
 
 /* Verified PS5 libScePad ScePadData binary layout (120 bytes):
  *   orientation @ 0x0C, acceleration @ 0x1C, angular_velocity @ 0x28,
- *   touch_data @ 0x34, connected @ 0x4C, timestamp_us @ 0x50. */
+ *   touch_data @ 0x34, connected @ 0x4C, timestamp_us @ 0x50,
+ *   connected_count @ 0x68. */
 typedef struct DkbPs5PadData {
     uint32_t buttons;
     uint8_t lx;
@@ -71,6 +72,7 @@ _Static_assert(offsetof(DkbPs5PadData, angular_velocity) == 0x28, "ScePadData.an
 _Static_assert(offsetof(DkbPs5PadData, touch_data) == 0x34, "ScePadData.touchData @ 0x34");
 _Static_assert(offsetof(DkbPs5PadData, connected) == 0x4C, "ScePadData.connected @ 0x4C");
 _Static_assert(offsetof(DkbPs5PadData, timestamp_us) == 0x50, "ScePadData.timestamp @ 0x50");
+_Static_assert(offsetof(DkbPs5PadData, connected_count) == 0x68, "ScePadData.connectedCount @ 0x68");
 _Static_assert(sizeof(DkbPs5PadData) == 120, "ScePadData size == 120 bytes");
 
 typedef struct DkbPs5PadVibration {
@@ -120,13 +122,22 @@ enum {
     DKB_PS5_BTN_TOUCHPAD = 0x00100000u
 };
 
+static const uint64_t DKB_PAD_MOTION_RETRY_NS = 500000000ULL;
+static const uint64_t DKB_PAD_RUMBLE_STOP_RETRY_NS = 100000000ULL;
+
 typedef struct DkbPadSlot {
     int32_t user_id;
     int32_t handle;
     int connected;
+    uint8_t last_connected_count;
+    int has_connected_count;
+    int motion_wanted;
     int motion_enabled;
+    uint64_t motion_retry_ns;
     int rumble_active;
+    int pending_rumble_stop;
     uint64_t rumble_end_ns;
+    uint64_t rumble_stop_retry_ns;
     DkbPs5PadData state;
 } DkbPadSlot;
 
@@ -258,6 +269,88 @@ static void pad_slot_reset(DkbPadSlot *slot) {
     slot->state.ry = 128u;
 }
 
+static void pad_reset_motion_locked(DkbPadSlot *slot) {
+    memset(&slot->state.orientation, 0, sizeof(slot->state.orientation));
+    memset(&slot->state.acceleration, 0, sizeof(slot->state.acceleration));
+    memset(&slot->state.angular_velocity, 0, sizeof(slot->state.angular_velocity));
+    slot->motion_enabled = 0;
+    slot->motion_retry_ns = 0u;
+}
+
+static void pad_try_enable_motion_locked(DkbPadSlot *slot, uint64_t now_ns) {
+    if (slot->handle < 0 || !slot->motion_wanted || slot->motion_enabled) {
+        return;
+    }
+    if (slot->motion_retry_ns != 0u && now_ns < slot->motion_retry_ns) {
+        return;
+    }
+    if (scePadSetMotionSensorState(slot->handle, true) == 0) {
+        slot->motion_enabled = 1;
+        slot->motion_retry_ns = 0u;
+    } else {
+        slot->motion_enabled = 0;
+        slot->motion_retry_ns = now_ns + DKB_PAD_MOTION_RETRY_NS;
+    }
+}
+
+static int pad_send_rumble_locked(
+    DkbPadSlot *slot,
+    uint8_t low_motor,
+    uint8_t high_motor,
+    uint32_t duration_ms,
+    uint64_t now_ns
+) {
+    if (slot->handle < 0) {
+        return 0;
+    }
+    const int active = (low_motor != 0u || high_motor != 0u) ? 1 : 0;
+    DkbPs5PadVibration vib;
+    vib.large_motor = low_motor;
+    vib.small_motor = high_motor;
+    const int32_t rc = scePadSetVibration(slot->handle, &vib);
+    if (rc != 0) {
+        if (rt_log != NULL) {
+            rt_log("ps5-pad: scePadSetVibration failed (handle=%#x large=%u small=%u rc=%d)",
+                   (unsigned)slot->handle, (unsigned)low_motor, (unsigned)high_motor, (int)rc);
+        }
+        /* Retry rejected stop commands every 100 ms so rumble motors cannot remain stuck on. */
+        if (!active && (slot->rumble_active || slot->pending_rumble_stop)) {
+            slot->pending_rumble_stop = 1;
+            slot->rumble_end_ns = 0u;
+            slot->rumble_stop_retry_ns = now_ns + DKB_PAD_RUMBLE_STOP_RETRY_NS;
+        }
+        return 0;
+    }
+
+    slot->pending_rumble_stop = 0;
+    slot->rumble_stop_retry_ns = 0u;
+    if (active) {
+        slot->rumble_active = 1;
+        slot->rumble_end_ns = (duration_ms > 0u)
+                                  ? (now_ns + (uint64_t)duration_ms * 1000000ULL)
+                                  : 0u;
+    } else {
+        slot->rumble_active = 0;
+        slot->rumble_end_ns = 0u;
+    }
+    return 1;
+}
+
+static void pad_expire_rumble_locked(DkbPadSlot *slot, uint64_t now_ns) {
+    if (slot->handle < 0) {
+        return;
+    }
+    if (slot->pending_rumble_stop) {
+        if (now_ns >= slot->rumble_stop_retry_ns) {
+            (void)pad_send_rumble_locked(slot, 0u, 0u, 0u, now_ns);
+        }
+        return;
+    }
+    if (slot->rumble_active && slot->rumble_end_ns != 0u && now_ns >= slot->rumble_end_ns) {
+        (void)pad_send_rumble_locked(slot, 0u, 0u, 0u, now_ns);
+    }
+}
+
 static int pad_open_slot_locked(int idx, int32_t uid) {
     if (idx < 0 || idx >= DKB_PAD_MAX_PLAYERS || uid < 0) {
         return 0;
@@ -273,19 +366,25 @@ static int pad_open_slot_locked(int idx, int32_t uid) {
         return 0;
     }
 
+    const uint64_t now_ns = pad_now_ns();
     slot->user_id = uid;
     slot->handle = handle;
     slot->connected = 1;
+    slot->motion_wanted = 1;
     (void)scePadSetVibrationMode(handle, DKB_PAD_VIBRATION_COMPATIBLE);
-    if (scePadSetMotionSensorState(handle, true) == 0) {
-        slot->motion_enabled = 1;
-    }
+    pad_try_enable_motion_locked(slot, now_ns);
 
     DkbPs5PadData initial;
     memset(&initial, 0, sizeof(initial));
     if (scePadReadState(handle, &initial) == 0) {
         slot->state = initial;
         slot->connected = initial.connected != 0;
+        if (slot->connected) {
+            slot->last_connected_count = initial.connected_count;
+            slot->has_connected_count = 1;
+        } else {
+            pad_reset_motion_locked(slot);
+        }
     }
 
     if (rt_log != NULL) {
@@ -301,6 +400,7 @@ static void pad_close_slot_locked(int idx) {
     }
     DkbPadSlot *slot = &g_slots[idx];
     if (slot->handle >= 0) {
+        pad_reset_motion_locked(slot);
         DkbPs5PadVibration zero = {0u, 0u};
         (void)scePadSetVibration(slot->handle, &zero);
         (void)scePadClose(slot->handle);
@@ -413,27 +513,37 @@ int dkb_pad_poll(void) {
     pthread_mutex_lock(&g_pad_lock);
     pad_poll_cmd_input_locked(now_ns);
     for (int s = 0; s < DKB_PAD_MAX_PLAYERS; ++s) {
-        if (g_slots[s].handle < 0) {
+        DkbPadSlot *slot = &g_slots[s];
+        if (slot->handle < 0) {
             continue;
         }
-        if (g_slots[s].rumble_active &&
-            g_slots[s].rumble_end_ns != 0u &&
-            now_ns >= g_slots[s].rumble_end_ns) {
-            DkbPs5PadVibration zero = {0u, 0u};
-            (void)scePadSetVibration(g_slots[s].handle, &zero);
-            g_slots[s].rumble_active = 0;
-            g_slots[s].rumble_end_ns = 0u;
-        }
+        pad_expire_rumble_locked(slot, now_ns);
+
         DkbPs5PadData data;
         memset(&data, 0, sizeof(data));
-        if (scePadReadState(g_slots[s].handle, &data) == 0) {
-            g_slots[s].state = data;
-            g_slots[s].connected = data.connected != 0;
+        if (scePadReadState(slot->handle, &data) == 0) {
+            const int was_connected = slot->connected;
+            const int is_connected = data.connected != 0;
+            const int count_changed = is_connected && slot->has_connected_count &&
+                                      (data.connected_count != slot->last_connected_count);
+            slot->state = data;
+            slot->connected = is_connected;
+            if (!is_connected || count_changed) {
+                if (was_connected || count_changed || slot->motion_enabled) {
+                    pad_reset_motion_locked(slot);
+                }
+            }
+            if (is_connected) {
+                slot->last_connected_count = data.connected_count;
+                slot->has_connected_count = 1;
+                pad_try_enable_motion_locked(slot, now_ns);
+                connected_count++;
+            }
         } else {
-            g_slots[s].connected = 0;
-        }
-        if (g_slots[s].connected) {
-            connected_count++;
+            if (slot->connected || slot->motion_enabled) {
+                pad_reset_motion_locked(slot);
+            }
+            slot->connected = 0;
         }
     }
     pthread_mutex_unlock(&g_pad_lock);
@@ -526,9 +636,14 @@ int dkb_pad_set_motion(int slot, int enable) {
     pthread_mutex_lock(&g_pad_lock);
     int ok = 0;
     if (g_slots[slot].handle >= 0) {
+        g_slots[slot].motion_wanted = (enable != 0);
         if (scePadSetMotionSensorState(g_slots[slot].handle, enable != 0) == 0) {
             g_slots[slot].motion_enabled = enable != 0;
+            g_slots[slot].motion_retry_ns = 0u;
             ok = 1;
+        } else if (enable != 0) {
+            g_slots[slot].motion_enabled = 0;
+            g_slots[slot].motion_retry_ns = pad_now_ns() + DKB_PAD_MOTION_RETRY_NS;
         }
     }
     pthread_mutex_unlock(&g_pad_lock);
@@ -541,7 +656,7 @@ int dkb_pad_get_sensor(int slot, int is_gyro, float out[3]) {
     }
     pthread_mutex_lock(&g_pad_lock);
     int ok = 0;
-    if (g_slots[slot].handle >= 0 && g_slots[slot].connected) {
+    if (g_slots[slot].handle >= 0 && g_slots[slot].connected && g_slots[slot].motion_enabled) {
         if (is_gyro) {
             out[0] = g_slots[slot].state.angular_velocity.x;
             out[1] = g_slots[slot].state.angular_velocity.y;
@@ -552,6 +667,10 @@ int dkb_pad_get_sensor(int slot, int is_gyro, float out[3]) {
             out[2] = g_slots[slot].state.acceleration.z;
         }
         ok = 1;
+    } else {
+        out[0] = 0.0f;
+        out[1] = 0.0f;
+        out[2] = 0.0f;
     }
     pthread_mutex_unlock(&g_pad_lock);
     return ok;
@@ -566,28 +685,9 @@ int dkb_pad_set_rumble_timed(
     if (slot < 0 || slot >= DKB_PAD_MAX_PLAYERS) {
         return 0;
     }
+    const uint64_t now_ns = pad_now_ns();
     pthread_mutex_lock(&g_pad_lock);
-    int ok = 0;
-    if (g_slots[slot].handle >= 0) {
-        DkbPs5PadVibration vib;
-        vib.large_motor = low_motor;
-        vib.small_motor = high_motor;
-        ok = (scePadSetVibration(g_slots[slot].handle, &vib) == 0) ? 1 : 0;
-        if (ok) {
-            if (low_motor != 0u || high_motor != 0u) {
-                g_slots[slot].rumble_active = 1;
-                if (duration_ms > 0u) {
-                    const uint64_t now_ns = pad_now_ns();
-                    g_slots[slot].rumble_end_ns = now_ns + (uint64_t)duration_ms * 1000000ULL;
-                } else {
-                    g_slots[slot].rumble_end_ns = 0u;
-                }
-            } else {
-                g_slots[slot].rumble_active = 0;
-                g_slots[slot].rumble_end_ns = 0u;
-            }
-        }
-    }
+    const int ok = pad_send_rumble_locked(&g_slots[slot], low_motor, high_motor, duration_ms, now_ns);
     pthread_mutex_unlock(&g_pad_lock);
     return ok;
 }
