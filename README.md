@@ -29,6 +29,15 @@ This repository contains only adaptation source code, build tooling, and technic
 
 ---
 
+> [!TIP]
+> ### 💙 Enjoying the port?
+>
+> If you've gotten some enjoyment out of this project, voluntary tips are always appreciated. Every bit helps support ongoing open-source PS5 homebrew and porting work — thank you!
+>
+> [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/Cloudiny)
+
+---
+
 ## Reproducible Build from Scratch (`git clone` → `.AppImage`)
 
 [`third_party/dkb-pc-recomp/`](third_party/dkb-pc-recomp/) vendors the full `dkb-pc-recomp` recompilation core (`recomp/`, `runtime/`, `tools/`) along with its original [`LICENSE`](third_party/dkb-pc-recomp/LICENSE), [`LICENSE-MIT`](third_party/dkb-pc-recomp/LICENSE-MIT), and [`THIRD_PARTY_NOTICES.md`](third_party/dkb-pc-recomp/THIRD_PARTY_NOTICES.md), so cloning requires zero external game repositories.
