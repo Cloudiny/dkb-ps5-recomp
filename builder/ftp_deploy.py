@@ -6,8 +6,11 @@ from __future__ import annotations
 
 import ftplib
 import posixpath
+import re
 import tempfile
+import uuid
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -50,9 +53,25 @@ ALWAYS_UPLOAD_NAMES: frozenset[str] = frozenset(
         "dkb_data_root.txt",
         "param.json",
         "manifest.tsv",
+        "eboot.bin",
+        "pic0.dds",
+        "pic1.dds",
+        "icon0.png",
+        "shader-cache.pack",
+    }
+)
+STAGED_UPLOAD_NAMES: frozenset[str] = frozenset(
+    {
+        "romfs.bin",
+        "shader-cache.pack",
     }
 )
 SIZE_SKIP_MIN_BYTES = 65536  # 64 KiB
+
+
+def _is_staged_upload(remote_path: str) -> bool:
+    base = posixpath.basename(remote_path)
+    return base in STAGED_UPLOAD_NAMES or base.endswith(".ffpkg")
 
 
 def normalize_storage_root(storage_root: str | None) -> str:
@@ -101,6 +120,9 @@ ALLOWED_REMOTE_PREFIXES: tuple[str, ...] = tuple(
 )
 ALLOWED_FFPKG_PATHS: tuple[str, ...] = tuple(
     f"{root}/homebrew/{TITLE_ID}.ffpkg" for root in SUPPORTED_STORAGE_ROOTS
+)
+_FFPKG_PART_RE = re.compile(
+    r"^(?:" + "|".join(re.escape(p) for p in ALLOWED_FFPKG_PATHS) + r")\.[0-9a-f]{32}\.part$"
 )
 
 PROTECTED_SAVE_PREFIX = f"{REMOTE_DATA_ROOT}/saves"
@@ -170,9 +192,10 @@ def should_skip_by_size(
 ) -> bool:
     """Return True if *remote_path* may be skipped by matching FTP SIZE.
 
-    Small files (<= 64 KiB) and mutable control/config/manifest files
-    (``dkb_xlate.id``, ``dkb.ini``, ``param.json``, ``manifest.tsv``) are
-    always uploaded so same-size updates are never skipped.
+    Small files (<= 64 KiB) and mutable/rebuilt artifacts in ALWAYS_UPLOAD_NAMES
+    (e.g. ``eboot.bin``, ``pic0.dds``, ``pic1.dds``, ``icon0.png``, ``shader-cache.pack``,
+    ``dkb_xlate.id``, ``dkb.ini``, ``param.json``, ``manifest.tsv``) are always uploaded
+    so same-size updates are never skipped.
     """
     if force or remote_size is None:
         return False
@@ -216,8 +239,12 @@ def assert_safe_remote(remote_path: str) -> str:
         raise ValueError(f"Dot traversal segments are not allowed in remote path: {remote_path!r}")
 
     norm = posixpath.normpath(remote_path)
-    if norm not in ALLOWED_FFPKG_PATHS and not any(
-        norm == prefix or norm.startswith(prefix + "/") for prefix in ALLOWED_REMOTE_PREFIXES
+    if (
+        norm not in ALLOWED_FFPKG_PATHS
+        and not _FFPKG_PART_RE.fullmatch(norm)
+        and not any(
+            norm == prefix or norm.startswith(prefix + "/") for prefix in ALLOWED_REMOTE_PREFIXES
+        )
     ):
         raise ValueError(
             f"Remote path {norm!r} is outside allowed prefixes {ALLOWED_REMOTE_PREFIXES}"
@@ -410,6 +437,39 @@ class DkbFullFtpDeployer:
                 ftp = self._reconnect()
         assert last_exc is not None
         raise last_exc
+
+    def upload_staged(
+        self,
+        local_path: Path,
+        remote_path: str,
+        blocksize: int = 1024 * 1024,
+        max_retries: int = 3,
+    ) -> str:
+        """Upload *local_path* to `<remote>.<uuid>.part`, verify SIZE, and atomically rename."""
+        remote = _assert_writable_remote(remote_path)
+        if not local_path.is_file():
+            raise FileNotFoundError(f"Missing local artifact: {local_path}")
+        local_size = local_path.stat().st_size
+        temporary = f"{remote}.{uuid.uuid4().hex}.part"
+        try:
+            self.upload_file(local_path, temporary, blocksize=blocksize, max_retries=max_retries)
+            received = self.size_if_exists(temporary)
+            if received is not None and received != local_size:
+                raise OSError(
+                    f"FTP transfer size mismatch for {remote}: expected {local_size} B, got {received} B"
+                )
+            ftp = self._require_ftp()
+            if hasattr(ftp, "rename"):
+                ftp.rename(temporary, remote)
+            else:
+                ftp.sendcmd(f"RNFR {temporary}")
+                ftp.sendcmd(f"RNTO {remote}")
+            self.chmod_777(remote)
+            return remote
+        except BaseException:
+            with suppress(*ftplib.all_errors, OSError, RuntimeError):
+                self.delete_quiet(temporary)
+            raise
 
     def close(self) -> None:
         if self._ftp is None:
@@ -697,7 +757,10 @@ def deploy_full_title(
                         _log(f"skip (SIZE={local_size}): {remote_path}")
                         continue
                 _log(f"upload ({local_size:,} B): {remote_path}")
-                uploaded.append(deployer.upload_file(local_path, remote_path, blocksize=1024 * 1024))
+                if _is_staged_upload(remote_path):
+                    uploaded.append(deployer.upload_staged(local_path, remote_path, blocksize=1024 * 1024))
+                else:
+                    uploaded.append(deployer.upload_file(local_path, remote_path, blocksize=1024 * 1024))
 
         return DeployResult(
             uploaded=uploaded,
@@ -771,7 +834,7 @@ def deploy_ffpkg(
 
         size = local_ffpkg.stat().st_size
         _log(f"upload .ffpkg ({size / (1024**3):.2f} GiB): {remote_ffpkg}")
-        uploaded.append(deployer.upload_file(local_ffpkg, remote_ffpkg, blocksize=1024 * 1024))
+        uploaded.append(deployer.upload_staged(local_ffpkg, remote_ffpkg, blocksize=1024 * 1024))
 
         if ini_src is not None and remote_ini is not None:
             deployer.mkdir_p(data_root)

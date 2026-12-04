@@ -7,6 +7,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
@@ -33,8 +34,12 @@ def resolve_ufs2tool_dll() -> Path:
 
 def _link_or_copy(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
-    if dst.exists():
+    if dst.exists() or dst.is_symlink():
         dst.unlink()
+    if src.is_symlink():
+        src = src.resolve(strict=True)
+    elif not src.exists():
+        raise FileNotFoundError(f"Missing staging source file: {src}")
     try:
         os.link(src, dst)
     except OSError:
@@ -44,7 +49,7 @@ def _link_or_copy(src: Path, dst: Path) -> None:
 def _link_or_copy_tree(src_dir: Path, dst_dir: Path) -> int:
     count = 0
     for item in sorted(src_dir.rglob("*")):
-        if not item.is_file():
+        if not (item.is_file() or (item.is_symlink() and not item.is_dir())):
             continue
         rel = item.relative_to(src_dir)
         _link_or_copy(item, dst_dir / rel)
@@ -135,12 +140,12 @@ def build_ffpkg(
     norm_storage = normalize_storage_root(storage_root) if storage_root is not None else None
     _, data_root = storage_paths(norm_storage or "/data")
 
-    stage_dir = out_path.parent / f".{out_path.stem}_ffpkg_stage"
-    if stage_dir.exists():
-        shutil.rmtree(stage_dir)
-    stage_dir.mkdir(parents=True, exist_ok=True)
-
-    try:
+    with tempfile.TemporaryDirectory(
+        dir=out_path.parent,
+        prefix=f".{out_path.stem}_ffpkg_stage_",
+    ) as tmp_stage_dir:
+        stage_dir = Path(tmp_stage_dir)
+        tmp_out = out_path.with_suffix(".ffpkg.tmp")
         log(f"[ffpkg] Staging all-in-one /app0 tree -> {stage_dir} ...")
         _link_or_copy(title_dir / "eboot.bin", stage_dir / "eboot.bin")
         _link_or_copy(title_dir / "sce_module" / "libc.prx", stage_dir / "sce_module" / "libc.prx")
@@ -292,64 +297,61 @@ def build_ffpkg(
                             break
 
         log(f"[ffpkg] Staged exefs ({n_ex} files) + {romfs_desc}. Packing UFS2 image {out_path.name} ...")
-        tmp_out = out_path.with_suffix(".ffpkg.tmp")
         tmp_out.unlink(missing_ok=True)
-        subprocess.run(
-            [
-                dotnet,
-                str(dll),
-                "newfs",
-                "-O",
-                "2",
-                "-b",
-                "65536",
-                "-f",
-                "65536",
-                "-m",
-                "0",
-                "-S",
-                "4096",
-                "-i",
-                "262144",
-                "-D",
-                str(stage_dir),
-                str(tmp_out),
-            ],
-            check=True,
-        )
-
-        log("[ffpkg] Verifying UFS2 filesystem integrity (fsck_ufs -nf) ...")
-        fsck = subprocess.run(
-            [dotnet, str(dll), "fsck_ufs", "-nf", str(tmp_out)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if fsck.returncode != 0 or "is clean" not in fsck.stdout:
-            tmp_out.unlink(missing_ok=True)
-            raise RuntimeError(
-                f"UFS2 integrity check failed (rc={fsck.returncode}):\n{fsck.stdout}\n{fsck.stderr}"
+        try:
+            subprocess.run(
+                [
+                    dotnet,
+                    str(dll),
+                    "newfs",
+                    "-O",
+                    "2",
+                    "-b",
+                    "65536",
+                    "-f",
+                    "65536",
+                    "-m",
+                    "0",
+                    "-S",
+                    "4096",
+                    "-i",
+                    "262144",
+                    "-D",
+                    str(stage_dir),
+                    str(tmp_out),
+                ],
+                check=True,
             )
 
-        native_fsck = _find_native_fsck_ufs()
-        if native_fsck is not None:
-            n_fsck = subprocess.run(
-                [native_fsck, "-nf", str(tmp_out)],
+            log("[ffpkg] Verifying UFS2 filesystem integrity (fsck_ufs -nf) ...")
+            fsck = subprocess.run(
+                [dotnet, str(dll), "fsck_ufs", "-nf", str(tmp_out)],
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            if n_fsck.returncode != 0:
-                tmp_out.unlink(missing_ok=True)
+            if fsck.returncode != 0 or "is clean" not in fsck.stdout:
                 raise RuntimeError(
-                    f"fsck_ufs integrity check failed (rc={n_fsck.returncode}):\n"
-                    f"{n_fsck.stdout}\n{n_fsck.stderr}"
+                    f"UFS2 integrity check failed (rc={fsck.returncode}):\n{fsck.stdout}\n{fsck.stderr}"
                 )
 
-        tmp_out.replace(out_path)
-        size_gb = out_path.stat().st_size / (1024**3)
-        log(f"[ok] All-in-one ShadowMountPlus .ffpkg ready & verified clean: {out_path} ({size_gb:.2f} GiB)")
-        return out_path
-    finally:
-        if stage_dir.exists():
-            shutil.rmtree(stage_dir, ignore_errors=True)
+            native_fsck = _find_native_fsck_ufs()
+            if native_fsck is not None:
+                n_fsck = subprocess.run(
+                    [native_fsck, "-nf", str(tmp_out)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if n_fsck.returncode != 0:
+                    raise RuntimeError(
+                        f"fsck_ufs integrity check failed (rc={n_fsck.returncode}):\n"
+                        f"{n_fsck.stdout}\n{n_fsck.stderr}"
+                    )
+
+            tmp_out.replace(out_path)
+            size_gb = out_path.stat().st_size / (1024**3)
+            log(f"[ok] All-in-one ShadowMountPlus .ffpkg ready & verified clean: {out_path} ({size_gb:.2f} GiB)")
+            return out_path
+        finally:
+            tmp_out.unlink(missing_ok=True)

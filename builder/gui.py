@@ -367,6 +367,7 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "err_no_ip": "Enter your PS5 Local IP first (or enable Dry Run).",
         "err_no_art": "Select a cover image (or fetch one from URL) first.",
         "err_need_cover_logo": "Both Cover and Logo images are required before building. Select both in tab '2. PS5 Layout & Art'.",
+        "close_while_busy": "[warn] A build or FTP upload is still running; wait for it to finish before closing.",
         "missing_pyqt6": (
             "PyQt6 is not installed. Install it (e.g. `pip install PyQt6`) to launch the GUI, "
             "or use `python3 -m builder.cli --help`."
@@ -469,6 +470,7 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "err_no_ip": "Ingresa primero la IP local de tu PS5 (o activa Simulación).",
         "err_no_art": "Selecciona primero una imagen de portada (o descárgala desde URL).",
         "err_need_cover_logo": "Se requieren tanto la Portada como el Logo antes de compilar. Selecciónalos en '2. Layout y Arte PS5'.",
+        "close_while_busy": "[warn] Todavía hay una compilación o subida FTP en curso; espera a que termine antes de cerrar.",
         "missing_pyqt6": (
             "PyQt6 no está instalado. Instálalo (p. ej. `pip install PyQt6`) para abrir la GUI, "
             "o usa `python3 -m builder.cli --help`."
@@ -537,7 +539,7 @@ def _should_show_modal_by_default(show_connect_modal: bool | None) -> bool:
 
 def _build_qt_classes() -> tuple[type[Any], type[Any]]:
     from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, QThread, QTimer, pyqtSignal  # noqa: PLC0415
-    from PyQt6.QtGui import QColor, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap  # noqa: PLC0415
+    from PyQt6.QtGui import QCloseEvent, QColor, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap  # noqa: PLC0415
     from PyQt6.QtWidgets import (  # noqa: PLC0415
         QCheckBox,
         QComboBox,
@@ -851,6 +853,7 @@ def _build_qt_classes() -> tuple[type[Any], type[Any]]:
             resolved_lang = lang if (lang in UI_STRINGS) else _load_saved_lang("en")
             self._lang = resolved_lang
             self._worker: TaskWorker | None = None
+            self._task_result_pending: bool = False
             self._ps5_connected = False
             self._storage_root = "/data"
             self._nav_buttons: list[QPushButton] = []
@@ -1539,9 +1542,17 @@ def _build_qt_classes() -> tuple[type[Any], type[Any]]:
             self.log_box.appendPlainText(msg)
 
         def _is_busy(self) -> bool:
-            return self._worker is not None and self._worker.isRunning()
+            return self._task_result_pending or (self._worker is not None and self._worker.isRunning())
+
+        def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+            if self._is_busy():
+                event.ignore()
+                self._log(UI_STRINGS[self._lang]["close_while_busy"])
+                return
+            super().closeEvent(event)
 
         def _set_busy(self, busy: bool, label: str = "") -> None:
+            self._task_result_pending = busy
             for b in (
                 self.btn_verify,
                 self.btn_ftp_only,
