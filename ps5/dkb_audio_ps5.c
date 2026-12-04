@@ -313,7 +313,9 @@ static void *dkb_audio_thread_main(void *arg) {
         pthread_mutex_unlock(&s->lock);
 
         if (s->sce_handle >= 0) {
-            (void)sceAudioOutOutput(s->sce_handle, s->grain_s16);
+            if (sceAudioOutOutput(s->sce_handle, s->grain_s16) < 0) {
+                (void)sceKernelUsleep(5333u);
+            }
         } else {
             (void)sceKernelUsleep(5333u);
         }
@@ -364,9 +366,19 @@ DkbAudioOutStream *dkb_audio_open(
                DKB_AUDIO_REPORTED_PERIOD);
     }
 
-    if (pthread_create(&s->thread, NULL, dkb_audio_thread_main, s) == 0) {
-        s->has_thread = 1;
+    if (pthread_create(&s->thread, NULL, dkb_audio_thread_main, s) != 0) {
+        if (rt_log != NULL) {
+            rt_log("ps5-audio: pthread_create failed (closing handle=%d)", (int)s->sce_handle);
+        }
+        if (s->sce_handle >= 0) {
+            (void)sceAudioOutClose(s->sce_handle);
+            s->sce_handle = -1;
+        }
+        (void)pthread_mutex_destroy(&s->lock);
+        free(s);
+        return NULL;
     }
+    s->has_thread = 1;
     return s;
 }
 
