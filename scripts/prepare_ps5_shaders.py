@@ -210,6 +210,76 @@ def _file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+SPIRV_MAGIC = 0x07230203
+
+
+def validate_spirv_module(blob: bytes) -> None:
+    """Validate SPIR-V header, instruction boundaries, entry point, and function balance."""
+    total_len = len(blob)
+    if total_len < 20 or total_len % 4 != 0:
+        raise ValueError(f"Invalid SPIR-V byte length: {total_len}")
+    magic, _version, _gen, _bound, _schema = struct.unpack_from("<5I", blob, 0)
+    if magic != SPIRV_MAGIC:
+        raise ValueError(f"Invalid SPIR-V magic: 0x{magic:08x}")
+
+    offset = 20
+    has_entry_point = False
+    in_function = False
+    while offset < total_len:
+        word, = struct.unpack_from("<I", blob, offset)
+        word_count = word >> 16
+        opcode = word & 0xFFFF
+        if word_count < 1 or offset + word_count * 4 > total_len:
+            raise ValueError(
+                f"Truncated or invalid SPIR-V instruction at byte {offset}: "
+                f"word_count={word_count}, len={total_len}"
+            )
+        if opcode == 15:  # OpEntryPoint
+            has_entry_point = True
+        elif opcode == 54:  # OpFunction
+            if in_function:
+                raise ValueError(f"Nested OpFunction at byte {offset}")
+            in_function = True
+        elif opcode == 56:  # OpFunctionEnd
+            if not in_function:
+                raise ValueError(f"Unmatched OpFunctionEnd at byte {offset}")
+            in_function = False
+        offset += word_count * 4
+
+    if offset != total_len:
+        raise ValueError(f"SPIR-V instruction stream did not end at EOF ({offset} != {total_len})")
+    if not has_entry_point:
+        raise ValueError("SPIR-V module missing OpEntryPoint")
+    if in_function:
+        raise ValueError("SPIR-V module has unclosed OpFunction")
+
+
+def _validate_pack_spvs(pack_path: Path) -> None:
+    """Verify TKSPACK1 structure and run validate_spirv_module() on every .spv entry."""
+    with open(pack_path, "rb") as fh:
+        size = os.fstat(fh.fileno()).st_size
+        head = fh.read(16)
+        if len(head) != 16 or head[:8] != b"TKSPACK1":
+            raise ValueError(f"{pack_path}: invalid TKSPACK1 header")
+        count, _reserved = struct.unpack_from("<II", head, 8)
+        raw_index = fh.read(48 * count)
+        if len(raw_index) != 48 * count:
+            raise ValueError(f"{pack_path}: truncated TKSPACK1 index")
+        for i in range(count):
+            name_bytes, kind, length, offset = struct.unpack_from("<32sIIQ", raw_index, 48 * i)
+            if offset + length > size:
+                raise ValueError(f"{pack_path}: entry {i} out of bounds")
+            if kind == 1:
+                fh.seek(offset)
+                blob = fh.read(length)
+                if len(blob) != length:
+                    raise ValueError(f"{pack_path}: truncated .spv entry {name_bytes.hex()}")
+                try:
+                    validate_spirv_module(blob)
+                except ValueError as exc:
+                    raise ValueError(f"{pack_path} ({name_bytes.hex()}.spv): {exc}") from exc
+
+
 def _resolve_base_id(
     base_xlate_id: str | None = None,
     *,
@@ -383,6 +453,13 @@ def pack_ps5_shader_cache(
         defined_float_minmax=defined_float_minmax,
     )
 
+    for spv_path in sorted(resolved_cache.glob("*.spv")):
+        if spv_path.is_file():
+            try:
+                validate_spirv_module(spv_path.read_bytes())
+            except ValueError as exc:
+                raise ValueError(f"{spv_path}: {exc}") from exc
+
     packed_count, folded_new, skipped_count, pack_size = pack_shader_cache.pack(
         resolved_cache,
         keep=keep,
@@ -392,8 +469,24 @@ def pack_ps5_shader_cache(
     target_dir.mkdir(parents=True, exist_ok=True)
 
     dst_pack = target_dir / pack_shader_cache.PACK
-    if src_pack.is_file() and dst_pack != src_pack:
-        shutil.copy2(src_pack, dst_pack)
+    if src_pack.is_file():
+        _validate_pack_spvs(src_pack)
+        if dst_pack != src_pack:
+            fd, tmp_name = tempfile.mkstemp(
+                dir=target_dir,
+                prefix=f".{dst_pack.name}.",
+                suffix=".tmp",
+            )
+            tmp_path = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "wb") as dst_fh, open(src_pack, "rb") as src_fh:
+                    shutil.copyfileobj(src_fh, dst_fh, length=1 << 20)
+                    dst_fh.flush()
+                    os.fsync(dst_fh.fileno())
+                os.replace(tmp_path, dst_pack)
+            except BaseException:
+                tmp_path.unlink(missing_ok=True)
+                raise
 
     pack_sha = _file_sha256(dst_pack) if dst_pack.is_file() else ""
     return _write_id_and_manifest_files(

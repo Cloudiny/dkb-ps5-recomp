@@ -87,6 +87,13 @@ class _FakePhase3FTP:
         self.commands.append(("sendcmd", cmd))
         return "200 Command okay"
 
+    def rename(self, fromname: str, toname: str) -> str:
+        self.commands.append(("rename", fromname, toname))
+        if fromname not in self.files:
+            raise ftplib.error_perm(f"550 {fromname}: No such file")
+        self.files[toname] = self.files.pop(fromname)
+        return "250 Rename successful"
+
     def storbinary(
         self,
         cmd: str,
@@ -368,17 +375,17 @@ def test_ftp_deploy_confinement_save_protection_incremental_and_param_last(tmp_p
         ftp_factory=lambda: fake,
     )
     for expected_skipped in (
-        "/data/homebrew/PPSA99200/eboot.bin",
         "/data/homebrew/PPSA99200/sce_module/libc.prx",
         "/data/dkb-ps5/romfs-index.bin",
         "/data/dkb-ps5/aoc-0/aoc-index.bin",
-        "/data/dkb-ps5/shader-cache/shader-cache.pack",
         "/data/dkb-ps5/romfs-patches-ps/Font/Font.Nin_Ounce_NVN2.bfarc.zs",
     ):
         assert expected_skipped in res2.skipped, f"Expected large file skipped: {expected_skipped}"
         assert expected_skipped not in res2.uploaded
 
     for expected_always_uploaded in (
+        "/data/homebrew/PPSA99200/eboot.bin",
+        "/data/dkb-ps5/shader-cache/shader-cache.pack",
         "/data/dkb-ps5/shader-cache/dkb_xlate.id",
         "/data/dkb-ps5/dkb.ini",
         "/data/dkb-ps5/romfs-patches-ps/manifest.tsv",

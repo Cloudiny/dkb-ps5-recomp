@@ -672,3 +672,424 @@ def test_v021_hardening_symbols_and_ps5_cross_compile(tmp_path: Path) -> None:
             f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
         )
         assert obj.is_file() and obj.stat().st_size > 0
+
+
+def test_ftp_always_upload_names_and_atomic_part_upload_and_failure_cleanup(tmp_path: Path) -> None:
+    import ftplib
+    import sys
+
+    if str(PROJECT_ROOT) not in sys.path:
+        sys.path.insert(0, str(PROJECT_ROOT))
+    if str(PROJECT_ROOT / "tests") not in sys.path:
+        sys.path.insert(0, str(PROJECT_ROOT / "tests"))
+
+    from builder import ftp_deploy
+    from test_builder_and_phase3 import _FakePhase3FTP
+
+    for name in ("eboot.bin", "pic0.dds", "pic1.dds", "icon0.png", "shader-cache.pack"):
+        assert name in ftp_deploy.ALWAYS_UPLOAD_NAMES
+        remote = (
+            f"/data/dkb-ps5/shader-cache/{name}"
+            if name == "shader-cache.pack"
+            else f"/data/homebrew/PPSA99200/{name}"
+        )
+        assert ftp_deploy.should_skip_by_size(remote, 128 * 1024, 128 * 1024) is False
+
+    # Atomic .part upload in deploy_ffpkg and deploy_full_title (romfs.bin + shader-cache.pack)
+    ffpkg_file = tmp_path / "PPSA99200.ffpkg"
+    ffpkg_file.write_bytes(b"FFPKG_ATOMIC_V021" * 5000)
+
+    fake = _FakePhase3FTP(tolerate_226_delete=True)
+    res_ffpkg = ftp_deploy.deploy_ffpkg(
+        host="10.0.0.10",
+        ffpkg_path=ffpkg_file,
+        storage_root="/mnt/ext1",
+        ftp_factory=lambda: fake,
+    )
+    assert res_ffpkg.uploaded == ["/mnt/ext1/homebrew/PPSA99200.ffpkg"]
+    assert fake.files["/mnt/ext1/homebrew/PPSA99200.ffpkg"] == ffpkg_file.read_bytes()
+    assert not any(p.endswith(".part") for p in fake.files)
+    assert any(
+        cmd[0] == "rename"
+        and cmd[1].startswith("/mnt/ext1/homebrew/PPSA99200.ffpkg.")
+        and cmd[1].endswith(".part")
+        and cmd[2] == "/mnt/ext1/homebrew/PPSA99200.ffpkg"
+        for cmd in fake.commands
+    )
+
+    # Failure during staged upload (SIZE mismatch and rename failure) preserves target and cleans .part
+    class _FailingStagedFTP(_FakePhase3FTP):
+        def __init__(self, mode: str) -> None:
+            super().__init__(tolerate_226_delete=True)
+            self.mode = mode
+
+        def storbinary(self, cmd: str, fp, blocksize: int = 8192) -> str:
+            if self.mode == "size_mismatch" and cmd.endswith(".part"):
+                remote_path = cmd[5:]
+                self.files[remote_path] = fp.read(4)  # truncated on server
+                self.commands.append(("storbinary", cmd, blocksize))
+                return "226 Transfer complete"
+            return super().storbinary(cmd, fp, blocksize=blocksize)
+
+        def rename(self, fromname: str, toname: str) -> str:
+            if self.mode == "rename_error":
+                self.commands.append(("rename", fromname, toname))
+                raise ftplib.error_perm("550 Rename denied")
+            return super().rename(fromname, toname)
+
+    for mode in ("size_mismatch", "rename_error"):
+        err_ftp = _FailingStagedFTP(mode)
+        err_ftp.files["/data/homebrew/PPSA99200.ffpkg"] = b"OLD_WORKING_FFPKG"
+        with pytest.raises((OSError, ftplib.error_perm)):
+            ftp_deploy.deploy_ffpkg(
+                host="10.0.0.10",
+                ffpkg_path=ffpkg_file,
+                storage_root="/data",
+                ftp_factory=lambda f=err_ftp: f,
+            )
+        assert err_ftp.files["/data/homebrew/PPSA99200.ffpkg"] == b"OLD_WORKING_FFPKG"
+        assert not any(p.endswith(".part") for p in err_ftp.files)
+        assert any(cmd[0] == "delete" and str(cmd[1]).endswith(".part") for cmd in err_ftp.commands)
+
+    # deploy_full_title uses staged .part upload for shader-cache.pack & romfs.bin and refreshes equal-size covers/eboot
+    title_dir = tmp_path / "out" / "PPSA99200-vulkan"
+    (title_dir / "sce_module").mkdir(parents=True)
+    (title_dir / "sce_sys").mkdir(parents=True)
+    (title_dir / "game" / "exefs").mkdir(parents=True)
+    (title_dir / "game" / "romfs").mkdir(parents=True)
+    (title_dir / "eboot.bin").write_bytes(b"EBOOT_NEW" * 10000)
+    (title_dir / "sce_module" / "libc.prx").write_bytes(b"LIBC_KEEP" * 10000)
+    (title_dir / "sce_sys" / "param.json").write_text('{"titleId":"PPSA99200"}', encoding="utf-8")
+    (title_dir / "sce_sys" / "icon0.png").write_bytes(b"ICON_NEW_" * 10000)
+    (title_dir / "sce_sys" / "pic0.dds").write_bytes(b"PIC0_NEW_" * 10000)
+    (title_dir / "sce_sys" / "pic1.dds").write_bytes(b"PIC1_NEW_" * 10000)
+    (title_dir / "game" / "exefs" / "main").write_bytes(b"MAIN" * 100)
+    (title_dir / "game" / "romfs" / "romfs.bin").write_bytes(b"ROMFS_NEW" * 10000)
+    shader_dir = tmp_path / "shader-cache"
+    shader_dir.mkdir()
+    (shader_dir / "shader-cache.pack").write_bytes(b"PACK_NEW_" * 10000)
+
+    inc_ftp = _FakePhase3FTP(tolerate_226_delete=True)
+    inc_ftp.files.update(
+        {
+            "/data/homebrew/PPSA99200/eboot.bin": b"EBOOT_OLD" * 10000,
+            "/data/homebrew/PPSA99200/sce_module/libc.prx": b"LIBC_KEEP" * 10000,
+            "/data/homebrew/PPSA99200/sce_sys/icon0.png": b"ICON_OLD_" * 10000,
+            "/data/homebrew/PPSA99200/sce_sys/pic0.dds": b"PIC0_OLD_" * 10000,
+            "/data/homebrew/PPSA99200/sce_sys/pic1.dds": b"PIC1_OLD_" * 10000,
+            "/data/dkb-ps5/shader-cache/shader-cache.pack": b"PACK_OLD_" * 10000,
+            "/data/dkb-ps5/game/romfs/romfs.bin": b"ROMFS_OLD" * 9000,
+        }
+    )
+    res_full = ftp_deploy.deploy_full_title(
+        host="10.0.0.10",
+        title_dir=title_dir,
+        shader_cache_dir=shader_dir,
+        include_prompts=False,
+        ftp_factory=lambda: inc_ftp,
+    )
+    for refreshed in (
+        "/data/homebrew/PPSA99200/eboot.bin",
+        "/data/homebrew/PPSA99200/sce_sys/icon0.png",
+        "/data/homebrew/PPSA99200/sce_sys/pic0.dds",
+        "/data/homebrew/PPSA99200/sce_sys/pic1.dds",
+        "/data/dkb-ps5/shader-cache/shader-cache.pack",
+        "/data/dkb-ps5/game/romfs/romfs.bin",
+    ):
+        assert refreshed in res_full.uploaded
+    assert "/data/homebrew/PPSA99200/sce_module/libc.prx" in res_full.skipped
+    assert inc_ftp.files["/data/homebrew/PPSA99200/sce_sys/pic0.dds"] == b"PIC0_NEW_" * 10000
+    assert inc_ftp.files["/data/dkb-ps5/shader-cache/shader-cache.pack"] == b"PACK_NEW_" * 10000
+    assert inc_ftp.files["/data/dkb-ps5/game/romfs/romfs.bin"] == b"ROMFS_NEW" * 10000
+    assert not any(p.endswith(".part") for p in inc_ftp.files)
+    rename_targets = {cmd[2] for cmd in inc_ftp.commands if cmd[0] == "rename"}
+    assert "/data/dkb-ps5/shader-cache/shader-cache.pack" in rename_targets
+    assert "/data/dkb-ps5/game/romfs/romfs.bin" in rename_targets
+
+
+def test_ffpkg_isolated_tempdir_and_symlink_resolution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import sys
+
+    if str(PROJECT_ROOT) not in sys.path:
+        sys.path.insert(0, str(PROJECT_ROOT))
+    from builder import ffpkg
+
+    title_dir = tmp_path / "out" / "PPSA99200-vulkan"
+    (title_dir / "sce_module").mkdir(parents=True)
+    (title_dir / "sce_sys").mkdir(parents=True)
+    (title_dir / "eboot.bin").write_bytes(b"EBOOT")
+    (title_dir / "sce_module" / "libc.prx").write_bytes(b"LIBC")
+    (title_dir / "sce_sys" / "param.json").write_text('{"titleId":"PPSA99200"}', encoding="utf-8")
+
+    game_dir = tmp_path / "game"
+    (game_dir / "exefs").mkdir(parents=True)
+    (game_dir / "romfs").mkdir(parents=True)
+    real_main = tmp_path / "real_main_target"
+    real_main.write_bytes(b"RESOLVED_MAIN_BYTES")
+    try:
+        (game_dir / "exefs" / "main").symlink_to(real_main)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlink creation unavailable: {exc}")
+    for name in ("sdk", "rtld", "main.npdm"):
+        (game_dir / "exefs" / name).write_bytes(b"OK")
+    (game_dir / "romfs" / "romfs.bin").write_bytes(b"ROMFS")
+
+    out_ffpkg = tmp_path / "out" / "PPSA99200.ffpkg"
+    # Pre-existing fixed-name folder must remain untouched because TemporaryDirectory uses a unique prefix
+    legacy_fixed = out_ffpkg.parent / f".{out_ffpkg.stem}_ffpkg_stage"
+    legacy_fixed.mkdir(parents=True)
+    (legacy_fixed / "marker.txt").write_text("keep", encoding="utf-8")
+
+    fake_dll = tmp_path / "UFS2Tool.dll"
+    fake_dll.write_bytes(b"MZ")
+    seen_stage_dirs: list[Path] = []
+    staged_main_info: dict[str, object] = {}
+
+    def _fake_run(cmd: list[str], **kwargs):
+        if "newfs" in cmd:
+            stage_dir = Path(cmd[cmd.index("-D") + 1])
+            seen_stage_dirs.append(stage_dir)
+            staged_main = stage_dir / "game" / "exefs" / "main"
+            staged_main_info["is_symlink"] = staged_main.is_symlink()
+            staged_main_info["bytes"] = staged_main.read_bytes()
+            Path(cmd[-1]).write_bytes(b"UFS2_IMG")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if "fsck_ufs" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="** clean is clean\n", stderr="")
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    monkeypatch.setattr(ffpkg.shutil, "which", lambda name: "/usr/bin/dotnet" if name == "dotnet" else None)
+    monkeypatch.setattr(ffpkg.subprocess, "run", _fake_run)
+
+    res = ffpkg.build_ffpkg(title_dir, game_dir=game_dir, out_ffpkg=out_ffpkg, ufs2tool_dll=fake_dll)
+    assert res == out_ffpkg
+    assert len(seen_stage_dirs) == 1
+    stage_dir = seen_stage_dirs[0]
+    assert stage_dir != legacy_fixed
+    assert stage_dir.name.startswith(f".{out_ffpkg.stem}_ffpkg_stage_")
+    assert not stage_dir.exists()
+    assert (legacy_fixed / "marker.txt").read_text(encoding="utf-8") == "keep"
+    assert staged_main_info["is_symlink"] is False
+    assert staged_main_info["bytes"] == b"RESOLVED_MAIN_BYTES"
+
+    # Broken symlink must be rejected cleanly
+    broken = tmp_path / "broken_link"
+    broken.symlink_to(tmp_path / "does_not_exist")
+    with pytest.raises(FileNotFoundError):
+        ffpkg._link_or_copy(broken, tmp_path / "dst")
+
+
+def test_game_source_extract_stamp_empty_exefs_and_external_symlink_rejection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import zipfile
+
+    if str(PROJECT_ROOT) not in sys.path:
+        sys.path.insert(0, str(PROJECT_ROOT))
+    from builder import game_source
+
+    src = tmp_path / "src_dump"
+    (src / "exefs").mkdir(parents=True)
+    (src / "romfs").mkdir(parents=True)
+    for name in game_source.EXEFS_REQUIRED:
+        (src / "exefs" / name).write_bytes(b"BIN_" + name.encode("ascii"))
+    (src / "romfs" / "data.bin").write_bytes(b"ROMFS_PAYLOAD")
+
+    zip_path = tmp_path / "dkb.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        for p in src.rglob("*"):
+            if p.is_file():
+                zf.write(p, arcname=str(Path("DKB") / p.relative_to(src)))
+
+    work = tmp_path / "work"
+    resolved = game_source.resolve_game_source(zip_path, work_dir=work)
+    stamp_path = work / "extracted-dkb" / ".extract_stamp.json"
+    assert stamp_path.is_file()
+    stamp = json.loads(stamp_path.read_text(encoding="utf-8"))
+    assert stamp["dump"] == "DKB"
+    assert stamp["inventory"]["DKB/romfs/data.bin"] == len(b"ROMFS_PAYLOAD")
+
+    # Intact cache reuses without re-extracting
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            game_source,
+            "_safe_extract_zip",
+            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("unexpected re-extract")),
+        )
+        assert game_source.resolve_game_source(zip_path, work_dir=work) == resolved
+
+    # Tampered cached file invalidates stamp and triggers repair
+    (resolved / "romfs" / "data.bin").write_bytes(b"BAD")
+    repaired = game_source.resolve_game_source(zip_path, work_dir=work)
+    assert (repaired / "romfs" / "data.bin").read_bytes() == b"ROMFS_PAYLOAD"
+
+    # Empty exefs/main rejected in locate_extracted_dump and resolve_game_source
+    empty_dump = tmp_path / "empty_main_dump"
+    (empty_dump / "exefs").mkdir(parents=True)
+    (empty_dump / "romfs").mkdir(parents=True)
+    for name in game_source.EXEFS_REQUIRED:
+        (empty_dump / "exefs" / name).write_bytes(b"" if name == "main" else b"NONEMPTY")
+    assert game_source.locate_extracted_dump(empty_dump) is None
+    with pytest.raises(ValueError, match="No valid exefs"):
+        game_source.resolve_game_source(empty_dump, work_dir=work)
+
+    # External symlink in extracted dump is rejected
+    outside = tmp_path / "outside_secret"
+    outside.write_bytes(b"SECRET")
+    tar_path = tmp_path / "symlink_test.tar"
+    tar_path.write_bytes(b"PLACEHOLDER")
+
+    def _fake_extract_with_external_symlink(_archive: Path, dest: Path) -> None:
+        (dest / "exefs").mkdir(parents=True, exist_ok=True)
+        for name in game_source.EXEFS_REQUIRED:
+            if name == "main":
+                (dest / "exefs" / name).symlink_to(outside)
+            else:
+                (dest / "exefs" / name).write_bytes(b"OK")
+
+    try:
+        (tmp_path / "probe_symlink").symlink_to(outside)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlink creation unavailable: {exc}")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(game_source, "_safe_extract_tar", _fake_extract_with_external_symlink)
+        with pytest.raises(ValueError, match="outside"):
+            game_source.resolve_game_source(tar_path, work_dir=work)
+    assert not (work / "extracted-symlink_test" / ".extract_stamp.json").exists()
+
+
+def test_prepare_ps5_shaders_validate_spirv_and_atomic_pack_publish(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import struct
+    import sys
+
+    scripts_dir = PROJECT_ROOT / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import prepare_ps5_shaders as pps
+
+    header = struct.pack("<5I", 0x07230203, 0x00010000, 0, 4, 0)
+    op_entry = struct.pack("<4I", (4 << 16) | 15, 0, 1, 0x006E696D)
+    op_func = struct.pack("<5I", (5 << 16) | 54, 2, 1, 0, 3)
+    op_func_end = struct.pack("<I", (1 << 16) | 56)
+
+    valid_spv = header + op_entry + op_func + op_func_end
+    pps.validate_spirv_module(valid_spv)
+
+    # Bad magic
+    bad_magic = struct.pack("<5I", 0xDEADBEEF, 0x00010000, 0, 4, 0) + op_entry + op_func + op_func_end
+    with pytest.raises(ValueError, match="magic"):
+        pps.validate_spirv_module(bad_magic)
+
+    # Truncated instruction / misaligned
+    with pytest.raises(ValueError):
+        pps.validate_spirv_module(valid_spv[:-4])
+    with pytest.raises(ValueError):
+        pps.validate_spirv_module(valid_spv[:-1])
+    with pytest.raises(ValueError):
+        pps.validate_spirv_module(header + struct.pack("<I", 0))
+
+    # Unclosed OpFunction
+    unclosed = header + op_entry + op_func
+    with pytest.raises(ValueError, match="unclosed OpFunction"):
+        pps.validate_spirv_module(unclosed)
+
+    # Missing OpEntryPoint
+    no_entry = header + op_func + op_func_end
+    with pytest.raises(ValueError, match="OpEntryPoint"):
+        pps.validate_spirv_module(no_entry)
+
+    # Atomic publish + rejection of corrupt .spv without overwriting existing shader-cache.pack
+    cache_dir = tmp_path / "cache"
+    target_dir = tmp_path / "target"
+    cache_dir.mkdir()
+    target_dir.mkdir()
+    existing_pack = target_dir / "shader-cache.pack"
+    existing_pack.write_bytes(b"KNOWN_GOOD_PACK")
+
+    key_hex = "a" * 64
+    (cache_dir / f"{key_hex}.spv").write_bytes(unclosed)
+    (cache_dir / f"{key_hex}.res.json").write_bytes(b'{"stage":"vs"}')
+
+    caps = pps.load_ps5_caps(pps.DEFAULT_CAPS_PATH)
+    with pytest.raises(ValueError, match="unclosed OpFunction"):
+        pps.pack_ps5_shader_cache(
+            cache_dir,
+            out_dir=target_dir,
+            caps=caps,
+            base_xlate_id="b" * 64,
+        )
+    assert existing_pack.read_bytes() == b"KNOWN_GOOD_PACK"
+    assert not list(target_dir.glob("*.tmp"))
+
+    # Replace with valid SPIR-V -> validates and atomically replaces shader-cache.pack
+    (cache_dir / f"{key_hex}.spv").write_bytes(valid_spv)
+    manifest = pps.pack_ps5_shader_cache(
+        cache_dir,
+        out_dir=target_dir,
+        caps=caps,
+        base_xlate_id="b" * 64,
+    )
+    assert existing_pack.read_bytes()[:8] == b"TKSPACK1"
+    assert manifest["packed_count"] >= 1
+    assert not list(target_dir.glob("*.tmp"))
+
+
+def test_gui_close_event_guard_offscreen() -> None:
+    import os
+    import sys
+
+    pyqt6 = pytest.importorskip("PyQt6.QtWidgets")
+    from PyQt6.QtGui import QCloseEvent
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    if str(PROJECT_ROOT) not in sys.path:
+        sys.path.insert(0, str(PROJECT_ROOT))
+    from builder import gui as gui_mod
+
+    app = pyqt6.QApplication.instance() or pyqt6.QApplication([])
+    win = gui_mod.PS5DkbBuilderWindow(lang="en", show_connect_modal=False)
+    assert win._task_result_pending is False
+
+    # 1. While _task_result_pending is True, closeEvent must be ignored
+    win._set_busy(True, label="Building...")
+    assert win._task_result_pending is True
+    ev_pending = QCloseEvent()
+    win.closeEvent(ev_pending)
+    assert not ev_pending.isAccepted()
+    assert win.close() is False
+
+    # 2. While a QThread worker reports isRunning() == True, closeEvent must be ignored
+    win._set_busy(False)
+    assert win._task_result_pending is False
+
+    class _FakeRunningWorker:
+        def isRunning(self) -> bool:
+            return True
+
+    win._worker = _FakeRunningWorker()  # type: ignore[assignment]
+    ev_running = QCloseEvent()
+    win.closeEvent(ev_running)
+    assert not ev_running.isAccepted()
+    assert win.close() is False
+
+    # 3. When idle (no pending result and worker not running), closeEvent is accepted
+    class _FakeIdleWorker:
+        def isRunning(self) -> bool:
+            return False
+
+    win._worker = _FakeIdleWorker()  # type: ignore[assignment]
+    ev_idle = QCloseEvent()
+    win.closeEvent(ev_idle)
+    assert ev_idle.isAccepted()
+    assert win.close() is True
+    app.processEvents()
