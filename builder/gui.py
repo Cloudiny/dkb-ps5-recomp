@@ -266,7 +266,23 @@ QPlainTextEdit#TreeBox {
     font-size: 11.5px;
     padding: 10px;
 }
-QScrollArea { border: none; background: transparent; }
+QScrollArea, QScrollArea > QWidget > QWidget, QWidget#PageBody {
+    border: none;
+    background-color: #0d0b14;
+}
+QScrollBar:vertical {
+    background: #0d0b14;
+    width: 10px;
+    margin: 2px;
+    border-radius: 5px;
+}
+QScrollBar::handle:vertical {
+    background: #3c3154;
+    min-height: 28px;
+    border-radius: 5px;
+}
+QScrollBar::handle:vertical:hover { background: #ffd43b; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
 """
 
 DKB_STYLESHEET = THEME_QSS
@@ -278,11 +294,11 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "brand_title": "DKB PS5",
         "brand_sub": f"{TITLE_ID} · v{__version__}",
         "nav_1_title": "1. Build & Shaders",
-        "nav_1_sub": "Decrypted dump & offline shaders",
+        "nav_1_sub": "Decrypted dump & shaders",
         "nav_2_title": "2. PS5 Layout & Art",
-        "nav_2_sub": "Folder tree & cover / logo art",
+        "nav_2_sub": "Folder tree, cover & logo",
         "nav_3_title": "3. Deploy to PS5",
-        "nav_3_sub": "Storage picker & save-safe FTP",
+        "nav_3_sub": "Storage & save-safe FTP",
         "status_ready": "Ready to build",
         "btn_connect_sidebar": "Connect to PS5",
         "btn_connected_sidebar": "Connected",
@@ -1046,8 +1062,11 @@ def _build_qt_classes() -> tuple[type[Any], type[Any]]:
             root_lay.addWidget(right, 1)
 
         def _wrap_scroll(self, inner: QWidget) -> QScrollArea:
+            inner.setObjectName("PageBody")
             sa = QScrollArea()
             sa.setWidgetResizable(True)
+            sa.setFrameShape(QFrame.Shape.NoFrame)
+            sa.viewport().setStyleSheet("background-color: #0d0b14;")
             sa.setWidget(inner)
             return sa
 
@@ -1394,7 +1413,7 @@ def _build_qt_classes() -> tuple[type[Any], type[Any]]:
                 f"{t['nav_3_title']}\n{t['nav_3_sub']}",
             )
             for btn, txt in zip(self._nav_buttons, nav_texts, strict=True):
-                btn.setText(txt)
+                btn.setText(txt.replace("&", "&&"))
 
             if self._ps5_connected:
                 ip = self.ip_edit.text().strip()
