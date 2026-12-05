@@ -629,7 +629,7 @@ const char rt_default_profile[] = "/data/dkb-ps5/profile";
 const int rt_game_version = 0;
 const char rt_game_target[] = "dkb100";
 const char rt_game_display[] = "1.0.0";
-const char rt_port_version[] = "0.2.1-ps5";
+const char rt_port_version[] = "0.3.0-ps5";
 """
     write_if_changed(modules_c, modules_text)
 

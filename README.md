@@ -5,7 +5,7 @@
 [![1080p: 54.4-57.9 FPS](https://img.shields.io/badge/1080p%203D-54.4--57.9%20FPS-22c55e.svg)](docs/ARCHITECTURE.en.md)
 [![1440p: 50.5-56.0 FPS](https://img.shields.io/badge/1440p%203D-50.5--56.0%20FPS-f59e0b.svg)](docs/ARCHITECTURE.en.md)
 
-> Native PlayStation 5 (Fat/Slim) port (`v0.2.1`) of the static *Donkey Kong Bananza* recompilation built on [`dkb-pc-recomp`](https://github.com/Lucas-blip-png/dkb-pc-recomp) (`v0.5.2`, `bananza` branch, commit `06a12b7`). Verified on real PS5 hardware at **1080p (`54.4–57.9 FPS`)** and **1440p (`50.5–56.0 FPS`)** with `0` offline shader misses, per-user PS5 save isolation, and single-file **ShadowMountPlus `.ffpkg` (UFS2)** packaging.
+> Native PlayStation 5 (Fat/Slim) port (`v0.3.0`) of the static *Donkey Kong Bananza* recompilation built on [`dkb-pc-recomp`](https://github.com/Lucas-blip-png/dkb-pc-recomp) (`v0.5.2`, `bananza` branch, commit `06a12b7`). Verified on real PS5 hardware at **1080p (`54.4–57.9 FPS`)** and **1440p (`50.5–56.0 FPS`)** with `0` offline shader misses, per-user PS5 save isolation, and single-file **ShadowMountPlus `.ffpkg` (UFS2)** packaging.
 
 ---
 
@@ -13,7 +13,7 @@
 
 | Field | Value |
 |---|---|
-| **Title ID** | `PPSA99200` (`v0.2.1`) |
+| **Title ID** | `PPSA99200` (`v0.3.0`) |
 | **Target ABI / Toolchain** | `x86_64-sie-ps5` (`clang 23.1.5`, `-march=znver2`, `ld.lld`, `third_party/ps5-sdk/`) |
 | **Memory Profile (`attribute3`)** | `attribute3 = 0x140040` — `12,016 MiB` DMEM + `720 MiB` FMEM (`has_swap = 0`, `DKB_PS5_MEM_FLOOR_MB = 220`, `DKB_SHADOW=0` zero-copy UMA) |
 | **Graphics Stack** | Mesa RADV `NAVI21` static (`libvulkan_radeon.ps5.a`), Vulkan 1.4, AMD FSR 3.1 (`1280x720→1920x1080` & `1707x960→2560x1440`, optional 2x FrameGen) |
@@ -53,15 +53,75 @@ git clone https://github.com/Cloudiny/dkb-ps5-recomp.git && cd dkb-ps5-recomp
 ./scripts/build_reproducible_appimage.sh --bundle-sdk
 ```
 
-- **Portable (`--bundle-sdk`) vs. Lightweight AppImage:** Without `--bundle-sdk`, `PS5DkbBuilder` locates `third_party/ps5-sdk/` in the cloned repository directory alongside `out/`. Passing **`--bundle-sdk`** embeds the entire PS5 SDK inside the `.AppImage` so the binary works standalone anywhere, even after deleting the source checkout.
-- **PS5 SDK (`third_party/ps5-sdk/`):** [`scripts/setup_ps5_sdk.py`](scripts/setup_ps5_sdk.py) automatically downloads and SHA-256 verifies `ps5-kit-v1.tar.zst` from the [`ps5-kit-v1` release](https://github.com/Cloudiny/dkb-ps5-recomp/releases/tag/ps5-kit-v1) (overridable via `--url` or `DKB_PS5_SDK_URL`). The kit is assembled exclusively from official upstream open-source projects: [`ps5-payload-dev/sdk`](https://github.com/ps5-payload-dev/sdk), [`ps5-payload-dev/pacbrew-repo`](https://github.com/ps5-payload-dev/pacbrew-repo), [`mihawk-99/PS5_PayloadSDK`](https://github.com/mihawk-99/PS5_PayloadSDK), [`mihawk-99/PS5_Vulkan`](https://github.com/mihawk-99/PS5_Vulkan), [`mihawk-99/PS5_Mesa`](https://github.com/mihawk-99/PS5_Mesa), LLVM/Clang, FFmpeg, dav1d, libopus, and Zstandard.
+- **Portable (`--bundle-sdk`) vs. Lightweight AppImage:** Without `--bundle-sdk`, `PS5DkbBuilder` locates `third_party/ps5-sdk/` in the cloned repository directory alongside `out/`. Passing **`--bundle-sdk`** embeds the entire PS5 SDK inside the `.AppImage` so the binary works standalone anywhere, even after deleting the source checkout (`[Bundled]` in the Builder UI).
+- **Prebuilt Releases (`v0.3.0`):** Download either `PS5DkbBuilder-v0.3.0-linux-x64.AppImage` (Linux x64) or `PS5DkbBuilder-v0.3.0-windows-x64.zip` (Windows 10/11 x64 portable GUI) from the [Releases](https://github.com/Cloudiny/dkb-ps5-recomp/releases) page.
 
-### Linux Host Prerequisites (Arch / Ubuntu)
+---
+
+## Install & Configure the PS5 Homebrew SDK (`ps5-kit`)
+
+To compile native PS5 `eboot.bin` binaries (`x86_64-sie-ps5`), download the pre-assembled open-source **`ps5-kit-v1`** archive directly from this repository's own [`ps5-kit-v1` release](https://github.com/Cloudiny/dkb-ps5-recomp/releases/tag/ps5-kit-v1). **No proprietary Sony SDK is required or supported.**
+
+The `ps5-kit-v1` toolchain is built exclusively from open-source community projects: [`ps5-payload-dev/sdk`](https://github.com/ps5-payload-dev/sdk), [`ps5-payload-dev/pacbrew-repo`](https://github.com/ps5-payload-dev/pacbrew-repo), [`mihawk-99/PS5_PayloadSDK`](https://github.com/mihawk-99/PS5_PayloadSDK), [`mihawk-99/PS5_Vulkan`](https://github.com/mihawk-99/PS5_Vulkan), [`mihawk-99/PS5_Mesa`](https://github.com/mihawk-99/PS5_Mesa), LLVM/Clang, FFmpeg, dav1d, libopus, and Zstandard.
+
+### 1. Download, Verify SHA-256 & Extract
+
+```bash
+mkdir -p ~/ps5-kit
+curl -L -o ps5-kit-v1.tar.zst \
+  https://github.com/Cloudiny/dkb-ps5-recomp/releases/download/ps5-kit-v1/ps5-kit-v1.tar.zst
+curl -L -o ps5-kit-v1.tar.zst.sha256 \
+  https://github.com/Cloudiny/dkb-ps5-recomp/releases/download/ps5-kit-v1/ps5-kit-v1.tar.zst.sha256
+
+sha256sum -c ps5-kit-v1.tar.zst.sha256
+# Expected SHA-256: 57f1c2a98b915eae28435387452bb91979a6b14847ffc9cc42a94903a4596081
+
+# Extract WITHOUT --strip-components=1 (kit/ and tools/ sit directly at the archive root)
+tar --zstd -xf ps5-kit-v1.tar.zst -C ~/ps5-kit
+ls ~/ps5-kit
+```
+
+Verify `ls ~/ps5-kit` shows `kit/` and `tools/`, matching this expected folder tree:
+
+```text
+~/ps5-kit/
+├── kit/
+│   ├── kit.json
+│   ├── lib/
+│   │   └── libvulkan_radeon.ps5.a
+│   └── sdk/target/lib/
+│       └── libps5platform.a
+└── tools/
+    └── bin/
+        ├── clang
+        ├── ld.lld
+        ├── llvm-nm
+        └── ps5-native-tool
+```
+
+> [!IMPORTANT]
+> Do **not** pass `--strip-components=1` when extracting `ps5-kit-v1.tar.zst`. Stripping a path component removes `kit/` and `tools/` and breaks SDK detection.
+
+### 2. Point `PS5DkbBuilder` / CLI to `~/ps5-kit` (3 Supported Paths)
+
+1. **Desktop Builder GUI (`PS5DkbBuilder`):** On Page 1 (`1. Build & Shaders`), click **Browse...** next to **PS5 Homebrew SDK (`ps5-kit`)** and choose `~/ps5-kit` (`~/ps5-kit` is also auto-detected on startup; AppImage `--bundle-sdk` and offline Windows bundles show `[Bundled]`).
+2. **Environment Variable:**
+   ```bash
+   export DKB_PS5_SDK_SRC=~/ps5-kit
+   ```
+3. **Git Checkout (`third_party/ps5-sdk`):**
+   ```bash
+   python3 scripts/setup_ps5_sdk.py --sdk-src ~/ps5-kit
+   # Or download + verify + stage automatically into third_party/ps5-sdk/:
+   python3 scripts/setup_ps5_sdk.py --download
+   ```
+
+### 3. Linux Host Prerequisites (Arch / Ubuntu / Fedora)
 
 [`scripts/build_reproducible_appimage.sh`](scripts/build_reproducible_appimage.sh) automatically creates `.venv` (for `PyQt6`, `Pillow`, `pytest`, `zstandard`, `lz4`, `numpy`, `capstone`, `cryptography`) and fetches `appimagetool` if missing. Python **3.11+** is supported.
 
 - **Recommended resources (host / VM):** at least **10 GB RAM** (use `--jobs 6` on 10–12 GB machines).
-- **Arch Linux / EndeavourOS / SteamOS:**
+- **Arch Linux / CachyOS / EndeavourOS / SteamOS:**
   ```bash
   sudo pacman -S --needed base-devel git clang lld file python python-pip ninja zstd opus tar squashfs-tools curl vulkan-headers dotnet-sdk
   ```
@@ -77,6 +137,20 @@ git clone https://github.com/Cloudiny/dkb-ps5-recomp.git && cd dkb-ps5-recomp
   # sudo cp -r /tmp/vk-hdrs/include/vulkan /tmp/vk-hdrs/include/vk_video /usr/local/include/
   ```
   *(Note: `prepare_ps5_shaders.py` automatically prefers `clang-21`/`clang-20`/`clang-19` over Ubuntu 24.04's default `clang-18` and provides its own `SDL3/SDL_clipboard.h` stub, so building SDL3 from source is not required.)*
+- **Fedora:**
+  ```bash
+  sudo dnf install -y @development-tools git clang lld file python3 python3-pip ninja-build zstd libzstd-devel opus-devel tar squashfs-tools curl vulkan-headers dotnet-sdk-10.0
+  ```
+
+### 4. First-Run **Verify Kit** Checklist
+
+Click **Verify Kit** in the bottom action bar (or run `python3 -m builder.cli --check --lang en`) and confirm:
+- `[READY]` **PS5 SDK** (`kit/kit.json`, `clang`, `ld.lld`, `ps5-native-tool`)
+- `[READY]` **Isolated PS5 headers** (`build/ps5-headers`)
+- `[READY]` **Upstream `dkb-pc-recomp`** (`third_party/dkb-pc-recomp`)
+- `[READY]` **Locked Vulkan caps** (`docs/ps5_vk_caps.json`)
+- `[AVAILABLE]` **.NET SDK** & **PyQt6**
+- Built artifacts (`libdkbrt_ps5.a`, `dkb_xlate`, `eboot.bin`) switch from `[NOT BUILT]` to `[BUILT]` after your first build.
 
 ---
 
@@ -101,17 +175,24 @@ git clone https://github.com/Cloudiny/dkb-ps5-recomp.git && cd dkb-ps5-recomp
 
 ---
 
-## `PS5DkbBuilder` v0.2.1 — 3-Page GUI & CLI Quickstart
+## `PS5DkbBuilder` v0.3.0 — 3-Page GUI & CLI Quickstart
 
 ### Universal 3-Page Desktop GUI (`--gui`)
 
-The `PS5DkbBuilder` desktop GUI follows the clean **3-Page PS5 Builder architecture** (with an Obsidian & Banana-Gold Crystal theme, bilingual **EN / ES** toggle, persistent bottom log console, progress bar, and strict UI locking during active tasks):
+The `PS5DkbBuilder` desktop GUI follows the clean **3-Page PS5 Builder architecture** (with an Obsidian & Banana-Gold Crystal theme, bilingual **EN / ES** toggle, persistent bottom log console, overall + live current-operation detail progress bars, thread-safe **Cancel** button, and strict UI locking during active tasks):
 
 - **Startup `PS5ConnectDialog`:** Prompts on launch to connect to your PS5 over `ftpsrv` (`Connect Now`) and auto-detects mounted PS5 storage drives (`/data`, `/mnt/ext1`, `/mnt/ext0`, `/mnt/usb0`), or lets you work offline (`Continue Offline`). Pass `--no-modal` (or set `DKB_GUI_NO_MODAL=1`) to skip the startup dialog.
 - **Decrypted-Only GUI Policy:** The GUI accepts **only decrypted game inputs** (an extracted `exefs/` + `romfs/` folder or unencrypted `.nup` / `.nx` / archive) and intentionally provides **no `prod.keys` field** and **rejects encrypted `.xci`/`.nsp` files**. (CLI `--keys` remains available separately for `builder.cli` users.)
-- **Page 1 — `1. Build & Shaders`:** Select your decrypted game source and output folder, configure resolution (`1920x1080` or `2560x1440`), refresh rate (`60 Hz` / `120 Hz`), optional **AMD FSR 3.1 2x Frame Generation**, DualSense button prompts + layout (`western` / `nintendo`), offline `shader-cache.pack`, and **All-in-One UFS2 `.ffpkg` for ShadowMountPlus** (enabled by default).
+- **Page 1 — `1. Build & Shaders`:** Select your decrypted game source, **PS5 Homebrew SDK (`ps5-kit`)** folder, and output folder; configure resolution (`1920x1080` or `2560x1440`), refresh rate (`60 Hz` / `120 Hz`), optional **AMD FSR 3.1 2x Frame Generation**, DualSense button prompts + layout (`western` / `nintendo`), offline `shader-cache.pack`, and **All-in-One UFS2 `.ffpkg` for ShadowMountPlus** (enabled by default).
 - **Page 2 — `2. PS5 Layout & Art`:** Supply your own local **Cover** and **Logo** images (or fetch a cover from URL) — automatically cropped and encoded to exact PS5 specs (`512x512` `icon0.png` + `4K DX10 BC7` `pic0.dds` / `pic1.dds`, with zero manual sliders and zero bundled artwork). Both Cover and Logo are required before starting a GUI build. Includes a live monospace **Exact PS5 Folder Structure** preview synced to `.ffpkg` vs. loose-folder mode.
 - **Page 3 — `3. Deploy to PS5`:** Configure PS5 IP, FTP port (`2121`), detected PS5 storage target, Dry Run, and Force Re-upload. Uploads either `<storage>/homebrew/PPSA99200.ffpkg` (via `deploy_ffpkg()`) or the loose bundle (via `deploy_full_title()`) while strictly protecting `saves/user_<uid>/`.
+
+### Windows 10/11 Portable Builder (`PS5DkbBuilder-v0.3.0-windows-x64.zip`)
+
+1. Download `PS5DkbBuilder-v0.3.0-windows-x64.zip` (and verify its `.sha256` sidecar), extract the entire archive into one local folder, and run `PS5DkbBuilder.exe`.
+2. Ensure **WSL2** is enabled on Windows 10/11 (`wsl --install` if not yet enabled). On first build/verify, `PS5DkbBuilder` automatically provisions its own private isolated WSL2 Linux environment (`PS5DkbBuilder-v2` under `%LOCALAPPDATA%\PS5DkbBuilder\wsl`) without touching any personal Ubuntu, Docker, or Podman distributions.
+3. Verify Kit, Build, `.ffpkg` UFS2 packing, and 4K BC7 artwork generation execute cleanly inside the private WSL2 worker (with live current-operation progress and thread-safe cancellation), while FTP deployment runs natively on Windows via Python `ftplib`.
+4. To package either the standard portable ZIP or a 100% offline Windows ZIP (with bundled WSL2 rootfs + `ps5-kit-v1`), see [`docs/windows-offline-release.md`](docs/windows-offline-release.md).
 
 ### Packaging Modes: All-in-One `.ffpkg` (Recommended) vs. Loose-Folder Install
 
@@ -130,10 +211,10 @@ The `PS5DkbBuilder` desktop GUI follows the clean **3-Page PS5 Builder architect
    ```
 2. **Build & run the AppImage:**
    ```bash
-   ./out/PS5DkbBuilder-v0.2.1-linux-x64.AppImage --gui --lang en
-   ./out/PS5DkbBuilder-v0.2.1-linux-x64.AppImage --check --lang en
-   ./out/PS5DkbBuilder-v0.2.1-linux-x64.AppImage --build --ffpkg --game-dir /path/to/decrypted_dump --res 1920x1080 --hz 60 --cover-image /path/to/cover.jpg --logo-image /path/to/logo.png
-   ./out/PS5DkbBuilder-v0.2.1-linux-x64.AppImage --ffpkg --deploy-ftp <PS5_IP> --port 2121 --storage /mnt/ext1 --dry-run
+   ./out/PS5DkbBuilder-v0.3.0-linux-x64.AppImage --gui --lang en
+   ./out/PS5DkbBuilder-v0.3.0-linux-x64.AppImage --check --lang en
+   ./out/PS5DkbBuilder-v0.3.0-linux-x64.AppImage --build --ffpkg --game-dir /path/to/decrypted_dump --res 1920x1080 --hz 60 --cover-image /path/to/cover.jpg --logo-image /path/to/logo.png
+   ./out/PS5DkbBuilder-v0.3.0-linux-x64.AppImage --ffpkg --deploy-ftp <PS5_IP> --port 2121 --storage /mnt/ext1 --dry-run
    ```
 3. **Direct Python CLI & GUI:**
    ```bash

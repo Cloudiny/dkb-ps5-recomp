@@ -179,7 +179,7 @@ def cmd_arg(s: str) -> str:
 
 def port_version() -> str:
     ver_file = PROJECT_ROOT / "VERSION"
-    ver = ver_file.read_text(encoding="utf-8").strip() if ver_file.is_file() else "0.2.1-ps5"
+    ver = ver_file.read_text(encoding="utf-8").strip() if ver_file.is_file() else "0.3.0-ps5"
     if "+" not in ver and (PROJECT_ROOT / ".git").exists():
         res = subprocess.run(
             ["git", "-C", str(PROJECT_ROOT), "rev-parse", "--short=7", "HEAD"],
