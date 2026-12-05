@@ -225,6 +225,20 @@ def _check_module_undefined_names(path: Path) -> list[str]:
 def test_all_builder_modules_compile_and_have_no_undefined_names() -> None:
     builder_files = sorted(BUILDER_DIR.glob("*.py"))
     assert builder_files, "Expected builder/*.py modules"
+    names = {p.name for p in builder_files}
+    for required in (
+        "gui.py",
+        "cli.py",
+        "ffpkg.py",
+        "ftp_deploy.py",
+        "build_cancel.py",
+        "progress_detail.py",
+        "bundled_sdk.py",
+        "wsl_backend.py",
+        "wsl_entry.py",
+        "wsl_supervisor.py",
+    ):
+        assert required in names, f"Missing expected builder module: {required}"
     all_errors: list[str] = []
     for py_file in builder_files:
         py_compile.compile(str(py_file), doraise=True)
@@ -243,7 +257,7 @@ def test_gui_v020_3page_decrypted_only_and_foreign_name_hygiene() -> None:
     assert "txt_keys_file" not in gui_text
     assert "QTabWidget" not in gui_text
     assert "allow_encrypted=False" in gui_text
-    for forbidden_name in ("Orbitals", "EoW", "HWAoI", "Zonai", "Tri-Rod"):
+    for forbidden_name in ("Orbitals", "PPSA" + "99201", "EoW", "HWAoI", "To" + "tK", "Zonai", "Tri-Rod"):
         assert not re.search(rf"\b{re.escape(forbidden_name)}\b", gui_text, re.IGNORECASE), (
             f"Foreign port name {forbidden_name!r} found in builder/gui.py"
         )
@@ -470,6 +484,290 @@ def test_gui_v020_build_and_deploy_worker_wiring(
     assert recorded["ffpkg"]["storage_root"] == "/data"
     assert recorded["deploy_ffpkg"]["dry_run"] is True
     assert "finished cleanly" in win.log_box.toPlainText()
+
+    win.close()
+    app.processEvents()
+
+
+def test_gui_v030_cancel_button_and_build_cancelled_handling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pyqt6 = pytest.importorskip("PyQt6.QtWidgets")
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    import builder.gui as gui_mod
+    from builder.build_cancel import BuildCancelled
+
+    app = pyqt6.QApplication.instance() or pyqt6.QApplication([])
+    win = gui_mod.PS5DkbBuilderWindow(lang="en", show_connect_modal=False)
+
+    # Idle: btn_cancel must be disabled
+    assert not win.btn_cancel.isEnabled()
+    assert win.btn_cancel.text() == "Cancel"
+    assert win._cancel_req is None
+
+    # Busy: btn_cancel enabled, clicking calls CancelRequest.request() and disables with Cancelling...
+    win._set_busy(True, label="Building...")
+    assert win.btn_cancel.isEnabled()
+    assert win._cancel_req is not None
+    req = win._cancel_req
+    assert not req.requested()
+
+    win.btn_cancel.click()
+    assert req.requested()
+    assert not win.btn_cancel.isEnabled()
+    assert win.btn_cancel.text() == "Cancelling..."
+    assert "Cancellation requested" in win.log_box.toPlainText()
+
+    win._set_busy(False)
+    assert not win.btn_cancel.isEnabled()
+    assert win.btn_cancel.text() == "Cancel"
+    assert win._cancel_req is None
+
+    # BuildCancelled inside worker is handled gracefully without QMessageBox.critical
+    monkeypatch.setattr(
+        pyqt6.QMessageBox,
+        "critical",
+        staticmethod(lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("Must not show scary error box"))),
+    )
+    dec_dir = tmp_path / "dec_game"
+    (dec_dir / "exefs").mkdir(parents=True)
+    for name in ("main", "sdk", "rtld", "main.npdm"):
+        (dec_dir / "exefs" / name).write_bytes(b"OK")
+    (dec_dir / "romfs").mkdir(parents=True)
+    cover = tmp_path / "cover.png"
+    cover.write_bytes(b"\x89PNG\r\n\x1a\n")
+    logo = tmp_path / "logo.png"
+    logo.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    win.game_edit.setText(str(dec_dir))
+    win.out_edit.setText(str(tmp_path / "out" / "PPSA99200-vulkan"))
+    win.cover_edit.setText(str(cover))
+    win.logo_edit.setText(str(logo))
+
+    monkeypatch.setattr(
+        gui_mod,
+        "run_build_pipeline",
+        lambda **_kw: (_ for _ in ()).throw(BuildCancelled("Cancelled cleanly by user.")),
+    )
+
+    win._on_build(deploy_after=False)
+    assert win._worker is not None
+    win._worker.wait(5000)
+    app.processEvents()
+
+    assert not win._is_busy()
+    assert not win.btn_cancel.isEnabled()
+    assert "[cancel] Cancelled cleanly by user." in win.log_box.toPlainText()
+
+    win.close()
+    app.processEvents()
+
+
+def test_gui_v030_detail_progress_bar_indeterminate_and_determinate() -> None:
+    pyqt6 = pytest.importorskip("PyQt6.QtWidgets")
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    import builder.gui as gui_mod
+
+    app = pyqt6.QApplication.instance() or pyqt6.QApplication([])
+    win = gui_mod.PS5DkbBuilderWindow(lang="en", show_connect_modal=False)
+
+    assert win.detail_bar.isHidden()
+    assert win.detail_label.isHidden()
+
+    win._set_busy(True, label="PS5 Build...")
+
+    # total == 0 -> indeterminate (setRange(0, 0))
+    win._on_progress(15, "[3/7] Compiling shaders")
+    assert not win.detail_bar.isHidden()
+    assert not win.detail_label.isHidden()
+    assert win.detail_bar.minimum() == 0
+    assert win.detail_bar.maximum() == 0
+    assert "Stage 3/7: Compiling shaders" in win.detail_label.text()
+
+    # total > 0 -> determinate (setRange(0, total), setValue(done))
+    win._on_progress(45, "[cc] 50/1041 (54s elapsed)")
+    assert win.detail_bar.minimum() == 0
+    assert win.detail_bar.maximum() == 1041
+    assert win.detail_bar.value() == 50
+    assert "Cross-compilation" in win.detail_label.text()
+
+    # Very large NUP byte counter (> 2 GiB) scales cleanly without OverflowError
+    win._on_progress(10, "[detail] 5368709120/10737418240 NUP extraction & verification: 5.00/10.00 GiB")
+    assert win.detail_bar.maximum() > 0
+    assert win.detail_bar.value() > 0
+
+    # Reset cleanly when idle
+    win._set_busy(False)
+    assert win.detail_bar.isHidden()
+    assert win.detail_label.isHidden()
+    assert win.detail_bar.minimum() == 0
+    assert win.detail_bar.maximum() == 100
+    assert win.detail_bar.value() == 0
+
+    win.close()
+    app.processEvents()
+
+
+def test_gui_v030_sdk_picker_autodetect_bundled_and_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pyqt6 = pytest.importorskip("PyQt6.QtWidgets")
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    import builder.gui as gui_mod
+
+    app = pyqt6.QApplication.instance() or pyqt6.QApplication([])
+
+    app_root = tmp_path / "appimage_share"
+    bundled_sdk = app_root / "third_party" / "ps5-sdk"
+    (bundled_sdk / "kit").mkdir(parents=True)
+    (bundled_sdk / "kit" / "kit.json").write_text("{}", encoding="utf-8")
+    (bundled_sdk / "tools" / "bin").mkdir(parents=True)
+    (bundled_sdk / "tools" / "bin" / "clang").write_text("#!/bin/sh\n", encoding="utf-8")
+
+    monkeypatch.delenv("DKB_PS5_SDK_SRC", raising=False)
+    monkeypatch.setenv("DKB_APPIMAGE_ROOT", str(app_root))
+
+    win = gui_mod.PS5DkbBuilderWindow(lang="en", show_connect_modal=False)
+    assert win.sdk_edit.text() == str(bundled_sdk)
+    assert win.lbl_sdk_status.text() == "[Bundled]"
+    assert os.environ.get("DKB_PS5_SDK_SRC") == str(bundled_sdk)
+
+    # Browsing / changing sdk_edit updates DKB_PS5_SDK_SRC
+    custom_sdk = tmp_path / "custom-ps5-kit"
+    (custom_sdk / "kit").mkdir(parents=True)
+    (custom_sdk / "kit" / "kit.json").write_text("{}", encoding="utf-8")
+    (custom_sdk / "tools" / "bin").mkdir(parents=True)
+    (custom_sdk / "tools" / "bin" / "clang").write_text("#!/bin/sh\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        pyqt6.QFileDialog,
+        "getExistingDirectory",
+        staticmethod(lambda *_a, **_kw: str(custom_sdk)),
+    )
+    win._browse_sdk()
+    assert win.sdk_edit.text() == str(custom_sdk)
+    assert win.lbl_sdk_status.text() == "[Ready]"
+    assert os.environ.get("DKB_PS5_SDK_SRC") == str(custom_sdk)
+
+    win.close()
+    app.processEvents()
+
+
+def test_gui_v030_windows_wsl_backend_dispatch_and_native_ftp(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pyqt6 = pytest.importorskip("PyQt6.QtWidgets")
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    import builder.gui as gui_mod
+    from builder.build_cancel import CancelRequest
+    from builder.ftp_deploy import DeployResult
+
+    app = pyqt6.QApplication.instance() or pyqt6.QApplication([])
+    win = gui_mod.PS5DkbBuilderWindow(lang="en", show_connect_modal=False)
+
+    monkeypatch.setattr(gui_mod.sys, "platform", "win32")
+
+    calls: dict[str, dict[str, object]] = {}
+
+    def _fake_wsl_check(title_dir=None, shader_cache_dir=None, *, sdk_dir=None, progress_cb=None):
+        calls["check"] = {"title_dir": title_dir, "shader_cache_dir": shader_cache_dir, "sdk_dir": sdk_dir}
+        if progress_cb:
+            progress_cb(50, "[WSL2] Checking private distro...")
+        return {
+            "appimage_mode": False,
+            "sdk_dir": str(sdk_dir or "bundled"),
+            "sdk_ok": True,
+            "headers_bundled": True,
+            "headers_ok": True,
+            "upstream_root": "third_party/dkb-pc-recomp",
+            "upstream_ok": True,
+            "caps_ok": True,
+            "caps_summary": "NAVI21",
+            "runtime_ok": False,
+            "runtime_size": 0,
+            "xlate_ok": False,
+            "xlate_size": 0,
+            "eboot_path": "out/PPSA99200-vulkan/eboot.bin",
+            "eboot_ok": False,
+            "eboot_size": 0,
+            "dotnet_ok": True,
+            "dotnet_version": "10.0.0",
+            "pyqt6_ok": True,
+        }
+
+    def _fake_wsl_artwork(title_dir, cover_image, logo_image=None, *, progress_cb=None, **opts):
+        calls["artwork"] = {"title_dir": title_dir, "cover": cover_image, "logo": logo_image}
+        if progress_cb:
+            progress_cb(60, "[art] Encoding 4K BC7...")
+        return Path(title_dir) / "sce_sys"
+
+    def _fake_wsl_build(*, progress_cb=None, cancel_request=None, **opts):
+        calls["build"] = {"cancel_request": cancel_request, **opts}
+        if progress_cb:
+            progress_cb(50, "[cc] 5/10 main.c")
+        return Path(opts["title_dir"]) / "eboot.bin"
+
+    def _fake_wsl_ffpkg(*, progress_cb=None, cancel_request=None, **opts):
+        calls["ffpkg"] = {"cancel_request": cancel_request, **opts}
+        if progress_cb:
+            progress_cb(85, "Writing cylinder groups... 50%")
+        pkg = Path(opts["title_dir"]).parent / "PPSA99200.ffpkg"
+        pkg.parent.mkdir(parents=True, exist_ok=True)
+        pkg.write_bytes(b"FFPKG")
+        return pkg
+
+    def _fake_native_deploy_ffpkg(host, port, ffpkg_path, **opts):
+        calls["deploy_ffpkg"] = {"host": host, "port": port, "ffpkg_path": ffpkg_path, **opts}
+        return DeployResult(uploaded=["/data/homebrew/PPSA99200.ffpkg"], dry_run=True)
+
+    monkeypatch.setattr(gui_mod.wsl_backend, "collect_readiness", _fake_wsl_check)
+    monkeypatch.setattr(gui_mod.wsl_backend, "generate_artwork", _fake_wsl_artwork)
+    monkeypatch.setattr(gui_mod.wsl_backend, "run_full_build", _fake_wsl_build)
+    monkeypatch.setattr(gui_mod.wsl_backend, "run_ffpkg", _fake_wsl_ffpkg)
+    monkeypatch.setattr(gui_mod, "deploy_ffpkg", _fake_native_deploy_ffpkg)
+
+    dec_dir = tmp_path / "dec_game"
+    (dec_dir / "exefs").mkdir(parents=True)
+    for name in ("main", "sdk", "rtld", "main.npdm"):
+        (dec_dir / "exefs" / name).write_bytes(b"OK")
+    (dec_dir / "romfs").mkdir(parents=True)
+    cover = tmp_path / "cover.png"
+    cover.write_bytes(b"\x89PNG\r\n\x1a\n")
+    logo = tmp_path / "logo.png"
+    logo.write_bytes(b"\x89PNG\r\n\x1a\n")
+    title_dir = tmp_path / "out" / "PPSA99200-vulkan"
+
+    win.game_edit.setText(str(dec_dir))
+    win.out_edit.setText(str(title_dir))
+    win.cover_edit.setText(str(cover))
+    win.logo_edit.setText(str(logo))
+    win.chk_dry_run.setChecked(True)
+
+    # 1. Verify Kit routes via wsl_backend.collect_readiness
+    win._on_verify()
+    assert win._worker is not None
+    win._worker.wait(5000)
+    app.processEvents()
+    assert "check" in calls
+
+    # 2. Artwork routes via wsl_backend.generate_artwork
+    win._on_apply_artwork()
+    assert win._worker is not None
+    win._worker.wait(5000)
+    app.processEvents()
+    assert calls["artwork"]["cover"] == cover
+
+    # 3. Build + ffpkg routes via wsl_backend + native deploy_ffpkg
+    win._on_build(deploy_after=True)
+    assert win._worker is not None
+    win._worker.wait(5000)
+    app.processEvents()
+    assert isinstance(calls["build"]["cancel_request"], CancelRequest)
+    assert "ffpkg" in calls
+    assert calls["deploy_ffpkg"]["dry_run"] is True
 
     win.close()
     app.processEvents()

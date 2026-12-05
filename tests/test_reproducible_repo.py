@@ -221,15 +221,15 @@ def test_gen_ps_prompts_resolve_romfs_source_finds_extracted_romfs_subdir(tmp_pa
 def test_release_compile_flags_and_v020_version() -> None:
     import builder
 
-    assert builder.__version__ == "0.2.1"
+    assert builder.__version__ == "0.3.0"
 
     rt_text = (PROJECT_ROOT / "scripts" / "build_runtime_ps5.py").read_text(encoding="utf-8")
     assert '"-DNDEBUG"' in rt_text
-    assert 'rt_port_version[] = "0.2.1-ps5"' in rt_text
+    assert 'rt_port_version[] = "0.3.0-ps5"' in rt_text
 
     dkb_text = (PROJECT_ROOT / "scripts" / "build_dkb_ps5.py").read_text(encoding="utf-8")
     assert '"-DNDEBUG"' in dkb_text
-    assert '"0.2.1-ps5"' in dkb_text
+    assert '"0.3.0-ps5"' in dkb_text
     assert "0.1.1" not in dkb_text
 
 
