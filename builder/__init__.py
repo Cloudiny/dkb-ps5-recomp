@@ -7,12 +7,20 @@ from __future__ import annotations
 from pathlib import Path
 
 __version__ = "0.2.1"
+APP_NAME = "PS5DkbBuilder"
+APP_TITLE = "Donkey Kong Bananza PS5"
+PORT_SLUG = "dkb"
+ENV_PREFIX = "DKB"
 TITLE_ID = "PPSA99200"
 REMOTE_TITLE_ROOT = f"/data/homebrew/{TITLE_ID}"
 REMOTE_DATA_ROOT = "/data/dkb-ps5"
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 __all__ = [
+    "APP_NAME",
+    "APP_TITLE",
+    "ENV_PREFIX",
+    "PORT_SLUG",
     "PROJECT_ROOT",
     "REMOTE_DATA_ROOT",
     "REMOTE_TITLE_ROOT",
