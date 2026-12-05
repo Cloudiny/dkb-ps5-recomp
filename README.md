@@ -5,7 +5,7 @@
 [![1080p: 54.4-57.9 FPS](https://img.shields.io/badge/1080p%203D-54.4--57.9%20FPS-22c55e.svg)](docs/ARCHITECTURE.en.md)
 [![1440p: 50.5-56.0 FPS](https://img.shields.io/badge/1440p%203D-50.5--56.0%20FPS-f59e0b.svg)](docs/ARCHITECTURE.en.md)
 
-> Native PlayStation 5 (Fat/Slim) port (`v0.2.0`) of the static *Donkey Kong Bananza* recompilation built on [`dkb-pc-recomp`](https://github.com/Lucas-blip-png/dkb-pc-recomp) (`v0.5.2`, `bananza` branch, commit `06a12b7`). Verified on real PS5 hardware at **1080p (`54.4–57.9 FPS`)** and **1440p (`50.5–56.0 FPS`)** with `0` offline shader misses, per-user PS5 save isolation, and single-file **ShadowMountPlus `.ffpkg` (UFS2)** packaging.
+> Native PlayStation 5 (Fat/Slim) port (`v0.2.1`) of the static *Donkey Kong Bananza* recompilation built on [`dkb-pc-recomp`](https://github.com/Lucas-blip-png/dkb-pc-recomp) (`v0.5.2`, `bananza` branch, commit `06a12b7`). Verified on real PS5 hardware at **1080p (`54.4–57.9 FPS`)** and **1440p (`50.5–56.0 FPS`)** with `0` offline shader misses, per-user PS5 save isolation, and single-file **ShadowMountPlus `.ffpkg` (UFS2)** packaging.
 
 ---
 
@@ -13,7 +13,7 @@
 
 | Field | Value |
 |---|---|
-| **Title ID** | `PPSA99200` (`v0.2.0`) |
+| **Title ID** | `PPSA99200` (`v0.2.1`) |
 | **Target ABI / Toolchain** | `x86_64-sie-ps5` (`clang 23.1.5`, `-march=znver2`, `ld.lld`, `third_party/ps5-sdk/`) |
 | **Memory Profile (`attribute3`)** | `attribute3 = 0x140040` — `12,016 MiB` DMEM + `720 MiB` FMEM (`has_swap = 0`, `DKB_PS5_MEM_FLOOR_MB = 220`, `DKB_SHADOW=0` zero-copy UMA) |
 | **Graphics Stack** | Mesa RADV `NAVI21` static (`libvulkan_radeon.ps5.a`), Vulkan 1.4, AMD FSR 3.1 (`1280x720→1920x1080` & `1707x960→2560x1440`, optional 2x FrameGen) |
@@ -101,7 +101,7 @@ git clone https://github.com/Cloudiny/dkb-ps5-recomp.git && cd dkb-ps5-recomp
 
 ---
 
-## `PS5DkbBuilder` v0.2.0 — 3-Page GUI & CLI Quickstart
+## `PS5DkbBuilder` v0.2.1 — 3-Page GUI & CLI Quickstart
 
 ### Universal 3-Page Desktop GUI (`--gui`)
 
@@ -130,10 +130,10 @@ The `PS5DkbBuilder` desktop GUI follows the clean **3-Page PS5 Builder architect
    ```
 2. **Build & run the AppImage:**
    ```bash
-   ./out/PS5DkbBuilder-v0.2.0-linux-x64.AppImage --gui --lang en
-   ./out/PS5DkbBuilder-v0.2.0-linux-x64.AppImage --check --lang en
-   ./out/PS5DkbBuilder-v0.2.0-linux-x64.AppImage --build --ffpkg --game-dir /path/to/decrypted_dump --res 1920x1080 --hz 60 --cover-image /path/to/cover.jpg --logo-image /path/to/logo.png
-   ./out/PS5DkbBuilder-v0.2.0-linux-x64.AppImage --ffpkg --deploy-ftp <PS5_IP> --port 2121 --storage /mnt/ext1 --dry-run
+   ./out/PS5DkbBuilder-v0.2.1-linux-x64.AppImage --gui --lang en
+   ./out/PS5DkbBuilder-v0.2.1-linux-x64.AppImage --check --lang en
+   ./out/PS5DkbBuilder-v0.2.1-linux-x64.AppImage --build --ffpkg --game-dir /path/to/decrypted_dump --res 1920x1080 --hz 60 --cover-image /path/to/cover.jpg --logo-image /path/to/logo.png
+   ./out/PS5DkbBuilder-v0.2.1-linux-x64.AppImage --ffpkg --deploy-ftp <PS5_IP> --port 2121 --storage /mnt/ext1 --dry-run
    ```
 3. **Direct Python CLI & GUI:**
    ```bash

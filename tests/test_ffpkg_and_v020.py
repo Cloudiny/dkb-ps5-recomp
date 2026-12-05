@@ -373,8 +373,8 @@ def test_make_appimage_bundles_ufs2tool_and_compression_zstd_and_rejects_ffpkg(t
     import make_appimage
     import builder.compat_compression_zstd as cz
 
-    assert make_appimage.APP_VERSION == "0.2.0"
-    assert make_appimage.DEFAULT_APPIMAGE_NAME == "PS5DkbBuilder-v0.2.0-linux-x64.AppImage"
+    assert make_appimage.APP_VERSION == "0.2.1"
+    assert make_appimage.DEFAULT_APPIMAGE_NAME == "PS5DkbBuilder-v0.2.1-linux-x64.AppImage"
 
     # PEP 784 compat shim roundtrip
     sample = b"DKB PS5 compression.zstd shim test payload " * 32
