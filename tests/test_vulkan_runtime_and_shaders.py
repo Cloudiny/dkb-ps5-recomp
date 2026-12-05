@@ -201,7 +201,14 @@ def test_prepare_ps5_shaders_pack_wrapper_produces_tkspack1(tmp_path: Path) -> N
     (cache_dir / "in").mkdir(parents=True)
     key_hex = "11" * 32
     iid_hex = "22" * 32
-    (cache_dir / f"{key_hex}.spv").write_bytes(struct.pack("<5I", 0x07230203, 0x00010500, 0, 1, 0))
+    minimal_spv = struct.pack(
+        "<15I",
+        0x07230203, 0x00010500, 0, 10, 0,
+        (4 << 16) | 15, 0, 1, 0x006E6961,
+        (5 << 16) | 54, 2, 1, 0, 3,
+        (1 << 16) | 56,
+    )
+    (cache_dir / f"{key_hex}.spv").write_bytes(minimal_spv)
     (cache_dir / f"{key_hex}.res.json").write_text('{"stage":"vs"}', encoding="utf-8")
     (cache_dir / f"{key_hex}.use").write_bytes(struct.pack("<5I", 0x4D554B54, 2, 0, 0, 0))
     (cache_dir / "in" / f"{iid_hex}.in").write_bytes(b"TKSI" + b"\x00" * 32)

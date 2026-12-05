@@ -221,15 +221,15 @@ def test_gen_ps_prompts_resolve_romfs_source_finds_extracted_romfs_subdir(tmp_pa
 def test_release_compile_flags_and_v020_version() -> None:
     import builder
 
-    assert builder.__version__ == "0.2.0"
+    assert builder.__version__ == "0.2.1"
 
     rt_text = (PROJECT_ROOT / "scripts" / "build_runtime_ps5.py").read_text(encoding="utf-8")
     assert '"-DNDEBUG"' in rt_text
-    assert 'rt_port_version[] = "0.2.0-ps5"' in rt_text
+    assert 'rt_port_version[] = "0.2.1-ps5"' in rt_text
 
     dkb_text = (PROJECT_ROOT / "scripts" / "build_dkb_ps5.py").read_text(encoding="utf-8")
     assert '"-DNDEBUG"' in dkb_text
-    assert '"0.2.0-ps5"' in dkb_text
+    assert '"0.2.1-ps5"' in dkb_text
     assert "0.1.1" not in dkb_text
 
 
@@ -290,7 +290,14 @@ def test_prepare_offline_ps5_shader_cache_uses_tmp_scratch_and_cleans_up(
         seen_scratch_dirs.append(sc)
         assert sc != out_dir
         assert sc.name.startswith("dkb_ps5_sc_")
-        (sc / f"{key_hex}.spv").write_bytes(struct.pack("<5I", 0x07230203, 0x00010500, 0, 1, 0))
+        minimal_spv = struct.pack(
+            "<15I",
+            0x07230203, 0x00010500, 0, 10, 0,
+            (4 << 16) | 15, 0, 1, 0x006E6961,
+            (5 << 16) | 54, 2, 1, 0, 3,
+            (1 << 16) | 56,
+        )
+        (sc / f"{key_hex}.spv").write_bytes(minimal_spv)
         return subprocess.CompletedProcess(cmd, 0)
 
     monkeypatch.setattr(prepare_ps5_shaders.subprocess, "run", _fake_run)
