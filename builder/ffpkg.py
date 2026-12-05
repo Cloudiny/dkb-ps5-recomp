@@ -49,7 +49,12 @@ def _link_or_copy(src: Path, dst: Path) -> None:
 def _link_or_copy_tree(src_dir: Path, dst_dir: Path) -> int:
     count = 0
     for item in sorted(src_dir.rglob("*")):
-        if not (item.is_file() or (item.is_symlink() and not item.is_dir())):
+        if item.is_symlink():
+            try:
+                item.resolve(strict=True)
+            except (OSError, RuntimeError) as exc:
+                raise FileNotFoundError(f"Unresolvable symbolic link: {item}") from exc
+        if not item.is_file():
             continue
         rel = item.relative_to(src_dir)
         _link_or_copy(item, dst_dir / rel)
