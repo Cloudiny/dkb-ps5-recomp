@@ -807,12 +807,15 @@ static void header_dk_ps5(float scale, const MenuTarget &target, const char *ver
     dl->AddCircleFilled(aura_c, hh * 0.30f, IM_COL32(255, 220, 82, 34), 24);
     draw_bananas(dl, ImVec2(p.x + hh * 0.52f, p.y + hh * 0.14f), hh * 0.80f);
 
-    /* Title */
-    float size = fs * 1.24f;
+    /* Title + discrete muted source subtitle */
+    float size = fs * 1.20f;
+    float sub_fs = fs * 0.68f;
     float tx = p.x + hh * 2.05f;
-    float ty = p.y + (hh - tie - size) * 0.5f;
+    float ty = p.y + (hh - tie - (size + sub_fs + 2.0f * scale)) * 0.5f;
     draw_display(dl, ImVec2(tx, ty), size, IM_COL32(252, 206, 48, 255),
                  "DONKEY KONG BANANZA  \xC2\xB7  PS5", 2.4f * scale, 1.2f * scale);
+    dl->AddText(ImGui::GetFont(), sub_fs, ImVec2(tx + 1.0f * scale, ty + size + 2.0f * scale),
+                IM_COL32(198, 178, 146, 170), "github.com/Cloudiny");
 
     /* Right-side PS5 resolution & version pill */
     char badge[128];
@@ -1102,23 +1105,65 @@ static void perf_draw(const MenuTarget *t, float scale) {
     dl->AddText(ImVec2(p.x + pad, p.y + pad), IM_COL32(252, 206, 48, 255), g_perf_text);
 }
 
+static uint64_t g_boot_toast_start_ns = 0;
+static int g_boot_toast_done = 0;
+
+static float boot_toast_alpha(uint64_t now_ns) {
+    if (g_boot_toast_done) return 0.0f;
+    if (!g_boot_toast_start_ns) g_boot_toast_start_ns = now_ns;
+    double elapsed = (now_ns >= g_boot_toast_start_ns)
+                         ? (double)(now_ns - g_boot_toast_start_ns) / 1e9
+                         : 0.0;
+    if (elapsed >= 4.5) {
+        g_boot_toast_done = 1;
+        return 0.0f;
+    }
+    if (elapsed <= 3.5) return 1.0f;
+    float a = (float)(4.5 - elapsed);
+    return a < 0.0f ? 0.0f : (a > 1.0f ? 1.0f : a);
+}
+
+static void boot_toast_draw(const MenuTarget *t, float scale, float alpha) {
+    if (alpha <= 0.001f) return;
+    static const char kToast[] = "PS5 PORT // GITHUB.COM/CLOUDINY";
+    ImFont *font = ImGui::GetFont();
+    float fs = ImGui::GetFontSize() * 0.72f;
+    ImVec2 sz = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, kToast);
+    float pad_x = 10.0f * scale;
+    float pad_y = 5.0f * scale;
+    float margin = 16.0f * scale;
+    float x1 = (float)t->width - margin;
+    float y1 = (float)t->height - margin;
+    float x0 = x1 - sz.x - pad_x * 2.0f;
+    float y0 = y1 - sz.y - pad_y * 2.0f;
+    int bg_a = (int)(178.0f * alpha + 0.5f);
+    int bd_a = (int)(120.0f * alpha + 0.5f);
+    int tx_a = (int)(220.0f * alpha + 0.5f);
+    ImDrawList *dl = ImGui::GetForegroundDrawList();
+    dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, y1), IM_COL32(28, 18, 10, bg_a), 5.0f * scale);
+    dl->AddRect(ImVec2(x0, y0), ImVec2(x1, y1), IM_COL32(246, 197, 43, bd_a), 5.0f * scale, 0, 1.0f * scale);
+    dl->AddText(font, fs, ImVec2(x0 + pad_x, y0 + pad_y), IM_COL32(226, 208, 174, tx_a), kToast);
+}
+
 extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const char **shot) {
     (void)frame;
     *shot = NULL;
     if (g_perf_save.exchange(0)) cfg_save();
-    perf_tick(plat_now_ns());
+    uint64_t now_ns = plat_now_ns();
+    perf_tick(now_ns);
+    float toast_alpha = boot_toast_alpha(now_ns);
 
     bool open = g_open.load(std::memory_order_relaxed);
     if (!open) {
         if (g_save_pending) g_save_pending = opt_save_tick(1);
-        if (!g_perf_mode) return 0;
+        if (!g_perf_mode && toast_alpha <= 0.001f) return 0;
     }
     if (g_failed_flag()) {
         set_open(0);
         return 0;
     }
 
-    uint64_t t0 = plat_now_ns();
+    uint64_t t0 = now_ns;
     if (!g_ctx_ok) make_context();
     float scale = menu_scale(t->height);
     if (!vk_up(t) || (g_font_scale != scale && !fonts_up(scale))) {
@@ -1158,6 +1203,7 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
     ImGui::NewFrame();
     if (open) layout_menu(*t, scale, had_popup);
     perf_draw(t, scale);
+    if (toast_alpha > 0.001f) boot_toast_draw(t, scale, toast_alpha);
     ImGui::Render();
 
     if (open) g_save_pending = opt_save_tick(0);
