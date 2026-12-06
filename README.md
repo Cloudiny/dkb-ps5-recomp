@@ -187,12 +187,33 @@ The `PS5DkbBuilder` desktop GUI follows the clean **3-Page PS5 Builder architect
 - **Page 2 — `2. PS5 Layout & Art`:** Supply your own local **Cover** and **Logo** images (or fetch a cover from URL) — automatically cropped and encoded to exact PS5 specs (`512x512` `icon0.png` + `4K DX10 BC7` `pic0.dds` / `pic1.dds`, with zero manual sliders and zero bundled artwork). Both Cover and Logo are required before starting a GUI build. Includes a live monospace **Exact PS5 Folder Structure** preview synced to `.ffpkg` vs. loose-folder mode.
 - **Page 3 — `3. Deploy to PS5`:** Configure PS5 IP, FTP port (`2121`), detected PS5 storage target, Dry Run, and Force Re-upload. Uploads either `<storage>/homebrew/PPSA99200.ffpkg` (via `deploy_ffpkg()`) or the loose bundle (via `deploy_full_title()`) while strictly protecting `saves/user_<uid>/`.
 
-### Windows 10/11 Portable Builder (`PS5DkbBuilder-v0.3.0-windows-x64.zip`)
+### Windows 10/11 Setup & Usage (`PS5DkbBuilder-v0.3.0-windows-x64.zip`)
 
-1. Download `PS5DkbBuilder-v0.3.0-windows-x64.zip` (and verify its `.sha256` sidecar), extract the entire archive into one local folder, and run `PS5DkbBuilder.exe`.
-2. Ensure **WSL2** is enabled on Windows 10/11 (`wsl --install` if not yet enabled). On first build/verify, `PS5DkbBuilder` automatically provisions its own private isolated WSL2 Linux environment (`PS5DkbBuilder-v2` under `%LOCALAPPDATA%\PS5DkbBuilder\wsl`) without touching any personal Ubuntu, Docker, or Podman distributions.
-3. Verify Kit, Build, `.ffpkg` UFS2 packing, and 4K BC7 artwork generation execute cleanly inside the private WSL2 worker (with live current-operation progress and thread-safe cancellation), while FTP deployment runs natively on Windows via Python `ftplib`.
-4. To package either the standard portable ZIP or a 100% offline Windows ZIP (with bundled WSL2 rootfs + `ps5-kit-v1`), see [`docs/windows-offline-release.md`](docs/windows-offline-release.md).
+The Windows release archive is a **self-contained offline bundle** — it already includes the Windows GUI (`PS5DkbBuilder.exe`), Python 3.14 + PyQt6, `UFS2Tool.dll`, a private Ubuntu 24.04 WSL2 Linux environment (`wsl-rootfs.tar`), and the open-source PS5 Homebrew SDK (`ps5-kit-v1.tar.zst`).
+
+#### Prerequisites (Windows 10 2004+ or Windows 11 64-bit)
+1. Enable **WSL2** (one-time setup — no Ubuntu Store app is required):
+   - Open **PowerShell as Administrator** and run:
+     ```powershell
+     wsl --install --no-distribution
+     ```
+   - Reboot Windows if prompted.
+   - Verify WSL2 is active by running `wsl --status` in PowerShell (Default Version should be `2`).
+2. Make sure virtualization (Intel VT-x / AMD-V) is enabled in your PC BIOS/UEFI and you have **>= 30 GB** of free disk space on your local drive.
+
+#### Step-by-Step Usage
+1. Download **`PS5DkbBuilder-v0.3.0-windows-x64.zip`** (and optionally verify it against `PS5DkbBuilder-v0.3.0-windows-x64.zip.sha256` using `certutil -hashfile PS5DkbBuilder-v0.3.0-windows-x64.zip SHA256`).
+2. **Extract the entire ZIP archive** to a short local folder without special characters (for example `C:\PS5DkbBuilder\`). Do **not** run the `.exe` directly from inside the ZIP preview.
+3. Double-click **`PS5DkbBuilder.exe`**.
+   - On launch, you can connect to your PS5 (`ftpsrv` on port `2121`) to auto-detect your PS5 storage drive (`/mnt/ext1`, `/data`, `/mnt/usb0`), or click **Continue Offline**.
+4. Select your **decrypted** *Donkey Kong Bananza* folder on **Page 1**, pick your **Cover** and **Logo** images on **Page 2**, and click **Build PS5** (or **Build + Deploy to PS5**).
+   - On the first build or **Verify Kit**, `PS5DkbBuilder` automatically imports its own isolated private WSL2 distribution (`PS5DkbBuilder-v2` under `%LOCALAPPDATA%\PS5DkbBuilder\wsl`) and unpacks the bundled `ps5-kit-v1` SDK. **It never modifies, exports, or touches any personal Ubuntu, Docker, or Podman WSL distributions.**
+   - All compilation, offline shader translation, 4K BC7 artwork conversion, and `.ffpkg` UFS2 packing run inside the private WSL2 worker with live progress and a **Cancel** button, while FTP deployment runs natively on Windows.
+
+#### Windows Troubleshooting
+- **`The offline WSL filesystem is missing. Extract the complete release ZIP.`**: Make sure you downloaded the full official release ZIP (which includes `wsl/wsl-rootfs.tar`) and extracted **all** folders (`PS5DkbBuilder.exe`, `runtime/`, `project/`, `wsl/`, `sdk/`) together into one directory.
+- **WSL2 fails to start (`0x80370102` / virtualization error)**: Enable Intel VT-x / AMD-V in BIOS and run `wsl --update` in an Administrator PowerShell.
+- **Building the Windows offline ZIP from source**: See [`docs/windows-offline-release.md`](docs/windows-offline-release.md).
 
 ### Packaging Modes: All-in-One `.ffpkg` (Recommended) vs. Loose-Folder Install
 
