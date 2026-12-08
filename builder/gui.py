@@ -1806,7 +1806,7 @@ def _build_qt_classes() -> tuple[type[Any], type[Any]]:
             if not cover_txt or not Path(cover_txt).is_file():
                 QMessageBox.warning(self, TITLE_ID, UI_STRINGS[self._lang]["err_no_art"])
                 return
-            title_dir = Path(self.out_edit.text().strip() or str(default_title_dir()))
+            title_dir = self._resolve_title_dir(is_win32=sys.platform == "win32")
             logo_path = Path(logo_txt) if logo_txt and Path(logo_txt).is_file() else None
             if sys.platform == "win32":
                 if self._is_busy():
@@ -1879,8 +1879,20 @@ def _build_qt_classes() -> tuple[type[Any], type[Any]]:
             text, _ = format_check_report(report, lang=self._lang)
             self._log(text)
 
-        def _resolve_aux_dirs(self, title_dir: Path, prompts_layout: str) -> tuple[Path, Path]:
-            custom = title_dir.resolve() != default_title_dir().resolve()
+        def _resolve_title_dir(self, *, is_win32: bool) -> Path:
+            raw = Path(self.out_edit.text().strip() or str(default_title_dir())).expanduser()
+            if is_win32 and raw.name not in (TITLE_ID, f"{TITLE_ID}-vulkan"):
+                return raw / f"{TITLE_ID}-vulkan"
+            return raw
+
+        def _resolve_aux_dirs(
+            self,
+            title_dir: Path,
+            prompts_layout: str,
+            *,
+            force_local: bool = False,
+        ) -> tuple[Path, Path]:
+            custom = force_local or (title_dir.resolve() != default_title_dir().resolve())
             prompts_name = prompts_dir_name_for_layout(prompts_layout)
             local_prompts = title_dir / prompts_name
             local_shaders = title_dir / "shader-cache"
@@ -1905,9 +1917,10 @@ def _build_qt_classes() -> tuple[type[Any], type[Any]]:
                 self._select_page(2)
                 QMessageBox.warning(self, TITLE_ID, UI_STRINGS[self._lang]["err_no_ip"])
                 return
-            title_dir = Path(self.out_edit.text().strip() or str(default_title_dir()))
+            is_win32 = sys.platform == "win32"
+            title_dir = self._resolve_title_dir(is_win32=is_win32)
             layout = str(self.layout_combo.currentData() or "western")
-            prompts_dir, shaders_dir = self._resolve_aux_dirs(title_dir, layout)
+            prompts_dir, shaders_dir = self._resolve_aux_dirs(title_dir, layout, force_local=is_win32)
             include_shaders = self.chk_pretranslate.isChecked()
             include_prompts = self.chk_prompts.isChecked()
             use_ffpkg = self.chk_ffpkg.isChecked()
@@ -1991,7 +2004,7 @@ def _build_qt_classes() -> tuple[type[Any], type[Any]]:
             sdk_dir = self._selected_sdk()
             is_win32 = sys.platform == "win32"
             game_source = Path(self.game_edit.text().strip()).expanduser()
-            title_dir = Path(self.out_edit.text().strip() or str(default_title_dir()))
+            title_dir = self._resolve_title_dir(is_win32=is_win32)
             res = str(self.res_combo.currentData() or "1920x1080")
             hz = int(self.fps_combo.currentData() or 60)
             fg = str(self.fg_combo.currentData() or "off")
@@ -2014,7 +2027,7 @@ def _build_qt_classes() -> tuple[type[Any], type[Any]]:
 
             def _do_build(emit: Callable[[int, str], None]) -> Any:
                 _check_cancel()
-                prompts_dir, shaders_dir = self._resolve_aux_dirs(title_dir, layout)
+                prompts_dir, shaders_dir = self._resolve_aux_dirs(title_dir, layout, force_local=is_win32)
                 ffpkg_out: Path | None = None
                 effective_game: Path | None = game_source if game_source.is_dir() else None
 

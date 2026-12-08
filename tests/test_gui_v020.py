@@ -771,3 +771,39 @@ def test_gui_v030_windows_wsl_backend_dispatch_and_native_ftp(
 
     win.close()
     app.processEvents()
+
+
+def test_gui_win32_resolves_default_and_custom_output_dirs_for_wsl_supervisor(tmp_path: Path) -> None:
+    """Issue #10 regression: both default and arbitrary custom output folders must pass wsl_supervisor.prepare_workspace."""
+    pyqt6 = pytest.importorskip("PyQt6.QtWidgets")
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    import builder.gui as gui_mod
+    from builder import TITLE_ID, wsl_supervisor
+
+    app = pyqt6.QApplication.instance() or pyqt6.QApplication([])
+    win = gui_mod.PS5DkbBuilderWindow(lang="en", show_connect_modal=False)
+
+    # Case 1: Default output path (out/PPSA99200-vulkan) must place shader-cache inside title_dir on win32
+    default_title = win._resolve_title_dir(is_win32=True)
+    assert default_title.name == f"{TITLE_ID}-vulkan"
+    prompts_dir, shaders_dir = win._resolve_aux_dirs(default_title, "western", force_local=True)
+    assert shaders_dir == default_title / "shader-cache"
+    assert prompts_dir == default_title / "romfs-patches-ps"
+    assert shaders_dir.resolve().is_relative_to(default_title.parent.resolve())
+
+    # Case 2: Arbitrary custom folder (e.g. C:\DKB-PS5-Out) appends PPSA99200-vulkan and passes prepare_workspace()
+    custom_root = tmp_path / "DKB-PS5-Out"
+    win.out_edit.setText(str(custom_root))
+    resolved_title = win._resolve_title_dir(is_win32=True)
+    assert resolved_title == custom_root / f"{TITLE_ID}-vulkan"
+    _, custom_shaders = win._resolve_aux_dirs(resolved_title, "western", force_local=True)
+    assert custom_shaders == resolved_title / "shader-cache"
+    root, marker, state, _tfiles, _stages, _sstages = wsl_supervisor.prepare_workspace(
+        resolved_title, custom_shaders
+    )
+    assert root == custom_root.resolve()
+    assert marker.is_file()
+    assert f"{TITLE_ID}-vulkan/shader-cache" in state["owned"]
+
+    win.close()
+    app.processEvents()
