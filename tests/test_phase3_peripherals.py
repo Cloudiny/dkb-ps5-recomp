@@ -836,3 +836,330 @@ def test_build_dkb_ps5_wires_ffmpeg_archives_for_vulkan() -> None:
     text = BUILD_DKB_SCRIPT.read_text(encoding="utf-8")
     for lib in ("libavcodec.a", "libdav1d.a", "libavutil.a"):
         assert lib in text, f"scripts/build_dkb_ps5.py missing {lib} for Vulkan link"
+
+
+def test_dualsense_p1_p2_independent_gyro_and_idle_handover_shim_on_host(tmp_path: Path) -> None:
+    """Verify v0.6.0 SDL3 P1/P2 SixAxis gyro/accel routing, sensor retry, and idle P1 silence."""
+    host_cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+    assert host_cc is not None, "No host C compiler found for DualSense P1/P2 gyro test"
+
+    harness_c = tmp_path / "test_p1_p2_gyro.c"
+    harness_c.write_text(
+        r"""
+#define _POSIX_C_SOURCE 200809L
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+static uint64_t g_now_ns = 2000000000ULL;
+static int test_clock_gettime(clockid_t id, struct timespec *ts) {
+    (void)id;
+    ts->tv_sec = (time_t)(g_now_ns / 1000000000ULL);
+    ts->tv_nsec = (long)(g_now_ns % 1000000000ULL);
+    return 0;
+}
+#define clock_gettime test_clock_gettime
+#include "dkb_input_ps5.c"
+#undef clock_gettime
+
+#include <SDL3/SDL.h>
+
+/* Minimal host stubs for symbols referenced by dkb_sdl_shim.c */
+uint64_t plat_now_ns(void) { return g_now_ns; }
+void plat_sleep_ms(uint32_t ms) { g_now_ns += (uint64_t)ms * 1000000ULL; }
+int dkb_audio_init(void) { return 1; }
+int dkb_audio_reported_period(void) { return 480; }
+void *dkb_audio_open(int ch, int freq, void (*cb)(void *, void *, int, int), void *ud, void *sh) {
+    (void)ch; (void)freq; (void)cb; (void)ud; (void)sh;
+    return NULL;
+}
+int dkb_audio_push_f32(void *s, const void *buf, int len) { (void)s; (void)buf; (void)len; return 0; }
+int dkb_audio_queued_bytes(void *s) { (void)s; return 0; }
+void dkb_audio_clear(void *s) { (void)s; }
+void dkb_audio_set_running(void *s, int running) { (void)s; (void)running; }
+void dkb_audio_close(void *s) { (void)s; }
+
+static int g_p2_motion_rc = -1; /* Transiently fail P2 motion enable on open, recover at +500ms */
+static DkbPs5PadData g_mock_state[2];
+
+int32_t sceUserServiceInitialize(const void *params) { (void)params; return 0; }
+int32_t sceUserServiceGetInitialUser(int32_t *user_id) {
+    if (user_id) *user_id = 1001;
+    return 0;
+}
+int32_t sceUserServiceGetLoginUserIdList(DkbPs5UserIdList *list) {
+    list->user_id[0] = 1001;
+    list->user_id[1] = 1002;
+    list->user_id[2] = -1;
+    list->user_id[3] = -1;
+    return 0;
+}
+int32_t scePadInit(void) { return 0; }
+int32_t scePadOpen(int32_t user_id, int32_t type, int32_t index, const void *param) {
+    (void)type; (void)index; (void)param;
+    if (user_id == 1001) return 10;
+    if (user_id == 1002) return 20;
+    return -1;
+}
+int32_t scePadGetHandle(int32_t user_id, int32_t type, int32_t index) {
+    (void)user_id; (void)type; (void)index;
+    return -1;
+}
+int32_t scePadClose(int32_t handle) { (void)handle; return 0; }
+int32_t scePadSetVibration(int32_t handle, const void *param) { (void)handle; (void)param; return 0; }
+int32_t scePadSetVibrationMode(int32_t handle, int32_t mode) { (void)handle; (void)mode; return 0; }
+int32_t scePadSetMotionSensorState(int32_t handle, bool enable) {
+    if (handle == 20 && enable) return g_p2_motion_rc;
+    return 0;
+}
+int32_t scePadReadState(int32_t handle, void *data) {
+    int idx = (handle == 20) ? 1 : 0;
+    memcpy(data, &g_mock_state[idx], sizeof(DkbPs5PadData));
+    return 0;
+}
+
+static int near_f(float a, float b) {
+    return fabsf(a - b) < 1e-4f;
+}
+
+int main(void) {
+    memset(g_mock_state, 0, sizeof(g_mock_state));
+    /* P1 idle at rest */
+    g_mock_state[0].lx = 128u; g_mock_state[0].ly = 128u;
+    g_mock_state[0].rx = 128u; g_mock_state[0].ry = 128u;
+    g_mock_state[0].connected = 1;
+    g_mock_state[0].connected_count = 1u;
+    g_mock_state[0].acceleration = (DkbPs5PadVec3){0.10f, 1.00f, -0.20f};
+    g_mock_state[0].angular_velocity = (DkbPs5PadVec3){0.01f, -0.02f, 0.03f};
+
+    /* P2 active with distinct gyro/accel and Cross pressed */
+    g_mock_state[1].buttons = DKB_PS5_BTN_CROSS;
+    g_mock_state[1].lx = 255u; g_mock_state[1].ly = 128u;
+    g_mock_state[1].rx = 128u; g_mock_state[1].ry = 128u;
+    g_mock_state[1].connected = 1;
+    g_mock_state[1].connected_count = 1u;
+    g_mock_state[1].acceleration = (DkbPs5PadVec3){-0.50f, 0.85f, 0.30f};
+    g_mock_state[1].angular_velocity = (DkbPs5PadVec3){-1.25f, 2.50f, -0.75f};
+
+    if (!SDL_Init(SDL_INIT_GAMEPAD)) return 1;
+
+    int count = 0;
+    SDL_JoystickID *ids = SDL_GetGamepads(&count);
+    if (!ids || count != 2 || ids[0] != 1u || ids[1] != 2u || ids[2] != 0u) {
+        fprintf(stderr, "unexpected gamepads list: count=%d\n", count);
+        return 2;
+    }
+    SDL_free(ids);
+
+    SDL_Gamepad *p1 = SDL_OpenGamepad(1u);
+    SDL_Gamepad *p2 = SDL_OpenGamepad(2u);
+    if (!p1 || !p2 || p1 == p2) return 3;
+    if (SDL_GetGamepadID(p1) != 1u || SDL_GetGamepadID(p2) != 2u) return 4;
+    if (strcmp(SDL_GetGamepadSerial(p1), "PS5-DUALSENSE-P1") != 0 ||
+        strcmp(SDL_GetGamepadSerial(p2), "PS5-DUALSENSE-P2") != 0) {
+        return 5;
+    }
+    SDL_GUID g1 = SDL_GetGamepadGUIDForID(1u);
+    SDL_GUID g2 = SDL_GetGamepadGUIDForID(2u);
+    if (memcmp(&g1, &g2, sizeof(g1)) == 0) return 6;
+
+    /* Idle P1 must emit zero buttons and centered axes so idle P1 handover works cleanly */
+    if (SDL_GetGamepadButton(p1, SDL_GAMEPAD_BUTTON_SOUTH) ||
+        SDL_GetGamepadAxis(p1, SDL_GAMEPAD_AXIS_LEFTX) != 0 ||
+        SDL_GetGamepadAxis(p1, SDL_GAMEPAD_AXIS_LEFTY) != 0 ||
+        SDL_GetGamepadAxis(p1, SDL_GAMEPAD_AXIS_RIGHTX) != 0 ||
+        SDL_GetGamepadAxis(p1, SDL_GAMEPAD_AXIS_RIGHTY) != 0) {
+        return 7;
+    }
+    /* P2 input reads independently without touching P1 */
+    if (!SDL_GetGamepadButton(p2, SDL_GAMEPAD_BUTTON_SOUTH) ||
+        SDL_GetGamepadAxis(p2, SDL_GAMEPAD_AXIS_LEFTX) != 32767) {
+        return 8;
+    }
+
+    /* SDL_SetGamepadSensorEnabled must return true for open P2 even on transient BT fail */
+    if (!SDL_SetGamepadSensorEnabled(p1, SDL_SENSOR_GYRO, true) ||
+        !SDL_SetGamepadSensorEnabled(p1, SDL_SENSOR_ACCEL, true) ||
+        !SDL_SetGamepadSensorEnabled(p2, SDL_SENSOR_GYRO, true) ||
+        !SDL_SetGamepadSensorEnabled(p2, SDL_SENSOR_ACCEL, true)) {
+        return 9;
+    }
+
+    float acc[3] = {0}, gyro[3] = {0};
+    /* Before P2 retry recovers, P1 works and P2 returns false */
+    if (!SDL_GetGamepadSensorData(p1, SDL_SENSOR_GYRO, gyro, 3) ||
+        !near_f(gyro[0], 0.01f) || !near_f(gyro[1], -0.02f) || !near_f(gyro[2], 0.03f)) {
+        return 10;
+    }
+    if (SDL_GetGamepadSensorData(p2, SDL_SENSOR_GYRO, gyro, 3)) {
+        fprintf(stderr, "expected P2 gyro false before 500ms recovery\n");
+        return 11;
+    }
+
+    /* Advance 500ms, allow P2 motion enable to succeed, and poll */
+    g_now_ns += 500000000ULL;
+    g_p2_motion_rc = 0;
+    SDL_UpdateGamepads();
+
+    if (!SDL_GetGamepadSensorData(p2, SDL_SENSOR_ACCEL, acc, 3) ||
+        !SDL_GetGamepadSensorData(p2, SDL_SENSOR_GYRO, gyro, 3)) {
+        fprintf(stderr, "expected P2 sensors active after 500ms retry\n");
+        return 12;
+    }
+    if (!near_f(acc[0], -0.50f * SDL_STANDARD_GRAVITY) ||
+        !near_f(acc[1], 0.85f * SDL_STANDARD_GRAVITY) ||
+        !near_f(acc[2], 0.30f * SDL_STANDARD_GRAVITY) ||
+        !near_f(gyro[0], -1.25f) || !near_f(gyro[1], 2.50f) || !near_f(gyro[2], -0.75f)) {
+        return 13;
+    }
+
+    /* P1 sensors remain completely isolated from P2 */
+    if (!SDL_GetGamepadSensorData(p1, SDL_SENSOR_ACCEL, acc, 3) ||
+        !SDL_GetGamepadSensorData(p1, SDL_SENSOR_GYRO, gyro, 3) ||
+        !near_f(acc[0], 0.10f * SDL_STANDARD_GRAVITY) ||
+        !near_f(gyro[0], 0.01f)) {
+        return 14;
+    }
+
+    printf("PASS p1_p2_independent_gyro_and_idle_handover\n");
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+
+    exe = tmp_path / "test_p1_p2_gyro"
+    compile_res = subprocess.run(
+        [
+            host_cc,
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fshort-wchar",
+            f"-I{PS5_DIR}",
+            f"-I{PS5_INCLUDE_DIR}",
+            f"-I{UPSTREAM_RUNTIME}",
+            f"-I{UPSTREAM_RUNTIME / 'platform'}",
+            str(harness_c),
+            str(PS5_DIR / "dkb_sdl_shim.c"),
+            "-pthread",
+            "-o",
+            str(exe),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert compile_res.returncode == 0, (
+        f"Host P1/P2 gyro test compile failed:\n{compile_res.stdout}\n{compile_res.stderr}"
+    )
+
+    run_res = subprocess.run([str(exe)], capture_output=True, text=True, check=False)
+    assert run_res.returncode == 0, (
+        f"Host P1/P2 gyro test failed (rc={run_res.returncode}):\n"
+        f"stdout:\n{run_res.stdout}\nstderr:\n{run_res.stderr}"
+    )
+    assert "PASS p1_p2_independent_gyro_and_idle_handover" in run_res.stdout
+
+
+def test_ov_nfp_dir_resolves_storage_amiibo_on_host(tmp_path: Path) -> None:
+    """Verify upstream v0.6.0 ov_nfp_dir() resolves <storage>/dkb-ps5/amiibo via plat_exe_path."""
+    ov_nfp_c = UPSTREAM_RUNTIME / "ov_nfp.c"
+    assert ov_nfp_c.is_file(), f"Missing upstream ov_nfp.c: {ov_nfp_c}"
+
+    host_clang = shutil.which("clang")
+    if host_clang is None:
+        pytest.skip("Host clang required for upstream cpu.h/simd_fp.h builtins")
+
+    harness_c = tmp_path / "test_ov_nfp_dir.c"
+    harness_c.write_text(
+        r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "ov.h"
+#include "platform/platform.h"
+
+static const char *g_amiibo_dir_cfg = NULL;
+
+const char *cfg_get(const char *name) {
+    if (name && strcmp(name, "DKB_AMIIBO_DIR") == 0) {
+        return g_amiibo_dir_cfg;
+    }
+    return NULL;
+}
+int plat_exe_path(char *out, size_t cap) {
+    snprintf(out, cap, "/mnt/ext1/dkb-ps5/eboot.bin");
+    return 1;
+}
+uint8_t *plat_file_read(const char *path, uint64_t *size) {
+    (void)path;
+    if (size) *size = 0;
+    return NULL;
+}
+int plat_fs_list(const char *dir, int (*cb)(const char *, int, uint64_t, void *), void *ctx) {
+    (void)dir; (void)cb; (void)ctx;
+    return 0;
+}
+void plat_mutex_lock(PlatMutex *m) { (void)m; }
+void plat_mutex_unlock(PlatMutex *m) { (void)m; }
+uint64_t kern_now_ns(void) { return 1000000ULL; }
+void kern_bind_system_event(Cpu *c, uint64_t ev, int auto_clear) { (void)c; (void)ev; (void)auto_clear; }
+void kern_forget_system_event(uint64_t ev) { (void)ev; }
+void kern_signal_system_event(uint64_t ev) { (void)ev; }
+int ov_handheld(void) { return 0; }
+void rt_log(const char *fmt, ...) { (void)fmt; }
+void rt_fatal(const char *fmt, ...) { (void)fmt; __builtin_trap(); }
+
+int main(void) {
+    const char *d1 = ov_nfp_dir();
+    if (!d1 || strcmp(d1, "/mnt/ext1/dkb-ps5/amiibo") != 0) {
+        fprintf(stderr, "expected /mnt/ext1/dkb-ps5/amiibo, got %s\n", d1 ? d1 : "(null)");
+        return 1;
+    }
+    g_amiibo_dir_cfg = "/data/dkb-ps5/amiibo";
+    const char *d2 = ov_nfp_dir();
+    if (!d2 || strcmp(d2, "/data/dkb-ps5/amiibo") != 0) {
+        fprintf(stderr, "expected /data/dkb-ps5/amiibo, got %s\n", d2 ? d2 : "(null)");
+        return 2;
+    }
+    printf("PASS ov_nfp_dir\n");
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+
+    exe = tmp_path / "test_ov_nfp_dir"
+    compile_res = subprocess.run(
+        [
+            host_clang,
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            f"-I{UPSTREAM_RUNTIME}",
+            f"-I{UPSTREAM_RUNTIME / 'platform'}",
+            str(harness_c),
+            str(ov_nfp_c),
+            "-o",
+            str(exe),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert compile_res.returncode == 0, (
+        f"Host ov_nfp_dir compile failed:\n{compile_res.stdout}\n{compile_res.stderr}"
+    )
+
+    run_res = subprocess.run([str(exe)], capture_output=True, text=True, check=False)
+    assert run_res.returncode == 0, (
+        f"Host ov_nfp_dir failed (rc={run_res.returncode}):\n"
+        f"stdout:\n{run_res.stdout}\nstderr:\n{run_res.stderr}"
+    )
+    assert "PASS ov_nfp_dir" in run_res.stdout

@@ -644,6 +644,9 @@ int dkb_pad_set_motion(int slot, int enable) {
         } else if (enable != 0) {
             g_slots[slot].motion_enabled = 0;
             g_slots[slot].motion_retry_ns = pad_now_ns() + DKB_PAD_MOTION_RETRY_NS;
+        } else {
+            g_slots[slot].motion_enabled = 0;
+            g_slots[slot].motion_retry_ns = 0u;
         }
     }
     pthread_mutex_unlock(&g_pad_lock);

@@ -592,11 +592,17 @@ bool SDLCALL SDL_GamepadHasSensor(SDL_Gamepad *gamepad, SDL_SensorType type) {
 }
 
 bool SDLCALL SDL_SetGamepadSensorEnabled(SDL_Gamepad *gamepad, SDL_SensorType type, bool enabled) {
-    (void)type;
-    if (gamepad == NULL) {
+    if (gamepad == NULL || (type != SDL_SENSOR_ACCEL && type != SDL_SENSOR_GYRO)) {
         return false;
     }
-    return dkb_pad_set_motion(gamepad->slot, enabled ? 1 : 0) != 0;
+    const int en = enabled ? 1 : 0;
+    if (dkb_pad_set_motion(gamepad->slot, en) != 0) {
+        return true;
+    }
+    /* If scePadSetMotionSensorState transiently fails on an open slot while enabling,
+     * dkb_pad_set_motion arms motion_wanted=1 with 500 ms retry in dkb_pad_poll();
+     * SDL_GetGamepadSensorData returns false until motion_enabled becomes 1. */
+    return enabled && dkb_pad_slot_open(gamepad->slot) != 0;
 }
 
 float SDLCALL SDL_GetGamepadSensorDataRate(SDL_Gamepad *gamepad, SDL_SensorType type) {

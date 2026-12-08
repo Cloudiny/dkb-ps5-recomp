@@ -264,16 +264,23 @@ def test_gen_ps5_dkb_ini_variants_are_valid_for_cfg_c(
     assert kv["MEM_AVAIL_RESERVE_MB"] == "220"
     assert kv["VRAM_HEADROOM"] == "0"
     assert kv["ASYNC_PREEMPT"] == "0"
+    assert kv["MUTEX_SPIN"] == "0"
 
-    # Display, upscaler, and frame-gen checks
+    # Display, FSR 3.1 (v0.6.0), and frame-gen checks
     assert kv["WINDOW_SIZE"] == res
     assert kv["OUTPUT_RES"] == res
     assert kv["UPSCALER"] == "fsr3"
+    assert kv["OBJMV"] == "2"
+    assert kv["REACTIVE_MASK"] == "on"
+    assert kv["FSR3_SHARPNESS"] == "0"
+    assert kv["FSR3_SHADING_CHANGE"] == "100"
+    assert kv["LOD_BIAS"] == "amd"
     assert kv["FRAME_GEN"] == expected_fg
     assert kv["FRAME_GEN_BY"] == expected_fg_by
     assert kv["VK_PRESENT"] == expected_present
     assert kv["FPS_LIMIT"] == expected_fps
     assert kv["PAD_PROMPTS"] == "playstation"
+    assert kv["AMIIBO_DIR"] == "/data/dkb-ps5/amiibo"
 
 
 def test_gen_ps5_dkb_ini_falls_back_to_mirror_when_shadow_on_nonzero() -> None:
@@ -294,6 +301,7 @@ def test_gen_ps5_dkb_ini_falls_back_to_mirror_when_shadow_on_nonzero() -> None:
     assert kv_m2["SHADER_CACHE"] == "/mnt/ext1/dkb-ps5/shader-cache"
     assert kv_m2["PIPELINE_CACHE"] == "/mnt/ext1/dkb-ps5/pipeline-cache.bin"
     assert kv_m2["ROMFS_MODS"] == "/mnt/ext1/dkb-ps5/mods"
+    assert kv_m2["AMIIBO_DIR"] == "/mnt/ext1/dkb-ps5/amiibo"
 
 
 def test_gen_ps5_dkb_ini_cli_writes_file(tmp_path: Path) -> None:

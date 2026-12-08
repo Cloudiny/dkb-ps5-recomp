@@ -7,13 +7,18 @@
 
 int dkb_display_probe_init(void) {
     const DkbRadvConfig cfg = dkb_radv_default_config();
-    if (cfg.gpl != 0 || cfg.replay_threads != 0) {
+    if (cfg.async_preempt != 0 || cfg.gpl != 0 || cfg.pipe_sync == 0 || cfg.replay_threads != 0) {
         return 0;
     }
-    if (cfg.astc_bc == 0 || cfg.astc_bc1 == 0 || cfg.vk_subgroup_pin == 0) {
+    if (cfg.astc_bc == 0 || cfg.astc_bc1 == 0 || cfg.vk_subgroup_pin == 0 || cfg.mutex_spin != 0) {
         return 0;
     }
-    if (cfg.wave_size != DKB_RADV_WAVE_SIZE || cfg.feedback_mode == NULL || cfg.cache_dir == NULL) {
+    if (cfg.objmv != 2 || cfg.reactive_mask == NULL || cfg.lod_bias == NULL ||
+        cfg.fsr3_sharpness < 0 || cfg.fsr3_shading_change != 100) {
+        return 0;
+    }
+    if (cfg.wave_size != DKB_RADV_WAVE_SIZE || cfg.feedback_mode == NULL ||
+        cfg.memory_mode == NULL || cfg.cache_dir == NULL) {
         return 0;
     }
     return 1;

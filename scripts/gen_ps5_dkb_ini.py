@@ -117,6 +117,11 @@ def generate_dkb_ini(
         "# AMD FSR 3.1 temporal upscaler (also provides depth/motion vectors for FSR 3.1 frame interpolation).",
         "upscaler = fsr3",
         "dlss_mode = quality",
+        "objmv = 2",
+        "reactive_mask = on",
+        "fsr3_sharpness = 0",
+        "fsr3_shading_change = 100",
+        "lod_bias = amd",
         "window_filter = fsr1",
         "sharpness = 80",
         f"frame_gen = {fg_value}",
@@ -134,6 +139,8 @@ def generate_dkb_ini(
         "# PS5 RADV NAVI21 safety defaults & single-worker replay",
         "async_preempt = 0",
         "replay_threads = 0",
+        "# PS5 Zen 2 + RADV APU shares one SoC power budget; keep mutex spin off (0).",
+        "mutex_spin = 0",
         "gpl = 0",
         "# Compile Vulkan pipelines synchronously (1 at a time) so cold stage loads never exhaust PS5's 720 MiB FMEM.",
         "pipe_sync = 1",
@@ -170,6 +177,7 @@ def generate_dkb_ini(
         if packed_romfs
         else f"romfs_dir = {data_root}/game/romfs",
         f"romfs_mods = {data_root}/mods",
+        f"amiibo_dir = {data_root}/amiibo",
         "",
     ]
     return "\n".join(lines)
