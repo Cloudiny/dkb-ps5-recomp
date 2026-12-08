@@ -280,18 +280,19 @@ static void wake_sync_waiters(void) {
     }
 }
 
-// DKB_MUTEX_SPIN=<microseconds> (off unless set): a thread about to sleep in a guest mutex or condition variable wait,
-// or in a wait for a virtual core, first polls for that long without the kernel lock, pausing the host core between
-// reads. A hand-off that comes within it (a mutex convoy passes the mutex every few microseconds) then costs no host
-// sleep and wake-up: a condition variable wake-up costs 3-4 us on Windows (--probe-kernel), twice per pass of a convoy
-// (the mutex to its waiter, the core back to the thread that gave it up). Then the thread sleeps as before.
+// DKB_MUTEX_SPIN=<microseconds> (its default is set in cores_enabled): a thread about to sleep in a guest mutex or
+// condition variable wait, or in a wait for a virtual core, first polls for that long without the kernel lock, pausing
+// the host core between reads. A hand-off that comes within it (a mutex convoy passes the mutex every few
+// microseconds) then costs no host sleep and wake-up: a condition variable wake-up costs 3-4 us on Windows
+// (--probe-kernel), twice per pass of a convoy (the mutex to its waiter, the core back to the thread that gave it up).
+// Then the thread sleeps as before.
 static uint64_t g_mspin_ns;
 static int32_t g_mspin_cap;
 static volatile int32_t g_mspin_now;
 static void mspin_count(int woke, int got, uint64_t ns);
 
 // Holding G on entry and return, not meanwhile: polls *p until it is nonzero (woke) or >= 0 (!woke), or until end.
-// Capped at half the usable logical processors so holders always keep cores on 4-6 LP hosts, and yields every 256
+// Capped by g_mspin_cap (cores_enabled) so the core holders keep host processors, and yields every 256
 // iterations so a descheduled holder on the same core can run.
 static void mspin(const int *p, int woke, uint64_t end) {
     int32_t cap = g_mspin_cap;
@@ -386,15 +387,34 @@ static int cores_enabled(void) {
         if (g_ho_mode)
             rt_log("kernel: directed core hand-off at SVC return %s (DKB_SCHED_HANDOFF)",
                    g_ho_mode == 2 ? "in the B blocks of DKB_AB" : "on");
+        // Unset, it is 20 us on Windows with the core gate on, at most cpus - NCORE - 2 threads polling at once (16
+        // usable logical processors: 8; 12: 4; 10: 2; 8 or fewer: off), so the six core holders and the render, window
+        // and audio threads keep their processors. Breaking terrain on 3.2.0 (#570) passes a guest mutex between the
+        // priority-53 thread and another one 2,200-3,400 times in a frame, two host wake-ups per pass, 17-22 ms of the
+        // main thread's wait. With 20, over 1,900 frames of punching on a 5700X (16 LP; four runs with 20, two
+        // without), frames with over 1,000 critical-path lock hand-offs went from 2-3 per run to none (worst 34.6 ms
+        // -> 29.7-31.5 ms), and the process CPU time stayed within the run-to-run spread (166-183 s against 177-178 s
+        // in 94 s).
+        // Linux and macOS have their own spin-then-sleep locks and other wake-up costs and are not measured, so they
+        // keep it off unless set; so do the handheld profiles (cfg.c PROFILES), where the CPU and GPU share one power
+        // budget and polling CPU time can take clock from the GPU (#671: a Legion Go's GPU drops to 800 MHz when the
+        // game's CPU time rises). Set explicitly, the cap is half the usable processors, as before.
         const char *e = cfg_get("DKB_MUTEX_SPIN");
-        long us = e && *e ? atol(e) : 0;
         uint32_t cpus = plat_cpu_usable();
-        g_mspin_cap = cpus >= 2 ? (int32_t)(cpus / 2) : 0;
+        int set = e && *e;
+        int32_t safe = (int32_t)cpus - NCORE - 2, half = cpus >= 2 ? (int32_t)(cpus / 2) : 0;
+#ifdef _WIN32
+        int def_on = g_cores_on && safe > 0 && !strcmp(cfg_device_profile(), "desktop");
+#else
+        int def_on = 0;
+#endif
+        long us = set ? atol(e) : def_on ? 20 : 0;
+        g_mspin_cap = set ? half : (safe < half ? safe : half);
         g_mspin_ns = us > 0 && g_mspin_cap > 0 ? (uint64_t)(us > 1000 ? 1000 : us) * 1000 : 0;
         if (g_mspin_ns)
             rt_log("kernel: mutex, condition variable and core waits poll %llu us before they sleep "
-                   "(DKB_MUTEX_SPIN, at most %d threads at once on %u logical processors)",
-                   (unsigned long long)(g_mspin_ns / 1000), g_mspin_cap, cpus);
+                   "(DKB_MUTEX_SPIN%s, at most %d threads at once on %u logical processors)",
+                   (unsigned long long)(g_mspin_ns / 1000), set ? "" : " default", g_mspin_cap, cpus);
     }
     return g_cores_on;
 }
@@ -1255,6 +1275,9 @@ static void dg_sample(RtThread *t) {
 // pending preempt requests. A hang then leaves in the log what each thread was doing, which a hung process killed from
 // outside does not. The dump only reads under the scheduler lock, and reports a lock it cannot get within 200 ms.
 static volatile uint64_t g_stall_last_ns, g_stall_last_frame;
+static volatile uint32_t g_stall_n;   // stalls the watchdog has reported (the menu's Debug tab)
+
+uint32_t kern_stall_count(void) { return __atomic_load_n(&g_stall_n, __ATOMIC_RELAXED); }
 
 static void stall_line(const char *what, const RtThread *t) {
     const Cpu *c = t->cur;
@@ -1264,6 +1287,10 @@ static void stall_line(const char *what, const RtThread *t) {
            t->wkind, (unsigned long long)t->waddr, (unsigned long long)t->wobj, t->target ? t->target->handle : 0,
            (unsigned long long)(c ? c->pc : 0), (unsigned long long)(c ? c->x[30] : 0), (unsigned long long)t->sp_site);
 }
+
+// vk_pipeline.c: the pipeline side of the same stall (jobs, the Intel cache gate, its locks); nothing without a back end.
+void vk_pipeline_stall_report(void) __attribute__((weak));
+void vk_pipeline_stall_report(void) {}
 
 static void stall_dump(uint64_t idle_ns) {
     int got = 0;
@@ -1289,11 +1316,17 @@ static void stall_dump(uint64_t idle_ns) {
             if (k) plat_sleep_ms(1);
             if (plat_intr_stop(o->hthr, &rip[k], &rsp)) plat_intr_resume(o->hthr, 0);
         }
-        uintptr_t b = plat_exe_base();
-        rt_log("stall:   host rip exe+%#llx, exe+%#llx (lifted code %d, %d); disable count %u, redirect pending %d",
-               (unsigned long long)(rip[0] - b), (unsigned long long)(rip[1] - b),
+        // The module each rip falls in (a stall inside a system library or driver shows its name, not a negative exe
+        // offset), and the host function the guest called when its pc sits in the host-function window (#575).
+        char mn[2][128] = {"?", "?"};
+        uintptr_t mb[2] = {0, 0};
+        for (int k = 0; k < 2; k++) plat_module_of((uintptr_t)rip[k], mn[k], sizeof mn[k], &mb[k]);
+        const char *hf = o->cur ? hostfn_name(o->cur->pc) : NULL;
+        rt_log("stall:   host rip %s+%#llx, %s+%#llx (lifted code %d, %d); disable count %u, redirect pending %d; "
+               "host function %s",
+               mn[0], (unsigned long long)(rip[0] - mb[0]), mn[1], (unsigned long long)(rip[1] - mb[1]),
                rip[0] >= g_gen_lo && rip[0] <= g_gen_hi, rip[1] >= g_gen_lo && rip[1] <= g_gen_hi,
-               o->tlr ? ap_tlr(o)[0] : 0, o->ap_pending);
+               o->tlr ? ap_tlr(o)[0] : 0, o->ap_pending, hf ? hf : "-");
     }
     rt_log("stall: asynchronous preemption: %llu interrupted, %llu given up there; refused %llu in a host call, %llu "
            "outside game code, %llu disabled, %llu failed, %llu in an exception's dispatch, %llu in a system call, %llu "
@@ -1314,6 +1347,7 @@ static void stall_dump(uint64_t idle_ns) {
         if (!queued) stall_line("blocked", t);
     }
     unlock();
+    vk_pipeline_stall_report();   // outside the scheduler lock
 }
 
 // A one-off report from a guest thread (runtime/patches.c edge_report): who holds each virtual core, with priority,
@@ -1397,6 +1431,7 @@ static void stall_main(void *arg) {
             continue;
         }
         if (next && now < next) continue;
+        if (!next) __atomic_add_fetch(&g_stall_n, 1, __ATOMIC_RELAXED);   // a new stall, not a repeat of the dump
         stall_dump(now - last);
         next = now + 10000000000ull;
     }
@@ -1862,7 +1897,8 @@ void rt_spin_gate(Cpu *c, uint64_t head) {
     if (g_spin_on < 0) {
         const char *e = cfg_get("DKB_SPIN_HANDOFF_US");
         g_spin_handoff_ns = (uint64_t)(e && *e ? atoll(e) : 50) * 1000;
-        g_spin_on = !(cfg_get("DKB_SPIN") && !cfg_bool("DKB_SPIN"));
+        const char *spin = cfg_get("DKB_SPIN");   // read raw: DKB_SPIN has no settings-table row, which cfg_bool needs
+        g_spin_on = !(spin && !strcmp(spin, "0"));
     }
     t->sp_n++;
     t->sp_site = head;
@@ -2936,6 +2972,15 @@ static uint32_t se_find(uint64_t ev) {
         if (g_se[i].ev == ev) wh = g_se[i].wh;
     plat_mutex_unlock_shared(&g_se_lock);
     return wh;
+}
+
+// The game destroyed the event at ev (nn::os::DestroySystemEvent closes its handles) and is about to create one there
+// again: the next kern_bind_system_event binds the new one.
+void kern_forget_system_event(uint64_t ev) {
+    plat_mutex_lock(&g_se_lock);
+    for (int i = 0; i < g_nse; i++)
+        if (g_se[i].ev == ev) g_se[i--] = g_se[--g_nse];
+    plat_mutex_unlock(&g_se_lock);
 }
 
 void kern_bind_system_event(Cpu *c, uint64_t ev, int autoclear) {

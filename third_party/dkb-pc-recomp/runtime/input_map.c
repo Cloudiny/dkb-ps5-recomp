@@ -2,6 +2,7 @@
 // tab's edits (input_map.h). No Win32 or SDL here.
 #include <ctype.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -59,13 +60,25 @@ static const char *const key_names[KEY_COUNT] = {   // each group starts at its 
     [KEY_NUM0] = "num0", "num1", "num2", "num3", "num4", "num5", "num6", "num7", "num8", "num9",
     [KEY_NUM_ADD] = "num_add", "num_sub", "num_mul", "num_div", "num_decimal",
     [KEY_MINUS] = "minus", "equals", "lbracket", "rbracket", "semicolon", "apostrophe", "comma", "period", "slash",
-    "backslash", "grave"};
+    "backslash", "grave", "wheel_up", "wheel_down"};
+
+// The tables while the 3D map screen is open (runtime/dkb_map.c): the normal ones with each action that has a
+// DKB_BIND_MAP_<action> line rebound. map_any is 0 without such a line, then the normal tables serve the map too.
+static InputMap map_map;
+static int map_any;
+static atomic_int map_open;
+
+int input_map_screen_set(int open) { return atomic_exchange(&map_open, open != 0); }
+
+void input_map_copy_map(InputMap *m) { *m = map_any ? map_map : input_map; }
+
+static const InputMap *active(void) { return map_any && atomic_load_explicit(&map_open, memory_order_relaxed) ? &map_map : &input_map; }
 
 const char *input_action_name(int action) { return action >= 0 && action < ACTION_COUNT ? action_names[action] : NULL; }
 const char *input_key_name(int key) { return key > KEY_NONE && key < KEY_COUNT ? key_names[key] : NULL; }
 const char *input_pad_name(int pad) { return pad > PAD_NONE && pad < PAD_COUNT ? pad_names[pad] : NULL; }
 
-void input_map_reset(void) { input_map = defaults; }
+void input_map_reset(void) { input_map = defaults; map_any = 0; }
 
 static int key_id(const char *name) {
     for (int k = KEY_A; k < KEY_COUNT; k++)
@@ -179,7 +192,77 @@ static void build_from_cfg(InputMap *m, int log) {
     }
 }
 
-void input_map_configure(void) { build_from_cfg(&input_map, 1); }
+// Drops from m every key and pad that an overridden action (over[action]) holds from the actions that were not overridden,
+// so a key given to a map action does not also press the action it has outside the map.
+static void steal_from_others(InputMap *m, const uint8_t over[ACTION_COUNT]) {
+    int w = 0;
+    for (int i = 0; i < m->nkeys; i++) {
+        int taken = 0;
+        if (!over[m->keys[i].action])
+            for (int j = 0; j < m->nkeys; j++) taken |= over[m->keys[j].action] && m->keys[j].key == m->keys[i].key;
+        if (!taken) m->keys[w++] = m->keys[i];
+    }
+    m->nkeys = w;
+    for (int l = 0; l < PAD_LAYOUT_COUNT; l++) {
+        PadBinding *t = m->pads[l];
+        w = 0;
+        for (int i = 0; i < m->npads[l]; i++) {
+            int taken = 0;
+            if (!over[t[i].action])
+                for (int j = 0; j < m->npads[l]; j++) taken |= over[t[j].action] && t[j].pad == t[i].pad;
+            if (!taken) t[w++] = t[i];
+        }
+        m->npads[l] = w;
+    }
+}
+
+void input_map_configure(void) {
+    build_from_cfg(&input_map, 1);
+    map_map = input_map;
+    uint8_t over[ACTION_COUNT] = {0};
+    map_any = 0;
+    for (int a = 0; a < ACTION_COUNT; a++) {
+        char var[40];
+        snprintf(var, sizeof var, "DKB_BIND_MAP_%s", action_names[a]);
+        const char *v = cfg_get(var);
+        if (v && *v && bind_into(&map_map, action_names[a], v)) {
+            over[a] = map_any = 1;
+            rt_log("input: %s = %s", var + 4, v);
+        }
+    }
+    if (map_any) steal_from_others(&map_map, over);
+}
+
+static int line_cmp(const void *a, const void *b) { return strcmp(*(const char *const *)a, *(const char *const *)b); }
+
+uint64_t input_bind_hash(const char *const *lines, int n) {
+    const char *sorted[ACTION_COUNT];
+    if (n > ACTION_COUNT) n = ACTION_COUNT;
+    memcpy(sorted, lines, (size_t)n * sizeof *sorted);
+    qsort(sorted, (size_t)n, sizeof *sorted, line_cmp);
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (int i = 0; i < n; i++) {
+        for (const char *c = sorted[i]; *c; c++) h = (h ^ (uint8_t)*c) * 0x100000001b3ull;
+        h = (h ^ '\n') * 0x100000001b3ull;
+    }
+    return h;
+}
+
+uint64_t input_bind_hash_cfg(void) {
+    char text[ACTION_COUNT][320];
+    const char *lines[ACTION_COUNT];
+    int n = 0;
+    for (int a = 0; a < ACTION_COUNT; a++) {
+        char var[32];
+        snprintf(var, sizeof var, "DKB_BIND_%s", action_names[a]);
+        const char *v = cfg_get(var);
+        if (!v || !*v) continue;
+        snprintf(text[n], sizeof text[n], "BIND_%s=%s", action_names[a], v);
+        lines[n] = text[n];
+        n++;
+    }
+    return input_bind_hash(lines, n);
+}
 
 void input_map_face_spec(const InputMap *m, int layout, char out[5]) {
     static const char letter[PAD_COUNT] = {[PAD_SOUTH] = 's', [PAD_EAST] = 'e', [PAD_WEST] = 'w', [PAD_NORTH] = 'n'};
@@ -324,25 +407,28 @@ int input_pad_layout_pick(const char *setting, int east_labelled_a) {
 }
 
 uint64_t input_map_pad_buttons(const uint8_t down[PAD_COUNT], int layout) {
-    const PadBinding *t = input_map.pads[layout];
+    const InputMap *m = active();
+    const PadBinding *t = m->pads[layout];
     uint64_t b = 0;
-    for (int i = 0; i < input_map.npads[layout]; i++)
+    for (int i = 0; i < m->npads[layout]; i++)
         if (down[t[i].pad]) b |= 1ull << t[i].action;
     return b;
 }
 
 uint64_t input_map_buttons(const uint8_t down[KEY_COUNT]) {
+    const InputMap *m = active();
     uint64_t b = 0;
-    for (int i = 0; i < input_map.nkeys; i++)
-        if (input_map.keys[i].action < B_SL_LEFT && down[input_map.keys[i].key]) b |= 1ull << input_map.keys[i].action;
+    for (int i = 0; i < m->nkeys; i++)
+        if (m->keys[i].action < B_SL_LEFT && down[m->keys[i].key]) b |= 1ull << m->keys[i].action;
     return b;
 }
 
 void input_map_stick(const uint8_t down[KEY_COUNT], int stick, int32_t out[2]) {
+    const InputMap *t = active();
     int first = stick ? B_SR_LEFT : B_SL_LEFT, dir[4] = {0, 0, 0, 0};   // left, up, right, down
-    for (int i = 0; i < input_map.nkeys; i++) {
-        int a = input_map.keys[i].action - first;
-        if (a >= 0 && a < 4 && down[input_map.keys[i].key]) dir[a] = 1;
+    for (int i = 0; i < t->nkeys; i++) {
+        int a = t->keys[i].action - first;
+        if (a >= 0 && a < 4 && down[t->keys[i].key]) dir[a] = 1;
     }
     int dx = dir[2] - dir[0], dy = dir[1] - dir[3];
     int32_t m = dx && dy ? DIAGONAL : STICK_MAX;
@@ -389,49 +475,80 @@ static int pad_list_has(const InputPadDevice *devices, int count, uint32_t id) {
 }
 
 uint32_t input_pad_choose(InputPadSelection *s, const InputPadDevice *devices, int count,
-                          const char *preferred, uint32_t current) {
+                          const char *preferred, const char *player2, uint32_t current) {
+    s->reserved = 0;
     uint32_t *ids = count ? malloc((size_t)count * sizeof *ids) : NULL;
     if (count && !ids) return pad_list_has(devices, count, current) ? current : devices[0].id;
+    // Keep a manual Player 2 assignment free when another pad can serve as Player 1.
+    // With only one pad connected, that pad can still play. An explicit Player 1 choice has priority.
+    uint32_t reserved = 0, saved = 0, fallback = 0;
+    int reserve = s->keep && count > 1 && strcmp(player2, "auto") && strcmp(player2, preferred);
+    for (int i = 0; i < count; i++) {
+        if (!strcmp(devices[i].key, preferred)) saved = devices[i].id;
+        if (reserve && !strcmp(devices[i].key, player2)) reserved = devices[i].id;
+        else if (!fallback) fallback = devices[i].id;
+    }
+    s->reserved = reserved;
+    int current_available = current != reserved && pad_list_has(devices, count, current);
+    int mode_changed = s->initialized && s->keep != s->keep_seen;
     uint32_t wanted = 0;
-    if (!s->initialized || s->force || strcmp(preferred, s->preferred)) {
-        // Initial inventory is a baseline, not a batch of new connections. An explicit menu choice wins
-        // over simultaneous arrivals and cancels a pending automatic takeover.
-        for (int i = 0; i < count; i++)
-            if (!strcmp(devices[i].key, preferred)) wanted = devices[i].id;
+    if (!s->initialized || s->force || mode_changed || strcmp(preferred, s->preferred)) {
+        // The startup inventory and mode changes are baselines, not new controller arrivals.
+        wanted = saved;
         s->automatic = !wanted;
-        if (!wanted && count) wanted = devices[0].id;
+        if (!wanted) wanted = mode_changed && current_available ? current : fallback;
         s->pending = wanted != current ? wanted : 0;
         snprintf(s->preferred, sizeof s->preferred, "%s", preferred);
         s->force = 0;
     } else {
-        if (s->pending == current || !pad_list_has(devices, count, s->pending)) s->pending = 0;
+        int keep_current = s->keep && current_available;
+        if (s->pending == current || s->pending == reserved || !pad_list_has(devices, count, s->pending) ||
+            (keep_current && s->pending != saved))
+            s->pending = 0;
         for (int i = 0; i < count; i++) {
             int known = 0;
             for (int j = 0; j < s->count; j++) if (devices[i].id == s->ids[j]) known = 1;
-            if (!known && (!(s->keep && pad_list_has(devices, count, current)) || !strcmp(devices[i].key, preferred))) {
+            if (!known && (!keep_current || devices[i].id == saved) && devices[i].id != reserved) {
                 // If several devices arrive in one poll, the last enumerated arrival wins.
                 s->pending = devices[i].id;
                 s->automatic = 1;
             }
         }
         // Retain the requested takeover until selected or disconnected; input.c caches actual failed opens.
-        if (s->pending) wanted = s->pending;
-        else if (pad_list_has(devices, count, current)) wanted = current;
+        if (reserved && current == reserved && saved) {
+            wanted = saved;
+            s->pending = wanted;
+            s->automatic = 0;
+        } else if (s->pending) wanted = s->pending;
+        else if (current_available) wanted = current;
         else {
-            if (count) wanted = devices[0].id;
+            wanted = fallback;
             s->automatic = 1;
         }
+        if (s->takeover != reserved && pad_list_has(devices, count, s->takeover)) {
+            wanted = s->takeover;
+            s->automatic = 1;
+            s->pending = 0;
+        }
     }
+    s->takeover = 0;
     for (int i = 0; i < count; i++) ids[i] = devices[i].id;
     free(s->ids);
     s->ids = ids;
     s->count = count;
     s->initialized = 1;
+    s->keep_seen = s->keep;
     return wanted;
 }
 
-uint32_t input_pad2_choose(const InputPadDevice *devices, int count, uint32_t player1, uint32_t current2) {
+uint32_t input_pad2_choose(const InputPadDevice *devices, int count, uint32_t player1, uint32_t current2,
+                           const char *preferred) {
     if (!player1) return 0;
+    if (strcmp(preferred, "auto")) {
+        for (int i = 0; i < count; i++)
+            if (devices[i].id != player1 && !strcmp(devices[i].key, preferred)) return devices[i].id;
+        return 0;
+    }
     if (current2 != player1 && pad_list_has(devices, count, current2)) return current2;
     for (int i = 0; i < count; i++)
         if (devices[i].id != player1) return devices[i].id;

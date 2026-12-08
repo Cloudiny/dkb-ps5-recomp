@@ -51,6 +51,11 @@ int script_parse_line(char *line, ScriptEv *e, char *err, size_t err_n) {
     if (!strcmp(name, "wait")) return parse_wait(line + off, e, err, err_n);
     long a, b;
     double c;
+    if (!strcmp(name, "MARK")) {   // "<time> MARK <label>": applies once, input.c logs it and tells the profiler
+        if (sscanf(line + off, " %47s", e->text) < 1) { snprintf(err, err_n, "MARK needs a label"); return -1; }
+        e->mark = 1;
+        return 1;
+    }
     if (!strcmp(name, "LSTICK") || !strcmp(name, "RSTICK")) {
         int n = sscanf(line + off, "%ld %ld %lf", &a, &b, &c);
         if (n < 2) { snprintf(err, err_n, "%s needs x y [hold]", name); return -1; }
@@ -64,6 +69,17 @@ int script_parse_line(char *line, ScriptEv *e, char *err, size_t err_n) {
     if (e->bit < 0) { snprintf(err, err_n, "unknown button %s", name); return -1; }
     if (sscanf(line + off, "%lf", &c) == 1 && c > 0) e->hold = (uint64_t)(c * unit + 0.5);
     snprintf(e->text, sizeof e->text, "%s", name);
+    return 1;
+}
+
+int script_screen_stream(const char *path, char *name, size_t cap) {
+    const char *dir = strstr(path, "Sound/Resource/Stream/");
+    if (!dir) return 0;
+    const char *base = dir + strlen("Sound/Resource/Stream/");
+    size_t n = strlen(base);
+    if (n < 6 || strcmp(base + n - 5, ".bwav") || n >= cap || n >= 63 || strpbrk(base, " \t/\\#")) return 0;
+    if (!strncmp(base, "Ui_", 3) || !strncmp(base, "Pv_", 3)) return 0;   // interface sounds and player voices
+    memcpy(name, base, n + 1);
     return 1;
 }
 

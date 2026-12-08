@@ -13,6 +13,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <errno.h>
 #include <string.h>
 
 #include "cfg.h"
@@ -21,6 +22,7 @@
 #include "input.h"
 #include "nvn_api.h"
 #include "platform/platform.h"
+#include "report.h"
 
 #define SYM_INIT_START "_ZN2nn4init5StartEmmPFvvES2_S2_"
 // main: return addresses of nnMain's SetFocusHandlingMode call (1.1.1 and 1.2.1 from this port's analysis of main;
@@ -155,18 +157,6 @@ void rt_boot_event(const char *what, Cpu *c, const char *detail) {
 // ---- --seconds S
 // A PNG with stored (uncompressed) deflate blocks: no compression library, and the shot is only read by tools.
 // rt_write_png (declared in host.h) is shared with the DKB_DUMP frame dump (vk_dump.c).
-static uint32_t crc32_update(uint32_t crc, const uint8_t *p, size_t n) {
-    static uint32_t table[256];
-    if (!table[1])
-        for (uint32_t i = 0; i < 256; i++) {
-            uint32_t c = i;
-            for (int k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
-            table[i] = c;
-        }
-    for (size_t i = 0; i < n; i++) crc = table[(crc ^ p[i]) & 0xFF] ^ (crc >> 8);
-    return crc;
-}
-
 static void png_chunk(FILE *f, const char *type, const uint8_t *data, uint32_t n) {
     uint8_t hdr[8] = {(uint8_t)(n >> 24), (uint8_t)(n >> 16), (uint8_t)(n >> 8), (uint8_t)n};
     memcpy(hdr + 4, type, 4);
@@ -201,8 +191,15 @@ void rt_write_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h)
     }
     uint32_t ad = b << 16 | a;
     z[zn++] = (uint8_t)(ad >> 24), z[zn++] = (uint8_t)(ad >> 16), z[zn++] = (uint8_t)(ad >> 8), z[zn++] = (uint8_t)ad;
+    // A shot or a frame dump is a diagnostic, so one that cannot be written (a full disk, say) is logged and skipped
+    // instead of ending the game. It may run on the shot writer thread (series_shot), where a fatal error would end the
+    // process in the middle of the game's frame.
     FILE *f = fopen(path, "wb");
-    if (!f) rt_fatal("boot: cannot write %s", path);
+    if (!f) {
+        rt_log("boot: cannot write %s (%s); the picture is skipped", path, strerror(errno));
+        free(z), free(raw);
+        return;
+    }
     static const uint8_t sig[8] = {0x89, 'P', 'N', 'G', 13, 10, 26, 10};
     uint8_t ihdr[13] = {(uint8_t)(w >> 24), (uint8_t)(w >> 16), (uint8_t)(w >> 8), (uint8_t)w,
                         (uint8_t)(h >> 24), (uint8_t)(h >> 16), (uint8_t)(h >> 8), (uint8_t)h, 8, 6, 0, 0, 0};
@@ -210,7 +207,11 @@ void rt_write_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h)
     png_chunk(f, "IHDR", ihdr, 13);
     png_chunk(f, "IDAT", z, (uint32_t)zn);
     png_chunk(f, "IEND", NULL, 0);
-    if (fclose(f)) rt_fatal("boot: cannot write %s", path);
+    int bad = ferror(f);
+    if (fclose(f) || bad) {
+        rt_log("boot: cannot write %s (%s); the picture is skipped", path, strerror(errno));
+        remove(path);
+    }
     free(z);
     free(raw);
 }
@@ -314,6 +315,29 @@ static void save_shot(const tex_t *t, const char *path) {
 // present), box-filtered to 480x270; DKB_SHOTS=w<lo>-<hi>:<step> takes them by world-clock seconds instead, the first
 // present at or after each step (full size with DKB_SHOTS_FULL=1), for finding short glitches. Pipeline builds stay asynchronous, so the
 // pictures show what a player sees. The presented formats shot_pixels converts are saved; another gets one line.
+// The PNG of a series shot is encoded and written by a thread of its own: at 2880x1620 the encode took about 100 ms
+// on the presenting thread, a hitch at every step, so with a shot every 600 presents most two-second windows under
+// 57 fps in a frame-rate run were a shot. At most SHOT_JOBS writers run at once; a shot beyond that is written on the
+// presenting thread as before. rt_shots_drain, on every exit path (gfx_exit_release), waits for the writers, so the
+// last pictures are whole when the process ends.
+enum { SHOT_JOBS = 4 };
+typedef struct { char path[PLAT_PATH_MAX]; uint8_t *px; uint32_t w, h; } ShotJob;
+static volatile int32_t shot_jobs;   // writers started and not yet done
+static void shot_write(void *arg) {
+    ShotJob *j = arg;
+    rt_write_png(j->path, j->px, j->w, j->h);
+    free(j->px);
+    free(j);
+}
+static void shot_thread(void *arg) {
+    shot_write(arg);
+    plat_dec32(&shot_jobs);
+}
+
+void rt_shots_drain(void) {
+    for (int i = 0; i < 200 && __atomic_load_n(&shot_jobs, __ATOMIC_ACQUIRE) > 0; i++) plat_sleep_ms(10);   // at most 2 s
+}
+
 static void series_shot(const tex_t *t, uint64_t n) {
     static int parsed;
     static unsigned long long lo, hi, step, next;
@@ -349,10 +373,14 @@ static void series_shot(const tex_t *t, uint64_t n) {
         free(out);
         return;
     }
-    char path[PLAT_PATH_MAX];
-    snprintf(path, sizeof path, "%s/f%05llu.png", dir, (unsigned long long)n);
-    rt_write_png(path, out, ow, oh);
-    free(out);
+    ShotJob *j = malloc(sizeof *j);
+    if (!j) rt_fatal("boot: out of memory for a DKB_SHOTS frame");
+    snprintf(j->path, sizeof j->path, "%s/f%05llu.png", dir, (unsigned long long)n);
+    j->px = out, j->w = ow, j->h = oh;
+    if (plat_inc32(&shot_jobs) > SHOT_JOBS || !plat_thread_spawn(shot_thread, j, "shot writer", 0)) {
+        plat_dec32(&shot_jobs);
+        shot_write(j);
+    }
 }
 
 // A --seconds run ends at the first present after the world clock (game time since the save's first frame,
@@ -377,6 +405,7 @@ void rt_frame_presented(const tex_t *t, uint64_t n) {
     fs_save_flush();
     gfx_backend()->save();   // the pipeline cache and keys; nothing on a back end without a device
     input_script_report();
+    fnprof_write();
     prof_write();
     fflush(stderr);
     gfx_exit_release();
@@ -423,6 +452,7 @@ static void boot_main(void *arg) {
     ldr_load(rt_config()->exefs);
     rt_patches_init();
     dkb_camera_init();
+    dkb_map_init();
     frame_step_init();
     res_init();
     cb_addr[0] = hostfn_register("<rtld loader_ready>", cb_loader_ready);

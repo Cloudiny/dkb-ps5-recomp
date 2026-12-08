@@ -1,0 +1,174 @@
+name: DKB setup zip
+
+# Builds DKB-Setup-<version>-windows.zip (the portable tools, the source and the installer GUI) and the Linux and macOS
+# source packages DKB-Setup-<version>-linux-x86_64.tar.gz and -macos-arm64.zip (tools/make_release_posix.py), and the self-contained Linux AppImage, with no game data.
+# Beside the Windows zip, make_release.py writes DKB-Launcher.exe and dkb-release.txt, the manifest the launcher updates
+# from (docs/installer.md, "Launcher and updates"); the release must carry all three under these names.
+# A manual run or a push to a tag only uploads the zips as workflow artifacts; a tag named v* also publishes them as a
+# GitHub release with the notes of .github/release-notes.md (0.x is experimental, see issue #85): v0.4.2 as the latest
+# release, v0.4.2-rc1 as a pre-release, which the launcher never offers (tools/check_release.py).
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+# The build jobs only read the repository; only the publish job, which runs nothing but GitHub's own checkout and
+# artifact download, may write a release.
+permissions:
+  contents: read
+
+jobs:
+  zip:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # make_release.py stamps the commit into the version
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - uses: astral-sh/setup-uv@v5   # make_release.py installs the installer's wheels with uv
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - run: python tools/check_content.py
+      - run: python tools/build_xlate.py
+      - run: python tools/make_release.py --game dkb --zip   # also runs check_content over the folder
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DKB-Setup-windows
+          path: |
+            build/release/DKB-Setup-*-windows.zip
+            build/release/DKB-Launcher.exe
+            build/release/dkb-release.txt
+          if-no-files-found: error
+
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v5
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - name: Install the build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld ninja-build make cmake libopus-dev libvpx-dev libzstd-dev libvulkan-dev spirv-tools
+      - name: Install SDL3 (not in Ubuntu 24.04)
+        run: |
+          # outside the checkout: check_content scans the working tree and the SDL sources hold files over its size limit
+          cd "$RUNNER_TEMP"
+          curl -fsSL https://github.com/libsdl-org/SDL/releases/download/release-3.4.18/SDL3-3.4.18.tar.gz | tar xz
+          cmake -S SDL3-3.4.18 -B sdl-build -G Ninja -DSDL_TESTS=OFF -DSDL_UNIX_CONSOLE_BUILD=ON -DCMAKE_BUILD_TYPE=Release
+          cmake --build sdl-build
+          sudo cmake --install sdl-build
+      - run: python tools/check_content.py
+      - run: python tools/make_release_posix.py --platform linux --pack
+      - name: Check the package from its own folder
+        run: |
+          cd build/release/DKB-Setup-*-linux
+          ./setup.sh --check
+          uv venv --python 3.12 .venv
+          uv pip install --python .venv/bin/python -r tools/requirements-installer.txt
+          .venv/bin/python -m installer --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DKB-Setup-linux
+          path: build/release/DKB-Setup-*-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  macos:
+    runs-on: macos-latest   # Apple silicon; macos-14 is not offered to this repository
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v5
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - name: Install the build dependencies
+        run: brew install llvm ninja sdl3 molten-vk vulkan-headers vulkan-loader opus libvpx zstd spirv-tools spirv-cross
+      - run: python tools/check_content.py
+      - run: python tools/make_release_posix.py --platform macos --pack
+      - name: Check the package from its own folder
+        run: |
+          cd build/release/DKB-Setup-*-macos
+          ./setup.command --check
+          uv venv --python 3.12 .venv
+          uv pip install --python .venv/bin/python -r tools/requirements-installer.txt
+          .venv/bin/python -m installer --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DKB-Setup-macos
+          path: build/release/DKB-Setup-*-macos-arm64.zip
+          if-no-files-found: error
+
+  appimage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Fetch refs
+        run: sh tools/fetch_refs.sh
+      - name: Fetch the release toolchain
+        run: python tools/make_release_linux.py --fetch-toolchain --out build/ci-toolchain
+      - name: Build the self-contained AppImage in the pinned container (as in dkb-linux.yml)
+        run: |
+          python tools/make_release_linux.py --game dkb --stub             --out build/release/DKB-Setup-linux             --appimage "build/release/DKB-Setup-$(cat VERSION)+$(git rev-parse --short HEAD)-x86_64.AppImage"             --ci-container
+      - name: Smoke-test the AppImage
+        env:
+          DKB_SETUP_HOME: ${{ runner.temp }}/dkb-setup
+        run: xvfb-run -a ./build/release/DKB-Setup-*-x86_64.AppImage --appimage-extract-and-run --selftest
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DKB-Setup-appimage
+          path: |
+            build/release/DKB-Setup-*-x86_64.AppImage
+          if-no-files-found: error
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [zip, linux, macos, appimage]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write   # gh release create
+    steps:
+      - uses: actions/checkout@v4   # for .github/release-notes.md
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Check the launcher manifest against the tag and the files
+        id: manifest
+        run: |
+          # The launcher installs the release whose dkb-release.txt names its own tag, and checks the files' size and
+          # SHA-256 against it: they must be the bytes published here. A pre-release tag (v0.4.2-rc1) is published as
+          # a pre-release, which no launcher offers (tools/check_release.py).
+          cat dist/dkb-release.txt
+          kind=$(python3 tools/check_release.py dist "$GITHUB_REF_NAME") || { echo "$kind"; exit 1; }
+          echo "kind=$kind" >> "$GITHUB_OUTPUT"
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KIND: ${{ steps.manifest.outputs.kind }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/DKB-Setup-* dist/DKB-Launcher.exe dist/dkb-release.txt --repo "$GITHUB_REPOSITORY" "--$KIND" --title "DKB Recomp $GITHUB_REF_NAME" --notes-file .github/release-notes.md --generate-notes

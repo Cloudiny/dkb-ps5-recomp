@@ -9,6 +9,7 @@
 #include "astc_opaque.h"   // AstcOpaqueScan (the ASTC BC rules whose interface is below)
 #include "nvn_obj.h"   // pool_t, tex_t, view_t, samp_par, NVNcopyRegion (memory and textures block)
 #include "gfx.h"       // GfxShader, GfxShaderRes, GfxShaderAnswers (pipelines block)
+#include "vk_sidecar.h"
 
 // Required (device choice fails without them): Vulkan 1.3; VK_KHR_swapchain, VK_KHR_push_descriptor,
 // VK_EXT_depth_clip_control, VK_EXT_external_memory_host; features timelineSemaphore, dynamicRendering,
@@ -67,7 +68,8 @@ typedef struct {
     int amd_sc;                        // AMD's Windows driver branch for RDNA 1 and 2 ("AMD proprietary shader compiler")
     int moltenvk;                      // the driver is MoltenVK (VK_DRIVER_ID_MOLTENVK)
     int radv;                          // Mesa's RADV (VK_DRIVER_ID_MESA_RADV)
-    int amd_slices;                    // a discrete AMD GPU on the proprietary driver, where sliced passes were measured (vk_exec.c par_threads)
+    int nvidia_prop;                   // NVIDIA's proprietary driver (VK_DRIVER_ID_NVIDIA_PROPRIETARY)
+    int amd_slices;                    // a discrete AMD GPU on the proprietary driver or RADV, where sliced passes were measured (vk_exec.c par_threads)
 } VkCaps;
 extern VkCaps vk_caps;
 void vk_caps_driver(VkPhysicalDevice p);             // first, before vkCreateDevice: vk_caps.amd, amd_sc
@@ -127,10 +129,13 @@ void vk_crumbs_report_address(uint64_t address);
 // VK_IMAGE_LAYOUT_GENERAL (vk_texture.c images: the present makes earlier writes visible and orders later writes after
 // the blit). All its writes must be submitted to gfx_queue before the call (queue order does the rest). Starts the
 // window on first use. A minimised window or a lost swapchain skips the frame. Calls serialise on an internal lock.
-void vk_present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4]);
+// Returns 1 after submitting the blit, 0 for a skipped frame and -1 for a slot setup, wait or submit failure.
+int vk_present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4]);
 // vk_present_image split in two: vk_present_blit submits the blit and leaves the present waiting, vk_present_flip
-// queues it. The next blit or a swapchain rebuild queues a waiting present first.
-void vk_present_blit(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4]);
+// queues it. The next blit or a swapchain rebuild queues a waiting present first. thumbnail names the flight frame
+// to capture, and antilag names the game's Anti-Lag present stage. Zero disables either for this blit.
+int vk_present_blit(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4],
+                    uint64_t thumbnail, uint64_t antilag);
 // The window scaling on the present (vk_fsr.c, window_filter.h): src's crop rectangle {x, y, w, h} scaled into the
 // rectangle out {x, y, w, h} of dst, a swapchain image in TRANSFER_DST; src is in GENERAL and fmt its format; pq: src
 // is the game's own HDR picture (PQ code values in A2B10G10R10), which has its own pass and no AMD FSR 1. Returns what
@@ -139,8 +144,14 @@ void vk_present_blit(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int
 // sharpness is 0, or linear scaling with no sharpen; or the pass is not available): the caller blits.
 int vk_fsr_record(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat fmt, int pq, int sw, int sh,
                   const int crop[4], VkImage dst, const int out[4]);
+// RCAS on another upscaler's picture (vk_fsr.c): in (sampled) to out (storage, RGBA16F), w x h, sharp 1..100 as the
+// Sharpness setting; records one dispatch, the caller orders it; 0 when the passes are not available.
+int vk_fsr_rcas(VkCommandBuffer cb, VkImageView in, VkImageView out, uint32_t w, uint32_t h, int sharp);
 void vk_fsr_idle(void);      // the picture skips the pass: its images go back
-void vk_fsr_release(void);   // before the device goes away
+// before the device goes away: the pass's images and views (the passes stay, see vk_fsr_destroy)
+void vk_fsr_release(void);
+// the device teardown, after the replay is drained and the device idle: the passes too
+void vk_fsr_destroy(void);
 // SMAA on the present (vk_smaa.c): with DKB_SMAA = low|medium|high, records SMAA of the rectangle to {x, y, w, h} of the
 // swapchain image dst, which is in TRANSFER_DST and holds the scaled picture, and leaves it there; 0 = nothing recorded.
 int vk_smaa_record(VkCommandBuffer cb, VkImage dst, const int to[4]);
@@ -162,6 +173,13 @@ typedef struct {
     // it (the game's format, a sampled view in GENERAL), for the frame without its HUD; NULL: none
     VkImageView picture;
     uint32_t picture_w, picture_h;
+    // for DLSS Frame Generation (vk_dlssg.cpp, frame_gen_by = dlss), as VkTemporalIn has them: the motion image
+    // itself (it is copied), the scene's projection and view, and this frame's clip space to the last one's
+    // (has_to_prev 0: no frame before)
+    VkImage motion_image;
+    float proj[16], view[12];
+    double to_prev[16];
+    int has_to_prev;
 } VkFiInputs;
 // CRT filters on the present (vk_crt.c): with DKB_CRT_FILTER = lottes_grille|lottes_tv|hyllian|zfast, records the
 // filter over the rectangle {x, y, w, h} of the swapchain image dst, which is in TRANSFER_DST and holds the scaled SDR
@@ -172,8 +190,8 @@ void vk_crt_idle(void);
 void vk_crt_release(void);
 // Frame generation (vk_framegen.c, DKB_FRAME_GEN = auto or 2x to 8x), called by the present thread. vk_fg_record:
 // before the game's frame is presented, copies the crop of src (the window texture, in GENERAL, fmt its format, w x h)
-// into its history and, when the frame before is there, makes the frames between them; frame_no (0: none) goes to
-// vk_thumbs_frame for the game's frame. fi: the scene's depth and motion of this frame (vk_fsr3fi_take), NULL or not
+// into its history and, when the frame before is there, makes the frames between them; frame_no names the game's
+// flight thumbnail (0: none). fi: the scene's depth and motion of this frame (vk_fsr3fi_take), NULL or not
 // valid for none: at 2x with frame_gen_by = fsr3, AMD FSR 3.1's interpolation makes the frame from them (vk_fsr3fi.c).
 // Returns 1 at 2x when a made frame exists (then the caller calls vk_fg_show in
 // place of the blit), 2 when the frames go to the display thread, which presents them (the caller neither blits nor
@@ -185,6 +203,8 @@ void vk_crt_release(void);
 int vk_fg_record(VkImage src, VkFormat fmt, int w, int h, const int crop[4], const VkFiInputs *fi, uint64_t frame_no, uint64_t antilag);
 void vk_fg_show(int (*pending)(void), uint64_t frame, uint64_t antilag);
 void vk_fg_release(void);   // before the device goes away
+// Made frames presented so far (any thread): the performance overlay's frames-on-screen rate.
+uint64_t vk_fg_made_total(void);
 // AMD Anti-Lag 2 (vk_antilag.c, DKB_ANTILAG). vk_antilag_available: the device can run it (0 before the device).
 // vk_antilag_frame: the index of the game frame being made now (its input stage was given), 0 while off or none; a
 // present job keeps it. vk_antilag_input: after the game presented, the next frame's input stage, where the driver
@@ -220,15 +240,15 @@ void vk_hdr_release(void);   // before the device goes away
 void vk_present_flip(void);
 void vk_present_lock(void);     // the lock vk_present_release runs under (vk_framegen.c display_main)
 // vk_present_image under vk_present_lock, gfx_window_start called before the lock was taken (the start lock is never
-// taken under the present lock)
-void vk_present_image_held(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4]);
+// taken under the present lock). The return value and per-frame arguments are the same as vk_present_blit's.
+int vk_present_image_held(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4],
+                          uint64_t thumbnail, uint64_t antilag);
 // vk_backend.c: until kern_now_ns() reaches at: a sleep to 1 ms before it, then yields
 void vk_wait_until(uint64_t at);
 void vk_present_unlock(void);
 // DKB_FLIGHT thumbnails (GfxBackend.thumbs_enable, thumbs_read; flight.c): the present thread blits every presented
 // frame into a host-visible ring of n thumbnails.
 void vk_thumbs_enable(int n);            // before the first present; n slots of FLIGHT_THUMB_W x FLIGHT_THUMB_H
-void vk_thumbs_frame(uint64_t frame);    // the present thread names the frame of the vk_present_image call that follows
 // Copies frame's thumbnail as RGBA when the ring still holds it complete; 0 when it was never written, is still in
 // flight or was overwritten. Takes the present lock for one slot copy (about 20 us); any thread.
 int vk_thumbs_read(uint64_t frame, uint8_t *rgba);
@@ -375,7 +395,8 @@ uint64_t vk_usnap_drops(void);
 void vk_usnap_view(uint64_t upto);
 const void *vk_usnap_bytes(uint64_t addr, uint64_t n);   // the copy's bytes for the CPU; NULL: not copied or dropped
 const void *vk_usnap_bytes_aligned(uint64_t addr, uint64_t n, uint64_t align);   // same, requiring arena offset % align == 0
-void vk_usnap_cpu_reads(int on);   // on: keep c4 copies in cached host memory for subsequent submissions
+// cached host copies for the next submissions: 1, of the c4 regions; 2, also of the blocks DKB_OBJMV reads (vk_usnap.c)
+void vk_usnap_cpu_reads(int on);
 int vk_usnap_covers(uint64_t addr, uint64_t n);   // a copy of this submission overlaps the range
 void vk_usnap_drop(uint64_t addr, uint64_t n);   // the replay makes the GPU write [addr, addr+n) of guest memory
 void vk_usnap_drop_many(const uint64_t (*r)[2], uint32_t n);   // vk_usnap_drop of each [r[i][0], r[i][1]), one lock
@@ -399,7 +420,10 @@ void vk_mem_mirror_prologue(VkCommandBuffer cb, uint64_t fence, uint32_t upto); 
 // Shadow storage (vk_memory.c): vk_sync.c calls vk_mem_shadow_sync right before each submit; the replay notes every GPU
 // write into CPU-visible memory at record time (vk_mem_gpu_pending) and reports it at the fence with vk_gpu_written,
 // which copies the bytes back into guest memory before telling the texture cache (vk_guest_written).
-void vk_mem_shadow_sync(void);
+void vk_mem_shadow_sync(void);         // vk_mem_shadow_sync_pools, then vk_mem_shadow_sync_done
+void vk_mem_shadow_sync_pools(void);   // the pools resolved, or queued for their mirror, since the last call take the
+                                       // CPU's writes
+void vk_mem_shadow_sync_done(void);    // the part these syncs precede is submitted next
 void vk_mem_gpu_pending(uint64_t addr, uint64_t size);
 void vk_gpu_written(uint64_t addr, uint64_t size);
 // One range of a submission's GPU writes: {address, size, buffer the GPU wrote or VK_NULL_HANDLE}.
@@ -417,6 +441,9 @@ void vk_gpu_written_many(const VkGpuWrite *w, int n);
 #define VK_WB_LAZY (1ull << 63)
 int vk_mem_mirror_probe(uint64_t addr);   // --probe-vkexec: the pool at addr gets its mirror as on a first buffer use;
                                           // 1 when it has one
+// --probe-vkexec: whether a page the mirror's sync queues after a shadow sync took the pool's touch is in the shadow
+// after the next shadow sync (1 or 0; -1 without shadow storage or a mirror). The caller submits afterwards.
+int vk_mem_shadow_touch_probe(uint64_t addr);
 void vk_mem_class_log(const VkPhysicalDeviceProperties *p, const VkPhysicalDeviceMemoryProperties *m);   // once
 int vk_mem_class_of(uint64_t addr);               // VK_MCLS_* of the pool at addr (NONE when unbacked)
 void vk_mem_census(uint64_t frame);               // at each present: pool census and traffic, logged at frame 1800 and,
@@ -448,6 +475,9 @@ int vk_mem_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now);
 // this epoch (a guest submission). For checks that may see writes made during the epoch one epoch late.
 int vk_mem_changed_snap(uint64_t addr, uint64_t size, uint32_t since, uint32_t epoch, uint32_t *now);
 void vk_mem_snap_stats(uint64_t *checks, uint64_t *calls, uint64_t *untracked);   // since the last call
+// Without a write watch (macOS): the regions over [addr, addr+size) are candidates for the next freeze pass, because
+// a texture there kept the bytes of its last upload (vk_memory.c WW_NONE). Elsewhere it does nothing.
+void vk_mem_freeze_hint(uint64_t addr, uint64_t size);
 
 // Upload batch: one command buffer on gfx_queue that texture uploads and texel copies record into. begin/end bracket
 // the recording (recursive lock); vk_staging (between them) returns a mapped host buffer that lives until the batch
@@ -462,6 +492,7 @@ void vk_upload_end(void);
 void *vk_staging(VkDeviceSize size, VkBuffer *buf, VmaAllocation *alloc);
 uint64_t vk_upload_flush(int wait);
 int vk_upload_done(uint64_t seq);                 // the upload batch seq (vk_upload_flush's value) has completed
+void vk_upload_wait(uint64_t seq);                // waits for the batches up to seq, submitting it if open; not later ones
 // The sequence number of the open upload batch, the value vk_upload_flush will return for it. Only between
 // vk_upload_begin and vk_upload_end.
 uint64_t vk_upload_seq(void);
@@ -519,7 +550,7 @@ void vk_mem_shutdown(void);                        // before vk_shutdown: waits 
 // texture (CPU-written pool storage, MNG tex_mirrored) is uploaded on first use and again when its storage pages were
 // written; once the GPU wrote it (vk_texture_gpu_written) the image is its content. A returned pointer stays valid
 // until the next call that may drop textures (release, pool fini); copy what outlives that.
-typedef struct {
+typedef struct VkTexImage {
     VkImage image;
     VkFormat format;               // after the fallbacks of tex_vk_format (ASTC -> RGBA8, RGB -> RGBA)
     VkImageType type;
@@ -586,6 +617,7 @@ void vk_texture_unlock(void);
 const VkTexImage *vk_texture_by_id_locked(const dpool_ref *pool, int id, view_t *view, int *has_view);
 const VkTexImage *vk_texture_peek_by_id_locked(const dpool_ref *pool, int id, view_t *view, int *has_view, int *target);
 VkSampler vk_sampler_by_id_locked(const dpool_ref *pool, int id);
+VkSampler vk_sampler_by_id_stage_locked(const dpool_ref *pool, int id, int stage);
 // The slot's sampler with nearest filtering and no anisotropy: a depth texture read without a compare lands on one texel
 // on the Switch although the game binds a linear sampler, and MacNativeGames samples it the same way. VK_NULL_HANDLE
 // for an empty slot.
@@ -625,7 +657,11 @@ void vk_texture_write_back(uint64_t addr, uint64_t size);   // writes those imag
 // The replay's deferred-read write-back (DKB_WB_ASYNC, default on): copies recorded and submitted without waiting,
 // written to the storage by a later vk_texture_wb_poll once they completed. DKB_WB_ASYNC=0: vk_texture_write_back.
 void vk_texture_write_back_async(uint64_t addr, uint64_t size);
+int vk_texture_wb_async_on(void);                   // DKB_WB_ASYNC: vk_texture_write_back_async does not wait
 void vk_texture_wb_poll(void);                      // finishes the asynchronous write-backs whose copies completed
+// The submitting thread, once the guest submission of value fence is on the queue: queues the copies of the targets it
+// rendered that waited reads hit lately, behind it (DKB_WB_AHEAD).
+void vk_texture_copy_ahead(uint64_t fence);
 void vk_texture_range_gone(uint64_t lo, uint64_t size, VmaAllocation alloc);   // vk_pool_fini: drop the images there
 void vk_texture_stats(uint64_t *images, uint64_t *uploads, uint64_t *reuploads);
 // Entries now, live and released (TextureFinalize, kept until sweep_released), with the bytes of their own memory
@@ -649,6 +685,8 @@ int vk_dlss_wanted(void);
 int vk_dlss_instance_exts(const char **out, int max);
 int vk_dlss_device_exts(const char **out, int max);
 int vk_dlss_record(VkCommandBuffer cb, uint64_t fence, const VkTexImage *in, const VkTexImage *out);
+int vk_dlss_record_pre_tonemap(VkCommandBuffer cb, uint64_t fence, const VkTexImage *in, const VkTexImage *out);
+void vk_dlss_reset_history(void);
 int vk_dlss_warm(VkCommandBuffer cb, uint64_t fence);   // once, at the first compute dispatch: NGX and the model
                                                       // load; 1 when it recorded into cb (rebind after it)
 void vk_dlss_release(void);   // device idle, before it goes away
@@ -670,9 +708,28 @@ typedef struct {
     uint32_t depth_level, depth_layer;
     float proj[16];
     double vp[16];                // for vk_temporal_done
+    float view[12];               // the rows of the scene's view matrix [R | t]
+    double to_prev[16];           // this frame's clip space to the last one's, row-major; meaningful when reset is 0
 } VkTemporalIn;
 int vk_temporal_inputs(VkCommandBuffer cb, uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, int fresh, VkTemporalIn *t);
 void vk_temporal_done(const VkTemporalIn *t, uint32_t w, uint32_t h, uint32_t ow);
+// The reactive mask for FSR 3.1 (vk_reactive.c, reactive_mask = on|view|ab, off by default, #580): where this
+// frame's picture does not match the last frame's at the place the camera-only vectors point to, something moved on
+// its own. vk_reactive_mode: 0 off, 1 on, 2 view (read once a frame; ab is 1 in the B blocks of DKB_AB, else 0).
+// vk_reactive_record: the mask of this frame's colour (a sampled view of w x h in GENERAL, of format color_format) and
+// inputs t (after vk_temporal_inputs, with t->temporal set), recorded into cb; fence is the value its submission
+// signals. The mask's view (R8 UNORM, w x h, GENERAL, 0 to 1), or NULL when the setting is off or the pass could not be
+// made (nothing recorded then; with the setting itself off, the images go). Called at every FSR 3.1 evaluation, with
+// the mask off too. vk_reactive_show (view): the picture (a sampled view of ow x oh) in grey with the last recorded
+// mask over it in red into out (a storage view). vk_reactive_idle_release: the images go (FSR 3.1 let its own go, or no
+// temporal upscaler is chosen), the log line naming why with what ("FSR 3.1 not used" or "no upscaler chosen") and the
+// frame count; vk_reactive_release: everything, device idle.
+int vk_reactive_mode(void);
+VkImageView vk_reactive_record(VkCommandBuffer cb, uint64_t fence, VkImageView color, VkFormat color_format,
+                               const VkTemporalIn *t, uint32_t w, uint32_t h);
+void vk_reactive_show(VkCommandBuffer cb, VkImageView picture, VkImageView out, uint32_t ow, uint32_t oh);
+void vk_reactive_idle_release(const char *what);
+void vk_reactive_release(void);
 // AMD FSR 3.1 frame interpolation (vk_fsr3fi.c, frame_gen_by = fsr3), over the inputs above. vk_fsr3fi_wanted: the
 // setting asks for it and the device can run it. vk_fsr3fi_note: vk_temporal_done's hand-over of this frame's inputs
 // (w x h: the render size) for the frame's present. vk_fsr3fi_take: the inputs noted since the last take, once
@@ -760,6 +817,51 @@ void vk_sync_shutdown(void);               // finish, stop the completion thread
 // command buffer it holds at the end (0: that one stays empty and is not submitted). A weak vk_sync.c version accepts
 // empty streams only.
 int vk_exec_record(VkCommandBuffer cb, const uint64_t *handles, int n, uint64_t fence, uint64_t submitted_ticks);
+// DKB_FENCE_EARLY (0 off, the default; 1 on; ab alternates with the A/B blocks of DKB_AB). A guest submission whose
+// replay reaches the game's upscaler dispatch with a temporal upscaler chosen (FSR 4, FSR 3.1, DLSS) is replayed as two
+// host submissions under one hold of the submission lock: the first (value F) stops before that dispatch, the second
+// (F + 1, "the tail") replays it and everything after it (the upscaler, the 4K HUD, the HDR output pass). The guest's
+// fence (QueueFenceSync) gets F when the tail recorded nothing the guest can observe, else F + 1 (vk_sync.c
+// vk_sync_submit_guest). The race and ordering argument is in vk_exec.c above vk_exec_fe_arm.
+// vk_exec_fe_arm(1) before the first half's recording, (0) after it; vk_exec_fe_stopped: that recording stopped before
+// the upscaler; vk_exec_record_resume records the second half from there (handles as given to the first half).
+void vk_exec_fe_arm(int on);
+int vk_exec_fe_stopped(void);
+int vk_exec_fe_wanted(void);    // vk_exec_draw.c op_dispatch: the walk would stop at the upscaler
+int vk_exec_fe_request(void);   // it is the upscaler: the walk stops before it (1), nothing is recorded for it here
+int vk_exec_record_resume(VkCommandBuffer cb, const uint64_t *handles, int n, uint64_t fence, uint64_t submitted_ticks);
+// While the tail is recorded (vk_fe_tail), every guest-visible effect it records is noted by kind (vk_fe_dirty): a GPU
+// write into CPU-visible buffer memory (note_written), a transfer op with a guest-visible result (copy into a buffer,
+// buffer fill, counter report or reset, event signal, render condition), a GPU write into a mirrored texture (one with
+// CPU-visible storage), and a GPU write into a VRAM-mirrored pool. vk_fe_collect: the tail's buffer resolves of
+// CPU-visible pools are kept (vk_mem_fe_span) and guard the shadow storage once the tail is submitted (vk_mem_fe_guard):
+// a CPU write the shadow sync would copy into a guarded range first waits for the GPU to reach the tail's value.
+enum { VK_FE_WRITE, VK_FE_XFER, VK_FE_TEX, VK_FE_MIRROR, VK_FE_N };
+extern volatile int vk_fe_tail, vk_fe_collect;
+extern volatile uint32_t vk_fe_gen;   // bumped before each tail: descriptor memos taken before it resolve again
+void vk_sync_fe_last(uint64_t v[2]);  // the two values of the last guest submission when it was split, else 0, 0
+// The tail's guest-visible effects that need no GPU result take effect at the first half's value F instead of the
+// tail's (vk_exec.c above vk_exec_fe_arm): counter reports other than samples passed (the counter callback writes a
+// host time), event signals, and the inline uniform updates (their bytes are in the command; vk_fe_ub_note keeps them,
+// and their guest copy is written at F; the shadow does not take the guest's bytes of them until the tail is done).
+extern uint64_t vk_fe_first;   // F while a tail records, else 0
+// vk_completion_add for a value whose submission may already be done: run here and now when it is (the caller then
+// sees its effect before the value can be reported done to anyone it tells), else queued in value order.
+void vk_completion_add_early(uint64_t fence, void (*fn)(void *), void *arg);
+void vk_sync_wait_gpu(uint64_t value);   // waits for the GPU to reach value; a GPU hang is reported as the completion thread does
+void vk_fe_ub_note(uint64_t dst, const void *data, uint64_t size);
+void vk_fe_effect(void (*fn)(void *), void *arg);   // a completion callback of the tail, run at F once the tail is queued
+void vk_texture_copy_small(uint64_t fence);   // the guest wait's small target copies, queued behind the first half
+void vk_mem_gpu_pending_drop(uint64_t addr, uint64_t size);   // a vk_mem_gpu_pending range whose write-back is not made
+extern volatile uint32_t vk_fe_mask;   // the kinds noted since vk_fe_tail was set (bit per VK_FE_*)
+// Set by op_update_ub on its own thread around its mirror write: an inline uniform update's guest copy is written at
+// the first half's value (vk_fe_ub_note), so its mirror write is not a tail write the guest could miss.
+extern _Thread_local int vk_fe_ub_skip;
+void vk_fe_dirty(int why);
+void vk_mem_fe_span(uint64_t addr, uint64_t size);
+void vk_mem_fe_guard(uint64_t value);
+void vk_mem_fe_stats(uint64_t *waits, uint64_t *wait_ns, uint64_t *spans, uint64_t *clears);   // since the last call
+void vk_usnap_refence(uint64_t fence);   // the tail goes on with the first half's snapshot: its GPU writes drop at fence
 // Record internal GPU work through the same submission and completion lifetime as NVN command handles. CPU
 // recording is synchronous. Only the queue owner or an exclusively drained/idle backend may call it, without
 // simultaneous producers. Preserve queued-fence order; never nest submission or replay inside the callback.
@@ -882,6 +984,8 @@ typedef struct {
     // Descriptor update template per set (vk_pipeline.c make_tpl): reads one VkDescSlot per descriptor, in binding order,
     // from the start of the set's descriptors. VK_NULL_HANDLE: the set is written with VkWriteDescriptorSet structs.
     VkDescriptorUpdateTemplate tpl[2];
+    int ssbo_len;                          // compute push set: push each storage buffer's bound range as a push constant
+                                           // at its binding (spirv_ssbo_len.h), where the stage reads its lengths
 } VkPipeInfo;
 // One descriptor of the packed array a descriptor update template reads (VkPipeInfo.tpl), 24 bytes for every type; the
 // bytes a type leaves unused are zero, so equal descriptors compare equal byte for byte.
@@ -942,7 +1046,8 @@ int vk_pipeline_set_indep(int on);
 typedef struct { uint64_t graphics, compute, failures, hits, layouts, push_layouts, async_built, pending_skips; } VkPipeStats;
 void vk_pipeline_stats(VkPipeStats *s);
 void vk_pipeline_save(void);               // writes the VkPipelineCache to pipeline-cache.bin next to dkb.exe
-void vk_pipeline_autosave(void);           // vk_pipeline_save at most every 20 s, when pipelines were built since
+void vk_pipeline_autosave(void);           // vk_pipeline_save at most every 20 s, when pipelines were built since,
+                                           // after DKB_PCACHE_QUIET ms without a new one or 2 min after the first
 void vk_pipeline_shutdown(void);           // waits for background builds, saves, destroys pipelines, layouts and the
                                            // cache; before vk_shutdown
 int vk_pipeline_selftest(void);            // one graphics and one compute pipeline from census shaders; 0 on success
@@ -952,5 +1057,40 @@ void vk_clear_stencil_masked(VkCommandBuffer cb, VkFormat format, uint32_t sampl
                              VkImageView view, uint32_t width, uint32_t height, VkRect2D scissor,
                              uint32_t mask, uint32_t value);
 void vk_clear_shutdown(VkDevice device);   // after device idle, before destroying the device
+
+#ifdef __APPLE__
+// On macOS the queue calls of every file that includes vk.h go to the driver's own entry points (vkGetDeviceProcAddr,
+// set right after the device is made; the loader's exported functions until then), not through the loader's
+// trampolines, which find the driver's function through the dispatch pointer the loader keeps in the first word of
+// the handle. MoltenVK writes its own marker back into that word whenever it names the object in a report to a
+// messenger (MVKVulkanAPIObject getVkHandle), and it reports a failed command buffer on the queue from its completion
+// thread: the next vkQueueSubmit through the loader then read the marker as a pointer and crashed (in libvulkan
+// vkQueueSubmit, reading 0x1cdc0de). vk_device.c mvk_report_cb puts the word back for the device's handles it is told
+// about; the queue, which the submitting threads use while MoltenVK reports, needs no word. Other platforms keep the
+// loader's functions.
+typedef struct {
+    PFN_vkQueueSubmit submit;
+    PFN_vkQueueSubmit2 submit2;
+    PFN_vkQueueWaitIdle wait_idle;
+    PFN_vkQueuePresentKHR present;
+} VkQueueFns;
+extern VkQueueFns vk_queue_fns;
+static inline VkResult vk_queue_submit(VkQueue q, uint32_t n, const VkSubmitInfo *s, VkFence f) {
+    return vk_queue_fns.submit ? vk_queue_fns.submit(q, n, s, f) : (vkQueueSubmit)(q, n, s, f);
+}
+static inline VkResult vk_queue_submit2(VkQueue q, uint32_t n, const VkSubmitInfo2 *s, VkFence f) {
+    return vk_queue_fns.submit2 ? vk_queue_fns.submit2(q, n, s, f) : (vkQueueSubmit2)(q, n, s, f);
+}
+static inline VkResult vk_queue_wait_idle(VkQueue q) {
+    return vk_queue_fns.wait_idle ? vk_queue_fns.wait_idle(q) : (vkQueueWaitIdle)(q);
+}
+static inline VkResult vk_queue_present(VkQueue q, const VkPresentInfoKHR *p) {
+    return vk_queue_fns.present ? vk_queue_fns.present(q, p) : (vkQueuePresentKHR)(q, p);
+}
+#define vkQueueSubmit(q, n, s, f) vk_queue_submit(q, n, s, f)
+#define vkQueueSubmit2(q, n, s, f) vk_queue_submit2(q, n, s, f)
+#define vkQueueWaitIdle(q) vk_queue_wait_idle(q)
+#define vkQueuePresentKHR(q, p) vk_queue_present(q, p)
+#endif
 
 #include "vk_rec.h"   // last: its macros route the vkCmd* calls of every file that includes vk.h

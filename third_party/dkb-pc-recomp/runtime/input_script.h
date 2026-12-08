@@ -16,7 +16,7 @@ enum { SCRIPT_WAIT_NONE, SCRIPT_WAIT_WORLD, SCRIPT_WAIT_FILE };
 // seg: the index of the wait line that governs this line (the last one before it), -1 for none (script_link).
 typedef struct {
     uint64_t at, hold, landed;
-    int bit, stick, timed;
+    int bit, stick, timed, mark;   // mark: a MARK line, its label in text (no button, no stick)
     int32_t x, y;
     int logged;
     int wait, seg;
@@ -32,6 +32,11 @@ extern const ScriptButton script_buttons[16];   // the 16 Switch buttons by scri
 // Parses one script line (a '#' comment is cut off in place). 1: *e holds the event; 0: blank or comment; -1: a bad
 // line, err says why.
 int script_parse_line(char *line, ScriptEv *e, char *err, size_t err_n);
+
+// Whether a RomFS path opened by the game marks a screen for the recorder's "wait file" lines (DKB_INPUT_RECORD): a music
+// or ambience stream, Sound/Resource/Stream/<name>.bwav, other than the interface sounds (Ui_) and player voices (Pv_),
+// which play on any screen. 1 with the file name in name (cap bytes), else 0.
+int script_screen_stream(const char *path, char *name, size_t cap);
 
 // Sets seg of every line: the last wait line before it.
 void script_link(ScriptEv *ev, int n);

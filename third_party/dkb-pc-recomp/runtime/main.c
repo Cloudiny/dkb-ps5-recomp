@@ -18,7 +18,7 @@
 //     --boot            run the game to the first NVN call
 //     --seconds S       run the game (implies --boot's start-up) until the world clock (game time since the loaded
 //                       save's first frame) passed S seconds, then exit 0 at that present
-//     --shot PNG        with --seconds: save that frame; env DKB_GPU=null|vulkan selects the back end
+//     --shot PNG        with --seconds: save that frame; env DKB_GPU=null|vulkan|metal (macOS) selects the back end
 //     (no mode)         run the game
 //
 // Also here: the runtime services the generated code calls besides rt_dispatch and rt_svc (rt_brk, rt_udf,
@@ -36,6 +36,7 @@
 #include "platform/platform.h"
 #include "sha256.h"
 #include "splash.h"
+#include "sysinfo.h"
 #include "vk_driver_env.h"
 
 #define MAX_MODULES 16
@@ -104,6 +105,21 @@ const char *rt_log_path(void) {
     return __atomic_load_n(&g_log_state, __ATOMIC_ACQUIRE) == LOG_FILE ? g_log_path : NULL;
 }
 
+// The release number of a version, before any '-' or '+': 0.5.4+973c626 (a build) and 0.5.4-dev+973c626 (the setup
+// tools of a git checkout, installer/layout.py) both compare as 0.5.4.
+static int same_release(const char *a, const char *b) {
+    size_t na = strcspn(a, "-+"), nb = strcspn(b, "-+");
+    return na == nb && !strncmp(a, b, na);
+}
+
+// DKB_TOOLS_VERSION is set by the setup tools that start the game (installer/guilogic.py play_env). A setup run that
+// stopped before its compile step leaves the old dkb.exe in place, so the two versions can differ. The menu shows the
+// same fact on screen (ui/menu.cpp hint_alpha).
+const char *rt_stale_tools(void) {
+    const char *tools = cfg_get("DKB_TOOLS_VERSION");
+    return tools && *tools && !same_release(tools, rt_port_version) ? tools : NULL;
+}
+
 // Opens the log file for a game run (game = 1) and writes the buffered lines to it; anything else drops them. Runs on
 // the main thread before the boot starts other threads.
 static void log_open(int game) {
@@ -164,8 +180,81 @@ static RtConfig cfg;
 const RtConfig *rt_config(void) { return &cfg; }
 
 // ---- runtime services the generated code calls (cpu.h)
+// DKB_FNPROF=1: counts how often each lifted function is entered (FN_ENTER in cpu.h), for finding the functions that run
+// only in one game state (tools/fnprof_diff.py, docs/dkb-testing.md). One open-addressing table of address -> count,
+// shared by every guest thread: an empty slot has key 0 (no function sits at 0), a slot is claimed by CAS on the key and
+// counted with relaxed atomic adds. A probe that finds no slot in FNPROF_PROBE steps adds to a dropped total instead of
+// failing, so a full table loses counts but never stalls or crashes the game.
+#define FNPROF_SLOTS (1u << 18)
+#define FNPROF_PROBE 32
+typedef struct { uint64_t key, n; } FnSlot;
 volatile int g_fnprof = 0;
-void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0) { (void)addr, (void)lr, (void)x0; }
+static FnSlot *fn_tab;
+static uint64_t fn_dropped;
+static FILE *fn_out;
+static const char *fn_label = "start";
+
+static void fnprof_start(void) {
+    fn_tab = calloc(FNPROF_SLOTS, sizeof *fn_tab);
+    if (fn_tab) g_fnprof = 1;
+    else rt_log("fnprof: cannot allocate the table");
+}
+
+void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0) {
+    (void)lr, (void)x0;
+    uint32_t i = (uint32_t)((addr * 0x9E3779B97F4A7C15ull) >> 46);   // top 18 bits
+    for (int p = 0; p < FNPROF_PROBE; p++, i = (i + 1) & (FNPROF_SLOTS - 1)) {
+        uint64_t k = __atomic_load_n(&fn_tab[i].key, __ATOMIC_RELAXED);
+        if (!k && __atomic_compare_exchange_n(&fn_tab[i].key, &k, addr, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) k = addr;
+        if (k == addr) { __atomic_fetch_add(&fn_tab[i].n, 1, __ATOMIC_RELAXED); return; }
+    }
+    __atomic_fetch_add(&fn_dropped, 1, __ATOMIC_RELAXED);
+}
+
+// Appends the current cumulative counts under the label of the window that just ended; fnprof_diff.py subtracts
+// consecutive dumps. Counting goes on meanwhile, so a dump is a few hits ahead of its mark on the busiest functions.
+// ponytail: not locked, a MARK (input thread) and the exit dump racing would interleave lines; marks are seconds apart.
+static void fnprof_dump(const char *label) {
+    if (!g_fnprof) return;
+    if (!fn_out) {
+        const char *p = cfg_get("DKB_FNPROF_OUT");
+        char def[600];
+        if (!p || !*p) {
+            char dir[500];
+            if (!sysinfo_log_folder(dir, sizeof dir)) snprintf(dir, sizeof dir, ".");
+            snprintf(def, sizeof def, "%s/fnprof.tsv", dir);
+            p = def;
+        }
+        fn_out = fopen(p, "w");
+        if (!fn_out) { rt_log("fnprof: cannot write %s", p); g_fnprof = 0; return; }
+        rt_log("fnprof: writing %s", p);
+    }
+    char d[160];
+    for (uint32_t i = 0; i < FNPROF_SLOTS; i++) {
+        uint64_t k = __atomic_load_n(&fn_tab[i].key, __ATOMIC_RELAXED);
+        if (!k) continue;
+        ldr_describe(k, d, sizeof d);
+        char *sp = strchr(d, ' ');   // "main+0x1234 (symbol+0x10)" -> "main+0x1234"
+        if (sp) *sp = 0;
+        fprintf(fn_out, "%s\t%s\t%llu\n", label, d, (unsigned long long)__atomic_load_n(&fn_tab[i].n, __ATOMIC_RELAXED));
+    }
+    fprintf(fn_out, "%s\t#dropped\t%llu\n", label, (unsigned long long)__atomic_load_n(&fn_dropped, __ATOMIC_RELAXED));
+    fflush(fn_out);
+}
+
+// A MARK line of the input script (input.c): the window named fn_label ends here, the one named label starts.
+void fnprof_mark(const char *label) {
+    if (!g_fnprof) return;
+    fnprof_dump(fn_label);
+    fn_label = strdup(label);
+}
+
+// Exit (boot.c): dumps the last window under its own label (there is no separate "exit" window) and stops counting.
+void fnprof_write(void) {
+    fnprof_dump(fn_label);
+    if (fn_out) { fclose(fn_out); fn_out = NULL; }
+    g_fnprof = 0;
+}
 
 void rt_brk(Cpu *c, uint32_t imm, uint64_t pc) {
     char at[128], lr[128];
@@ -573,7 +662,7 @@ static int usage(const char *argv0) {
     fprintf(stderr, "usage: %s [--exefs DIR] [--romfs DIR] [--profile DIR] [--set KEY=VALUE ...] [--version] [--help] [--selftest | --probe-loader | "
                     "--probe-cfg | --probe-dpi | --probe-commit-later (Windows) | --probe-kernel | --probe-ipc | --probe-ipc-lifetime | --probe-services | --probe-fs | --probe-gfx-abi | "
                     "--probe-nvn | --probe-nvn-tex | --probe-window | --probe-shader | --probe-shader-geometry | --probe-vkmem | "
-                    "--probe-vkexec | --probe-vkgeometry | --probe-vkgeometry-passthrough | --probe-vkgeometry-passthrough-ordering | --probe-vkclear | --probe-vkcopy-astc | --probe-vkpool | --probe-vkreset | --probe-astc | --probe-movie | --probe-splash | --probe-aoc | --prepare-shaders | --translate-shaders | --warm-shaders | --boot |--seconds S [--shot PNG]]\n", argv0);
+                    "--probe-vkexec | --probe-vkgeometry | --probe-vkgeometry-passthrough | --probe-vkgeometry-passthrough-ordering | --probe-vkclear | --probe-vkcopy-astc | --probe-vkpool | --probe-vkreset | --probe-astc | --probe-movie | --probe-splash | --probe-aoc | --prepare-shaders | --translate-shaders | --warm-shaders | --warm-shaders-if-needed | --boot |--seconds S [--shot PNG]]\n", argv0);
     return 2;
 }
 
@@ -654,10 +743,21 @@ int main(int argc, char **argv) {
     cfg = (RtConfig){.exefs = rt_default_exefs, .romfs = rt_default_romfs, .profile = rt_default_profile,
                      .gpu = cfg_get("DKB_GPU")};
     portable_paths(&cfg);   // command-line paths below still win
-    if (cfg.gpu && strcmp(cfg.gpu, "null") && strcmp(cfg.gpu, "vulkan")) {
-        rt_logf("DKB_GPU must be null or vulkan, not '%s'\n", cfg.gpu);
+    if (cfg.gpu && strcmp(cfg.gpu, "null") && strcmp(cfg.gpu, "vulkan") && strcmp(cfg.gpu, "metal")) {
+        rt_logf("DKB_GPU must be null, vulkan or metal, not '%s'\n", cfg.gpu);
         return 2;
     }
+#ifndef __APPLE__
+    if (cfg.gpu && !strcmp(cfg.gpu, "metal")) {   // the Metal back end (mtl_*.m) is built on macOS only
+        rt_logf("DKB_GPU=metal is macOS only\n");
+        return 2;
+    }
+#elif !DKB_METAL4
+    if (cfg.gpu && !strcmp(cfg.gpu, "metal")) {   // built with an SDK older than macOS 26: mtl_*.m are empty (gfx.h)
+        rt_logf("DKB_GPU=metal needs a build made with the macOS 26 SDK (Xcode 26); this one runs on Vulkan (MoltenVK)\n");
+        return 2;
+    }
+#endif
     const char *mode = NULL;
     for (int i = 1; i < argc; i++) {
         const char **path = !strcmp(argv[i], "--exefs") ? &cfg.exefs : !strcmp(argv[i], "--romfs") ? &cfg.romfs
@@ -701,6 +801,14 @@ int main(int argc, char **argv) {
     if (cfg.shot && !cfg.seconds) return usage(argv[0]);
     if (cfg.seconds && mode) return usage(argv[0]);
     log_open(!mode);
+    const char *fp = cfg_get("DKB_FNPROF");
+    if (fp && !strcmp(fp, "1")) fnprof_start();   // after log_open: it logs, and the dump goes next to the log
+    // Outside log_open, so the line also reaches a frontend that captures stderr into its own file (log_open then keeps
+    // no logs/dkb.log).
+    const char *stale = rt_stale_tools();
+    if (stale)
+        rt_log("version: this game was built with %s but started by the %s setup tools; run the setup again to rebuild it",
+               rt_port_version, stale);
     if (!mode) {
         // console = 0: a frontend that starts the game gets no console window in front of the game's (#238).
         if (!cfg_bool("DKB_CONSOLE")) {
@@ -748,6 +856,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "--prepare-shaders")) return gfx_shader_tool(GFX_TOOL_PREPARE_SHADERS);
     if (!strcmp(mode, "--translate-shaders")) return gfx_shader_tool(GFX_TOOL_TRANSLATE_SHADERS);
     if (!strcmp(mode, "--warm-shaders")) return gfx_shader_tool(GFX_TOOL_WARM_SHADERS);
+    if (!strcmp(mode, "--warm-shaders-if-needed")) return gfx_shader_tool(GFX_TOOL_WARM_SHADERS_IF_NEEDED);
     if (!strcmp(mode, "--boot")) { cfg.boot = 1; rt_boot(); return 0; }
     fprintf(stderr, "%s: unknown option '%s'\n", argv[0], mode);   // a mistyped or unsupported flag is named (#402)
     return usage(argv[0]);

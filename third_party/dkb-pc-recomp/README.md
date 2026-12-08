@@ -6,7 +6,10 @@
 [![Help wanted](https://img.shields.io/github/issues/Lucas-blip-png/dkb-pc-recomp/help%20wanted?label=help%20wanted)](https://github.com/Lucas-blip-png/dkb-pc-recomp/issues?q=is%3Aopen+label%3A%22help+wanted%22)
 [![Discussions](https://img.shields.io/github/discussions/Lucas-blip-png/dkb-pc-recomp)](https://github.com/Lucas-blip-png/dkb-pc-recomp/discussions)
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-support%20the%20work-ff5e5b?logo=ko-fi&logoColor=white)](https://ko-fi.com/lucasblippng)
+[![GitHub Sponsors](https://img.shields.io/badge/GitHub%20Sponsors-support-ea4aaa?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/Lucas-blip-png)
 [![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/kCkDsqu37y)
+
+<a href="https://recomplauncher.com/game/dkb-pc-recomp"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
 
 **DKB Recomp** is a static recompilation of *Donkey Kong Bananza* (Nintendo Switch 2, 2025) into a native Windows
 x86-64 application with a Vulkan renderer. There is no emulator at run time: the game's ARM64 code is translated to C
@@ -25,12 +28,53 @@ As far as we know, no other static recompilation of a Switch 2 game is public.
 ## Status
 
 **Playable on recent NVIDIA cards, well past the first level.** Players report runs through layer -101, sublayer 200,
-the Glacier layer, Snow World (Layer 500), the Resort and the Tempest layer. The current release is 0.5.2
-(24 November): the TOTK to DKB rename of settings and files, the Feast Layer black shards (#439), 4 GB cards (#437)
-and Switch 2 controllers on USB. The [latest release](https://github.com/Lucas-blip-png/dkb-pc-recomp/releases/latest) carries
+the Glacier layer, Snow World (Layer 500), the Resort and the Tempest layer. The current release is 0.6.0
+(7 December): device profiles for Windows handhelds, a mod manager with code patches, one-click bug reports, keyboard
+button prompts and map keys, co-op motion, MoltenVK rendering on macOS, optional DLSS before tonemapping, no map
+stutter and fewer slow frames while breaking terrain. The [latest release](https://github.com/Lucas-blip-png/dkb-pc-recomp/releases/latest) carries
 `DKB-Launcher.exe`, one small Windows file that installs the build tools, builds the game from your own dump (`.nup`,
 `.nx` or folders) and updates in place with one click. It also has the setup zip, a Linux AppImage, and a
 macOS preview: [docs/installer.md](docs/installer.md).
+
+New in 0.6.0:
+- Handhelds: device profiles for the Steam Deck, ROG Ally, Legion Go and MSI Claw families (`device_profile`).
+- Mods: F1 > Mods orders and disables the folders in `mods/`, setup unpacks mod zips and applies IPS and `.pchtxt` code
+  patches.
+- Debugging: F1 > Menu > Save bug report, input recordings that replay as scenarios, and a debug tab.
+- Controls: keyboard button prompts and map-only bindings (#637), a bindable mouse wheel, co-op motion for player 2
+  (#670), and the game's Brazilian Portuguese and Polish (#678, #688).
+- Performance and image: no map stutter (#661), fewer slow frames while breaking terrain (#570), per-object motion
+  vectors on by default (#580), optional DLSS before tonemapping (#647).
+- Setup: faster updates (#646), optional RenHDrum (#675) and wide layouts (#689), no hang when a worker dies (#686).
+- macOS: MoltenVK rendering with the geometry stage emulated (#680, #681).
+
+New in 0.5.7: a dump short of the expected RomFS file count by up to 1 % installs with a warning (#634).
+
+New in 0.5.6: update-only 3.2.0 `.nup` and `.nx` dumps pass setup again (#634), and the game window opens in front with
+the keyboard focus (#639).
+
+New in 0.5.5:
+- Fewer frame drops while smashing (#582, #588), a field-of-view setting (`fov`, F1 menu), and USB pads such as an
+  8BitDo in XInput mode no longer freeze the game (`pad_libusb`, #627, #631).
+- Less ghosting with temporal upscalers, opt-in: the FSR 3.1 reactive mask and per-object motion vectors, characters
+  included (`reactive_mask = on`, `objmv = 2`); sharper FSR 3.1 (`fsr3_sharpness`, `lod_bias = amd`,
+  `fsr3_shading_change`).
+- Linux on AMD and Intel GPUs: the shadow storage write-back copies only bytes the GPU changed (#570, #591).
+- Setup: separate base, update and DLC `.nup` files, full `.nx` support, RecompLauncher named inputs (v0.90.0-beta.68
+  or newer), and a check that refuses an incomplete RomFS (#632). Handheld mode fits small outputs (#549, #622).
+- Steadier pacing on 4-thread CPUs, about 0.5 GB less system memory on discrete GPUs, no audio hiss (#576), RenHDrum
+  0.7 (#610) and a calibrated gyro (#585).
+
+New in 0.5.4:
+- RecompLauncher on Windows builds and starts the game (the setup gets its own temporary folder when `TEMP` is missing).
+- Replay threads on by default for discrete AMD GPUs under RADV (#570), and diagnostics for stalls and audio (#575, #576).
+
+New in 0.5.3:
+- Amiibo from your own tag dumps (F1 > Amiibo, #567), button prompt style and Player 2 controller rows (#569),
+  `frame_gen_by = dlss` on RTX 40 or newer (#561), Simplified Chinese (#553, #554) and gyro under Steam Input (#551).
+- Shader pipelines precompiled before start (#564), many replay speed-ups (#529 to #544) and ten guest registers in C locals.
+- `preset = lowspec` and its opt-in settings for integrated GPUs, ported from evolis-game's low-spec fork
+  ([docs/dkb-lowend.md](docs/dkb-lowend.md)).
 
 New in 0.5.2:
 - Settings are `DKB_*` and files `dkb.*`; `TOTK_*` variables are ignored, and `totk.ini` is copied to `dkb.ini` once.
@@ -58,7 +102,6 @@ New in 0.5.0:
 The full list, with credits, is in the release notes. What still fails:
 
 - GPU hangs under RADV on Linux (#99, #122, #198, #204), and a driver fault on Intel Arc (#3).
-- Black shards where salt, acid or muck meets slime (#139, #266, #387, #439).
 - Guest crashes without a reproduction here (#126, #148), and a device loss on an RTX 5080 at B1000 (#336).
 - Hitches in the Resort and Tempest layers on 4 GB cards (#437; `preset = 1` or `astc_bc = 1`).
 - Heavy scenes stay around 40 to 45 fps on CPUs with 4 to 6 threads ([docs/dkb-lowend.md](docs/dkb-lowend.md)).
@@ -68,7 +111,24 @@ Earlier releases: 0.4.0 fixed the Snow World and Glacier device loss on NVIDIA a
 0.4.1 added the FSR 3.1 and FSR 4 upscalers, frame generation, CRT and window filters, and Polish. 0.4.2 cut
 stalls in heavy scenes, on first runs and on CPUs with few threads.
 
-RecompLauncher on Linux and macOS: [docs/recomp-launcher.md](docs/recomp-launcher.md). Progress, day by day: [docs/devlog.md](docs/devlog.md). Last updated: 20 November 2026.
+**Next: 0.6.0.** The next large release is about four things:
+- Handhelds: device profiles for the Steam Deck, ROG Ally and Ally X, Legion Go and Go S, MSI Claw and similar
+  machines, picked automatically, with settings and a menu that fit a small screen.
+- Mods: a mod manager in F1 (enable, disable and order mods, see conflicts), mods in the layout Switch emulators use
+  (`romfs/`, `exefs/`, zip), and code patches (`.pchtxt`, IPS) applied when setup builds the game.
+- Debugging and testing: a one-click bug report zip, recording a whole repro (input, waits and save), a debug page in
+  F1, and batches of scripted runs that compare builds.
+- The open crashes and slowdowns, alongside.
+
+Already in the `bananza` branch for it: the handheld profiles and the bug report zip, the mod manager with Switch-layout
+mods, zips and code patches, input recordings that replay as a whole scenario, the F1 Debug tab, keyboard button
+prompts (#637), a native Metal back end for Apple Silicon (`DKB_GPU=metal`, #628), the fullscreen setting applied
+again at start (#644) and `audio_period` for devices that crackle (#576).
+
+Progress: [roadmap #10](https://github.com/Lucas-blip-png/dkb-pc-recomp/issues/10). If you own a handheld, the
+[tester guide](docs/tester-guide.md) says what to measure.
+
+RecompLauncher on Linux and macOS: [docs/recomp-launcher.md](docs/recomp-launcher.md). Progress, day by day: [docs/devlog.md](docs/devlog.md). Last updated: 3 December 2026.
 
 | Phase | | State |
 | --- | --- | --- |
@@ -84,7 +144,7 @@ RecompLauncher on Linux and macOS: [docs/recomp-launcher.md](docs/recomp-launche
 | F9 Platforms | 🚧 | Linux and macOS preview packages, RecompLauncher, audio and DLC. |
 
 The plan, phase by phase: [docs/bananza-plan.md](docs/bananza-plan.md). What is open right now:
-[Roadmap to playable](https://github.com/Lucas-blip-png/dkb-pc-recomp/issues/10).
+[Roadmap](https://github.com/Lucas-blip-png/dkb-pc-recomp/issues/10).
 
 ## How it works
 
@@ -102,6 +162,7 @@ flowchart LR
 
 The longer version is in [docs/architecture.md](docs/architecture.md) (shared with TotK Recomp) and
 [docs/bananza-shaders.md](docs/bananza-shaders.md) (the NVN 2 shader work).
+Mods: [docs/mods.md](docs/mods.md).
 
 ## How to help
 
@@ -143,9 +204,17 @@ before committing; CI runs the same check. Questions go to
 ## Support the project
 
 If you want to support the work without writing code, tips go to
-[ko-fi.com/lucasblippng](https://ko-fi.com/lucasblippng). A tip pays for time on the project; it buys no game files,
-builds or early access, and everything stays open source here. Starring the repository and sharing it with people who
-know GPUs, ARM64 or the Switch also helps.
+[ko-fi.com/lucasblippng](https://ko-fi.com/lucasblippng) or [GitHub Sponsors](https://github.com/sponsors/Lucas-blip-png),
+once or monthly. The current goal, US$20 a month, pays for the Claude Pro plan used for reviews, tests and much of the
+lifter and renderer work; its progress bar is on both pages. A tip pays for time on the project; it buys no game files, builds or early access, and everything stays open
+source here.
+
+Help that costs nothing counts as much:
+- Test on hardware we don't have (AMD and Intel GPUs, 4-thread CPUs, and handhelds such as the Steam Deck, ROG Ally,
+  Legion Go or MSI Claw: [docs/tester-guide.md](docs/tester-guide.md)) and post the numbers in #3 or on Discord.
+- When something breaks, attach `logs/dkb.log`; for a bug at one spot, your `profile/save` folder (zipped) and an input
+  recording (`input_record` in `dkb.ini`) let us replay it here.
+- Star the repository and share it with people who know GPUs, ARM64 or the Switch.
 
 ## Building from source
 
@@ -183,7 +252,7 @@ and `dkb.ini` are kept. A tick box on that screen (or `DKB_NO_UPDATE_CHECK=1`) t
 is to GitHub's release API. The setup zip keeps working as before ([docs/installer.md](docs/installer.md), "Launcher
 and updates").
 
-**Which version of the game?** Base 1.0.0 and update 3.2.0 (title version 458752, the newest). The installer takes either a `.nup` file (the container Eglantine and Eden load; with the 3.2.0 update inside it builds 3.2.0) or ExeFS and RomFS folders. Other updates are refused by their hashes. The 3.2.0 build installs and boots, and holds 60 fps for 150 s at the start on an RTX 5060 Ti, but nobody has played it yet. Add-on content (DLC) has a reader (an `aoc-<n>` folder beside the executable, [docs/dkb-testing.md](docs/dkb-testing.md)) checked against synthetic packs and a real one, but it has not been tried in the game.
+**Which version of the game?** Base 1.0.0 and update 3.2.0 (title version 458752, the newest). The installer takes either a `.nup` file (the container Eglantine and Eden load; with the 3.2.0 update inside it builds 3.2.0; the base, the update and the DLC can also be separate `.nup` files, given together) or ExeFS and RomFS folders. Other updates are refused by their hashes. The 3.2.0 build installs and boots, and holds 60 fps for 150 s at the start on an RTX 5060 Ti, but nobody has played it yet. Add-on content (DLC) has a reader (an `aoc-<n>` folder beside the executable, [docs/dkb-testing.md](docs/dkb-testing.md)) checked against synthetic packs and a real one, but it has not been tried in the game.
 
 **Linux?** Preview. The release page carries `DKB-Setup-<version>-linux-x86_64.tar.gz`: the sources and a setup script, not a
 binary. You install the system packages and it builds the game from your dump. The build from source is verified on AMD

@@ -25,9 +25,10 @@ static uint32_t dkb_wide_pool_bytes(unsigned w, unsigned h) {
 }
 
 // The size of the image the game's upscaler writes: the virtual display, or two thirds of it where update 3.2.0's render
-// parameters scale the 3D image (the render3d set exists and dkb_wide_scene left it off: scene_res auto). Issue #152
-// and the Hilltop Layer give 2560x1440 -> 1706x960 and 3840x2160 -> 2560x1440 with scene_res auto, 3840x2160 with
-// scene_res set (vk_dlss.c vk_dlss_warm makes its feature for it).
+// parameters scale the 3D image (the render3d set exists and dkb_wide_scene left it off: scene_res auto, except with a
+// temporal upscaler at dlss_mode auto, where dkb_scene_ratio gives DKB_AUTO_TEMPORAL_RATIO and the image is the whole
+// display). Issue #152 and the Hilltop Layer give 2560x1440 -> 1706x960 and 3840x2160 -> 2560x1440 with scene_res auto
+// and the game's own upscaler, 3840x2160 with scene_res set (vk_dlss.c vk_dlss_warm makes its feature for it).
 void dkb_wide_upscale_output(unsigned out[2]) {
     memcpy(out, wide_output, sizeof wide_output);
     if (rt_patch_set("render3d") >= 0 && !image_full) out[0] = out[0] * 2 / 3, out[1] = out[1] * 2 / 3;
@@ -50,10 +51,19 @@ float dkb_dlss_mode_ratio(const char *mode) {
     return 0;
 }
 
-// DKB_SCENE_RES: "auto" leaves the game's dynamic resolution alone. "full" (ratio 1.0) or a ratio from 1.0 to 3.0
+// The scene ratio dlss_mode = auto gives a temporal upscaler on update 3.2.0 (the render3d set exists). The game's own
+// control settles at 1.5 under the recomp, and 3.2.0 draws its 3D image at two thirds of the display, so the display
+// divided by 1.5 / (2/3) = 2.25 draws the scene at about the size the game settles on, and the upscaler then writes the
+// whole display instead of two thirds that the game stretches by 1.5 (issue #649). It assumes the game's control does
+// not move under the recomp: measured on #649, 0 size changes after the first in four heavy runs.
+#define DKB_AUTO_TEMPORAL_RATIO 2.25f
+
+// DKB_SCENE_RES: "auto" leaves the game's dynamic resolution alone. "full" (ratio 1.0) or a ratio from 1.0 to 4.0
 // draws the 3D scene at the virtual display divided by that ratio: the patched store in the controller at main
 // 3c12b4 (patches-dkb100.txt, set dkbscene) loads the ratio from page +0x118. Under emulation the game's own
 // control settles at 1.5, so the pool the game sizes for that 3D size (page +0x110) grows by (1.5 / ratio)^2.
+// With a temporal upscaler (dlss, fsr3, fsr4), scene_res auto and dlss_mode auto, update 3.2.0 (render3d) gets
+// DKB_AUTO_TEMPORAL_RATIO; without the render3d set (1.0.0), or with a named dlss_mode, nothing changes.
 // Returns the ratio in effect, 0 for auto. Needs the dkbwide pool word, so it runs after that set is configured.
 static float dkb_scene_ratio(void) {
     const char *value = cfg_value("DKB_SCENE_RES");
@@ -61,15 +71,22 @@ static float dkb_scene_ratio(void) {
     char tail;
     // dlss_mode names a ratio for the temporal upscalers, and applies only while scene_res is auto
     const char *up = cfg_value("DKB_UPSCALER");
-    if (!strcmp(value, "auto") && (!strcmp(up, "dlss") || !strcmp(up, "fsr3") || !strcmp(up, "fsr4")) &&
-        (ratio = dkb_dlss_mode_ratio(cfg_value("DKB_DLSS_MODE"))) != 0) {
+    int temporal = !strcmp(up, "dlss") || !strcmp(up, "fsr3") || !strcmp(up, "fsr4");
+    if (!strcmp(value, "auto") && temporal && (ratio = dkb_dlss_mode_ratio(cfg_value("DKB_DLSS_MODE"))) != 0) {
         static int logged;
         if (!logged++) rt_log("Bananza resolution: dlss_mode = %s sets the 3D scene ratio %.3f (scene_res is auto)",
                               cfg_value("DKB_DLSS_MODE"), ratio);
         return ratio;
     }
+    if (!strcmp(value, "auto") && temporal && rt_patch_set("render3d") >= 0) {
+        static int logged;
+        if (!logged++)
+            rt_log("Bananza resolution: dlss_mode = auto sets the 3D scene ratio %.3f with a temporal upscaler "
+                   "on 3.2.0 (the upscaler writes the whole display; scene_res is auto)", DKB_AUTO_TEMPORAL_RATIO);
+        return DKB_AUTO_TEMPORAL_RATIO;
+    }
     if (!strcmp(value, "full")) ratio = 1.0f;
-    else if (sscanf(value, "%f%c", &ratio, &tail) != 1 || ratio < 1.0f || ratio > 3.0f) ratio = 0;
+    else if (sscanf(value, "%f%c", &ratio, &tail) != 1 || ratio < 1.0f || ratio > 4.0f) ratio = 0;
     return ratio;
 }
 
@@ -99,25 +116,43 @@ static uint32_t dkb_scene_pool(uint32_t pool, float ratio) {
 static int dkb_output_size(unsigned *width, unsigned *height) {
     int allow_wide = cfg_bool("DKB_ULTRAWIDE");
     char tail;
-    return sscanf(cfg_value("DKB_OUTPUT_RES"), "%ux%u%c", width, height, &tail) == 2 && *width >= 1280 &&
-           *width <= 7680 && *height >= 720 && *height <= 4320 && !(*width % 2) && !(*height % 2) &&
+    return sscanf(cfg_value("DKB_OUTPUT_RES"), "%ux%u%c", width, height, &tail) == 2 && *width >= 640 &&
+           *width <= 7680 && *height >= 360 && *height <= 4320 && !(*width % 2) && !(*height % 2) &&
            *width * 10 >= *height * 16 && (allow_wide || *width * 9 <= *height * 16);
 }
 
-// Vert+ for a display taller than 16:9 (recomp/patches-dkb*.txt, set dkbtall: a BL to patch page +0x270 after the fmul
-// that turns the camera's vertical field of view into radians, s10, in its projection update and reset). The dkbwide
-// setter gives the camera aspect x (aspect / 16:9) (page +0x10c, under 1 here), which alone would keep the vertical view
-// and narrow the horizontal one. Dividing tan(fovy / 2) by the same factor keeps the horizontal view of 16:9 and shows
-// more above and below. Everything the projection derives (sine, cosine, tangent, frustum) is computed from s10 after
-// the call.
+// Vert+ for a display taller than 16:9 and the field of view (recomp/patches-dkb*.txt, set dkbtall: a BL to patch page
+// +0x270 after the fmul that turns the camera's vertical field of view into radians, s10, in its projection update and
+// reset). The dkbwide setter gives the camera aspect x (aspect / 16:9) (page +0x10c, under 1 here), which alone would
+// keep the vertical view and narrow the horizontal one. Dividing tan(fovy / 2) by the same factor keeps the horizontal
+// view of 16:9 and shows more above and below. DKB_FOV then multiplies tan(fovy / 2) by its factor (page +0x128, set by
+// dkb_wide_fov), so both angles widen together. Everything the projection derives (sine, cosine, tangent, frustum) is
+// computed from s10 after the call.
 static void vert_plus(Cpu *c) {
-    float fovy, factor;
+    float fovy, factor, fov;
     uint32_t bits = (uint32_t)c->v[10];
     memcpy(&fovy, &bits, 4);
     memcpy(&factor, (uint8_t *)rt_patch_page() + 0x10c, 4);
-    if (factor > 0 && factor < 1 && fovy > 0 && fovy < 3.1f) fovy = 2.0f * atanf(tanf(0.5f * fovy) / factor);
+    memcpy(&fov, (uint8_t *)rt_patch_page() + 0x128, 4);
+    if (!(fovy > 0 && fovy < 3.1f)) return;
+    float t = tanf(0.5f * fovy);
+    if (tall_ui && factor > 0 && factor < 1) t /= factor;
+    if (fov >= 0.5f && fov <= 2.0f) t *= fov;
+    fovy = 2.0f * atanf(t);
     memcpy(&bits, &fovy, 4);
     c->v[10] = bits;   // a scalar write clears the rest of the vector register, as the fmul does
+}
+
+// DKB_FOV for Bananza (resolution.c res_fov_live): pct of the game's own view, 70 to 140. The dkbtall sites run while
+// a taller display or a field of view other than 100 needs them. Returns 0 when the build has no such set.
+int dkb_wide_fov(int pct) {
+    int set = rt_patch_set("dkbtall");
+    if (set < 0) return 0;
+    uint8_t *page = rt_patch_page();
+    float k = pct / 100.0f;
+    memcpy(page + 0x128, &k, 4);   // before the switch: a site that sees it on reads k
+    rt_patch_switch(set, tall_ui || pct != 100);
+    return 1;
 }
 
 // What the render-target pool adds to the stock 200 MiB at the configured output and scene_res, in KiB: GSys grows by
@@ -231,7 +266,10 @@ void dkb_wide_init(void) {
     wide_output[0] = 2880;
     wide_output[1] = 1620;
     int scene_set = rt_patch_set("dkbscene"), scale_set = rt_patch_set("render3d"), tall_set = rt_patch_set("dkbtall");
-    if (tall_set >= 0) rt_patch_switch(tall_set, 0);     // on only for a display taller than 16:9, below
+    if (tall_set >= 0) {   // on only for a display taller than 16:9 (below) or a field of view other than 100
+        rt_patch_switch(tall_set, 0);
+        rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + 0x270, vert_plus);
+    }
     if (scene_set >= 0) rt_patch_switch(scene_set, 0);   // on only once dkb_wide_scene has written the ratio
     if (scale_set >= 0) rt_patch_switch(scale_set, 0);   // and the 3.2.0 image scale
     int set = rt_patch_set("dkbwide");
@@ -250,7 +288,7 @@ void dkb_wide_init(void) {
     if (!dkb_output_size(&width, &height)) {
         rt_patch_switch(set, 0);
         // Sizes narrower than 16:10 (4:3, 5:4) never pass, ultrawide or not: say so instead of hinting at 16:9 (#403).
-        rt_log("Bananza resolution: output_res %s is not supported: use even sizes from 1280x720 to 7680x4320, from 16:10 "
+        rt_log("Bananza resolution: output_res %s is not supported: use even sizes from 640x360 to 7680x4320, from 16:10 "
                "to 16:9, or wider than 16:9 with ultrawide = 1 (narrower than 16:10 is not supported; aspect = fit "
                "letterboxes the picture); using stock 2880x1620", cfg_value("DKB_OUTPUT_RES"));
         if (scene) rt_log("Bananza resolution: scene_res needs a valid output resolution and is not applied");
@@ -261,6 +299,19 @@ void dkb_wide_init(void) {
     float factor = aspect / (16.0f / 9.0f);
     memcpy(page + 0x100, &width, 4);
     memcpy(page + 0x104, &height, 4);
+    // The framework sets its handheld frame separately from the virtual display that sizes the window texture.
+    // Fit its native 16:9 frame inside that texture so its viewport and window crop can both be drawn in full.
+    uint32_t handheld[2] = {1920, 1080};
+    if (width < 1920 || height < 1080) {
+        if (width * 9 <= height * 16) {
+            handheld[0] = width;
+            handheld[1] = (width * 9 / 16) & ~1u;
+        } else {
+            handheld[0] = (height * 16 / 9) & ~1u;
+            handheld[1] = height;
+        }
+    }
+    memcpy(page + 0x130, handheld, sizeof handheld);
     memcpy(page + 0x108, &aspect, 4);
     memcpy(page + 0x10c, &factor, 4);
     uint32_t pool = dkb_wide_pool_bytes(width, height);
@@ -272,7 +323,6 @@ void dkb_wide_init(void) {
     memcpy(page + 0x11c, &hud_y, 4);
     int tall = factor < 1;
     if (tall && tall_set >= 0) {
-        rt_register_host((uint64_t)(uintptr_t)page + 0x270, vert_plus);
         rt_patch_switch(tall_set, 1);
         tall_ui = 1;
     } else if (tall) {

@@ -16,6 +16,7 @@
 #include "cfg.h"
 #include "host.h"
 #include "input.h"
+#include "input_libusb.h"
 #include "input_map.h"
 #include "input_script.h"
 #include "input_wsys.h"
@@ -23,9 +24,12 @@
 #include "ui/menu.h"
 #include "vk.h"
 #include "platform/platform.h"
+#include "scenario_save.h"
 #include "switch_rumble.h"
 #include "switch2.h"
 #ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #include "third_party/renhdrum/renhdrum_recomp_bridge.h"
 #endif
 
@@ -33,6 +37,8 @@ enum { STICK_MAX = 32767, STICK_DIR = 16384, TRIGGER_ON = 16384, RESCAN_MS = 100
 
 static PlatMutex lock = PLAT_MUTEX_INIT;
 static int state;                    // 0 not started, 1 running, -1 disabled or SDL failed
+static int hidapi_libusb_on = 1;     // whether SDL_HINT_HIDAPI_LIBUSB was left enabled for the session
+static int hidapi_libusb_logged;     // log the session's libusb decision once
 static int hd_sent, hd_failed;   // under lock: HD packets went out; a disconnect followed them (#363)
 static SDL_Gamepad *pad;
 static volatile int32_t hd_loaded;   // renhdrum.dll loaded and its version accepted (RenHDrum, Windows only)
@@ -51,9 +57,27 @@ static int pad_east_a;               // ... and labels its east face button A (N
 static int pad_layout = -1;          // PAD_LAYOUT_* in effect for the open gamepad, -1 to pick again; live (cfg_version)
 static unsigned pad_layout_seen;
 static volatile int32_t pad_layout_shown = -1;   // pad_layout for the menu (any thread), -1 without a gamepad
-static SDL_JoystickID sensor_pad;    // the gamepad whose sensors the motion thread set up, 0 none
+static SDL_JoystickID sensor_pad;    // player 1's gamepad whose sensors the motion thread set up, 0 none
 static int sensor_ok;                // ... and it has both sensors, enabled
+static SDL_JoystickID sensor_pad2;   // player 2's gamepad (co-op), 0 none; feeds motion_global2()
+static int sensor_ok2;               // ... and it has both sensors, enabled
 static int motion_thread;            // 0 not started, 1 running, -1 off (DKB_MOTION=0, no SDL)
+static char calib_pad_name[128];     // the controller the gyro bias belongs to; empty when there is none
+// Steam Input (from TotK Recomp's input.c, patch by St5sz2Jk, upstream issue #1282; ours is #551): a game Steam starts
+// gets SDL_GAMECONTROLLER_IGNORE_DEVICES, the vendor/product pairs of the controllers Steam reads itself, and sees
+// Steam's virtual gamepad in their place. That pad has no motion sensors, so a Steam Controller, a Steam Deck or a
+// DualSense under Steam Input gives no gyro. steam_reveal keeps the list here and clears the hint: buttons and sticks
+// still come from the virtual pad (gamepad_ids leaves the listed devices out while another gamepad is there, so
+// Steam's remapping holds and nothing is read twice), and only the sensors come from the real controller (motion_source).
+// Steam hands over one pair per controller type it knows; a recent client sends more than 64, so the list arrived full
+// and a real controller could be hidden yet absent from it (a DualSense Edge was: #670). 512 pairs is 2 KB.
+enum { STEAM_HIDDEN_MAX = 512 };
+static uint16_t steam_hidden[STEAM_HIDDEN_MAX][2];   // vendor, product
+static int steam_hidden_n;
+static SDL_Gamepad *motion_extra;    // player 1: the hidden controller opened for its sensors only, NULL none
+static SDL_Gamepad *motion_extra2;   // player 2: the same for her gamepad, NULL none
+static uint64_t next_motion_scan;
+static uint64_t next_motion_scan2;
 
 // SDL buttons of the gamepad inputs (input_map.h PAD_*), by position; PAD_ZL and PAD_ZR are the triggers (axes).
 static const SDL_GamepadButton pad_sdl[PAD_COUNT] = {
@@ -76,7 +100,8 @@ static const SDL_GamepadButton pad_sdl[PAD_COUNT] = {
 // applied once. In a script with timed lines (a recording) the untimed ones belong before the world clock: they stop
 // when it starts, as the load ends at another tick in each run. A line "[<time>] wait world|file <name> [timeout_ms]"
 // holds the lines after it until the condition holds (or the timeout runs out), then shifts their clocks so they read
-// <time> there. Parser and scheduler: input_script.c.
+// <time> there. A line "<time> MARK <label>" only logs "input: mark <label> at frame N" and starts a DKB_FNPROF
+// window. Parser and scheduler: input_script.c.
 static ScriptEv *script_ev;
 static int script_n, script_state;   // 0 not loaded, 1 loaded
 static int script_mixed;             // the script has timed lines: its untimed ones end where the world clock starts
@@ -88,7 +113,11 @@ static int wait_armed = -1;          // the wait line being waited for, -1 none
 static const char *wait_file;
 static volatile int32_t wait_file_hit;
 
+static void rec_note_open(const char *path);
+
 void input_file_opened(const char *path) {
+    rec_note_open(path);
+    dkb_map_file_opened(path);
     const char *want = __atomic_load_n(&wait_file, __ATOMIC_ACQUIRE);
     if (want && path && strstr(path, want)) plat_xchg32(&wait_file_hit, 1);
 }
@@ -199,7 +228,9 @@ static void script_apply(uint64_t *b, int32_t sl[2], int32_t sr[2]) {
         else if (due == 2)
             rt_log("input: script frame %llu tick %llu (asked %llu): %s", (unsigned long long)fr, (unsigned long long)t,
                    (unsigned long long)e->at, e->text);
-        if (e->stick) { int32_t *s = e->stick == 1 ? sl : sr; s[0] = e->x; s[1] = e->y; }
+        if (e->mark) {
+            if (due == 2) { rt_log("input: mark %s at frame %llu", e->text, (unsigned long long)fr); fnprof_mark(e->text); }
+        } else if (e->stick) { int32_t *s = e->stick == 1 ? sl : sr; s[0] = e->x; s[1] = e->y; }
         else *b |= 1ull << e->bit;
     }
     if (script_done) return;
@@ -226,6 +257,8 @@ void input_script_report(void) {
 // segment, so a played session replays as a script. A stick segment ends when an axis moves by more than REC_STICK_STEP.
 // An event that begins on the world clock is written timed ("@<ms>", hold in ms), one before it in ticks
 // (frame_step_ticks). When the world clock starts, held buttons and sticks are cut there and go on as timed events.
+// It also writes "wait file" lines at the screen changes (rec_note_open) and, beside dkb.exe, a scenarios/<stamp>/ folder
+// with the script and the starting save (runtime/scenario_save.c).
 enum { REC_STICK_STEP = 2048 };
 static FILE *rec;
 static int rec_state;                // 0 not opened, 1 recording, -1 off
@@ -234,7 +267,52 @@ static int64_t rec_down_w[16];       // the world clock then, -1 before it start
 static uint64_t rec_stick_from[2];   // tick + 1 at which the current non-zero stick segment began
 static int64_t rec_stick_w[2];
 static int32_t rec_stick[2][2];
-static int64_t rec_last_w = -1;      // the world clock at the previous apply
+static char rec_path[1024];          // the recording file, copied into the scenario folder at exit
+static int64_t rec_last_w = -1;     // the world clock at the previous apply
+
+// "wait file" lines: a RomFS open that marks a screen (script_screen_stream) is queued by the file-open thread with the
+// clocks of that moment and written by rec_apply once no button or stick is held, so a wait never lands inside the
+// line of a press that began before it. At most one wait per file per second; a full queue drops the open.
+typedef struct { char name[64]; int64_t w; uint64_t tick; } RecWait;
+static PlatMutex rec_wait_lock = PLAT_MUTEX_INIT;
+static RecWait rec_queue[16], rec_last[32];   // waiting to be written; the last one written per file name
+static int rec_queued, rec_last_next;
+
+// A moment on one scale for comparing two opens: the world clock in us, or the ticks before it started.
+static int64_t rec_us(int64_t w, uint64_t tick) { return w >= 0 ? w : (int64_t)(tick * 1000000 / 60); }
+
+static void rec_note_open(const char *path) {
+    char name[64];
+    if (__atomic_load_n(&rec_state, __ATOMIC_RELAXED) != 1 || !path || !script_screen_stream(path, name, sizeof name)) return;
+    int64_t w = frame_step_world_us();
+    uint64_t tick = frame_step_ticks();
+    int64_t us = rec_us(w, tick);
+    plat_mutex_lock(&rec_wait_lock);
+    RecWait *last = NULL;
+    for (int i = 0; i < 32 && !last; i++)
+        if (!strcmp(rec_last[i].name, name)) last = &rec_last[i];
+    if (!last || us - rec_us(last->w, last->tick) >= 1000000) {
+        if (!last) last = &rec_last[rec_last_next++ % 32];
+        *last = (RecWait){.w = w, .tick = tick};
+        snprintf(last->name, sizeof last->name, "%s", name);
+        if (rec_queued < 16) rec_queue[rec_queued++] = *last;
+    }
+    plat_mutex_unlock(&rec_wait_lock);
+}
+
+// Writes the queued waits ("@<ms> wait file <name>" on the world clock, "<tick> wait file <name>" before it). 1 if any.
+static int rec_write_waits(void) {
+    plat_mutex_lock(&rec_wait_lock);
+    int n = rec_queued;
+    for (int i = 0; i < n; i++) {
+        const RecWait *q = &rec_queue[i];
+        if (q->w >= 0) fprintf(rec, "@%.1f wait file %s\n", q->w / 1000.0, q->name);
+        else fprintf(rec, "%llu wait file %s\n", (unsigned long long)q->tick, q->name);
+    }
+    rec_queued = 0;
+    plat_mutex_unlock(&rec_wait_lock);
+    return n > 0;
+}
 
 // "<tick> <what> <hold>" or "@<ms> <what> <hold ms>": from tick from and world clock from_w to now.
 static void rec_line(uint64_t from, int64_t from_w, uint64_t fr, int64_t w, const char *what) {
@@ -260,7 +338,9 @@ static void rec_flush_all(void) {
         if (rec_down[i]) { rec_line(rec_down[i] - 1, rec_down_w[i], fr, w, script_buttons[i].name); rec_down[i] = 0; }
     rec_close_stick(0, fr, w);
     rec_close_stick(1, fr, w);
-    fflush(rec);
+    rec_state = -1;
+    fclose(rec);
+    scenario_end(rec_path, (unsigned)(fr / 60));
 }
 
 static void rec_apply(uint64_t b, const int32_t sl[2], const int32_t sr[2]) {
@@ -270,6 +350,8 @@ static void rec_apply(uint64_t b, const int32_t sl[2], const int32_t sr[2]) {
         rec_state = rec ? 1 : -1;
         if (path && *path && !rec) rt_log("input: cannot open DKB_INPUT_RECORD %s", path);
         if (rec) { fprintf(rec, "# Recorded input (DKB_INPUT_RECORD); frame = 60 Hz ticks of game time, @ms = world clock.\n"); atexit(rec_flush_all);
+                   snprintf(rec_path, sizeof rec_path, "%s", path);
+                   scenario_begin();
                    rt_log("input: recording to %s", path); }
     }
     if (rec_state != 1) return;
@@ -309,6 +391,9 @@ static void rec_apply(uint64_t b, const int32_t sl[2], const int32_t sr[2]) {
         rec_stick[s][0] = st[s][0]; rec_stick[s][1] = st[s][1];
         if (st[s][0] || st[s][1]) rec_stick_from[s] = fr + 1, rec_stick_w[s] = w;
     }
+    int held = rec_stick_from[0] || rec_stick_from[1];
+    for (int i = 0; i < 16; i++) held |= rec_down[i] != 0;
+    if (!held && rec_write_waits()) wrote = 1;
     if (wrote) fflush(rec);
 }
 
@@ -405,6 +490,68 @@ static void stick(SDL_GamepadAxis ax, SDL_GamepadAxis ay, float dead, int32_t ou
     input_pad_stick(SDL_GetGamepadAxis(pad, ax), -(int32_t)SDL_GetGamepadAxis(pad, ay), dead, out);
 }
 
+// Before SDL_Init: keep the controllers Steam hid (steam_hidden) and let SDL open them. The list is
+// "0xVVVV/0xPPPP,..." (SDL's own format). With motion off (DKB_MOTION=0 at start) Steam's list stays in force.
+static void steam_reveal(void) {
+    const char *e = getenv("SDL_GAMECONTROLLER_IGNORE_DEVICES");
+    if (!e || !*e || !cfg_bool("DKB_MOTION")) return;
+    for (const char *s = e; *s && steam_hidden_n < STEAM_HIDDEN_MAX;) {
+        unsigned v, p;
+        int used = 0;
+        if (sscanf(s, " %x/%x%n", &v, &p, &used) == 2 && used > 0) {
+            steam_hidden[steam_hidden_n][0] = (uint16_t)v;
+            steam_hidden[steam_hidden_n][1] = (uint16_t)p;
+            steam_hidden_n++;
+            s += used;
+        }
+        const char *c = strchr(s, ',');
+        if (!c) break;
+        s = c + 1;
+    }
+    if (!steam_hidden_n) return;
+    // The environment outranks a hint of normal priority, so this one overrides it
+    SDL_SetHintWithPriority(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES, "", SDL_HINT_OVERRIDE);
+    rt_log("input: Steam Input hides %d controller type(s); buttons stay on Steam's virtual gamepad, motion is read "
+           "from the controller itself", steam_hidden_n);
+}
+
+// The ids the device itself reports. SDL_GetGamepadVendorForID and ...ProductForID give a Steam virtual pad the ids of
+// the controller behind it, which would make it look like a controller Steam hid; the GUID keeps the device's own.
+static void raw_ids(SDL_JoystickID id, uint16_t *v, uint16_t *p) {
+    SDL_GetJoystickGUIDInfo(SDL_GetGamepadGUIDForID(id), v, p, NULL, NULL);
+}
+
+static int steam_hidden_id(SDL_JoystickID id) {
+    uint16_t v, p;
+    raw_ids(id, &v, &p);
+    for (int i = 0; i < steam_hidden_n; i++)
+        if (steam_hidden[i][0] == v && steam_hidden[i][1] == p) return 1;
+    return 0;
+}
+
+// Steam's virtual gamepad: Valve's vendor id with product 0x11ff in the device's own ids (raw_ids; SDL's
+// SDL_IsJoystickSteamVirtualGamepad is not public)
+static int steam_virtual(SDL_Gamepad *g) {
+    uint16_t v, p;
+    raw_ids(SDL_GetGamepadID(g), &v, &p);
+    return v == 0x28de && p == 0x11ff;
+}
+
+// SDL_GetGamepads without the controllers Steam hid, unless nothing else is there (Steam's virtual pad can come up
+// after the game starts): those are read for motion only (motion_source).
+static SDL_JoystickID *gamepad_ids(int *n) {
+    SDL_JoystickID *ids = SDL_GetGamepads(n);
+    if (!ids || !steam_hidden_n) return ids;
+    int kept = 0;
+    for (int i = 0; i < *n; i++) kept += !steam_hidden_id(ids[i]);
+    if (!kept) return ids;
+    int w = 0;
+    for (int i = 0; i < *n; i++)
+        if (!steam_hidden_id(ids[i])) ids[w++] = ids[i];
+    *n = w;
+    return ids;
+}
+
 // Stable across sessions for devices with serial numbers. Without a serial, identical devices
 // use their enumeration ordinal (SDL instance IDs themselves are only valid for this session).
 static uint64_t device_hash(const char *s) {
@@ -424,7 +571,7 @@ static int device_cache_count;
 static int devices_locked(InputPadDevice **devices) {
     *devices = NULL;
     int n = 0;
-    SDL_JoystickID *ids = SDL_GetGamepads(&n);
+    SDL_JoystickID *ids = gamepad_ids(&n);
     if (!n) {
         free(device_cache); device_cache = NULL; device_cache_count = 0;
         SDL_free(ids);
@@ -497,6 +644,27 @@ static SDL_Gamepad *open_pad_locked(uint32_t id) {
     return opened;
 }
 
+static SDL_Gamepad *open_next_pad_locked(const InputPadDevice *devices, int count, uint32_t tried,
+                                         uint32_t excluded) {
+    for (int i = 0; i < count; i++) {
+        uint32_t id = devices[i].id;
+        if (id == tried || id == excluded) continue;
+        SDL_Gamepad *next = open_pad_locked(id);
+        if (next) return next;
+    }
+    return NULL;
+}
+
+// Keep a working Player 1. If it is temporarily occupying the saved Player 2 device, try every spare.
+static SDL_Gamepad *open_pad1_locked(const InputPadDevice *devices, int count, uint32_t wanted,
+                                    uint32_t current, uint32_t reserved) {
+    SDL_Gamepad *next = wanted ? open_pad_locked(wanted) : NULL;
+    if (next || (current && current != reserved)) return next;
+    next = open_next_pad_locked(devices, count, wanted, reserved);
+    if (!next && !current && reserved) next = open_pad_locked(reserved);
+    return next;
+}
+
 int input_pad_devices(InputPadDevice **devices) {
     plat_mutex_lock(&lock);
     if (!state) start();
@@ -507,6 +675,9 @@ int input_pad_devices(InputPadDevice **devices) {
 }
 
 static InputPadSelection pad_selection;
+// Under lock: player 1's gamepad has given input since it was opened (scan_pads clears it). In co-op, a player 2
+// gamepad that plays while this is 0 takes player 1 over (a paired pad lying idle, or streaming's virtual pad).
+static int pad1_used;
 
 void input_pad_selection_changed(void) {
     plat_mutex_lock(&lock);
@@ -536,7 +707,11 @@ int64_t hos_now_ns(void) { return (int64_t)plat_now_ns(); }
 int hos_sdl_init(uint32_t subsystems) { return SDL_InitSubSystem(subsystems) ? 1 : 0; }
 
 static int hd_is_loaded(void) { return plat_cas32(&hd_loaded, 0, 0); }
-static void hd_attach(SDL_Gamepad *p) { if (hd_is_loaded()) rh_attach(p); }
+static void hd_attach(SDL_Gamepad *p) {
+    // The bridge can claim virtual Pro Controller 2 devices. Our virtual Bluetooth pads
+    // already have an HD rumble transport, even before switch2_owns registers their IDs.
+    if (hd_is_loaded() && !SDL_IsJoystickVirtual(SDL_GetGamepadID(p))) rh_attach(p);
+}
 static void hd_detach(SDL_Gamepad *p) { if (hd_is_loaded()) rh_detach(p); }
 // Under lock: RenHDrum plays this pad's vibration (a DualSense, Switch Pro Controller or Xbox pad it claimed), so none of
 // the paths below may drive it as well.
@@ -556,6 +731,7 @@ static int pad_hd_claimed(void) { return 0; }
 static SDL_Gamepad *pad2;
 static int pad2_east_a;
 static uint64_t pad2_next_scan;
+static unsigned pad2_config_seen;
 
 // Under lock. Stop any remaining player 2 vibration before this gamepad changes roles.
 static void pad2_release(void) {
@@ -563,6 +739,12 @@ static void pad2_release(void) {
     SDL_RumbleGamepad(pad2, 0, 0, 0);
     SDL_CloseGamepad(pad2);
     pad2 = NULL;
+    // Her sensors go with her gamepad: a reassigned pad2 (another controller, or none) is a different source, so the
+    // fusion starts over from its first reading instead of carrying the old angle over.
+    if (motion_extra2) { SDL_CloseGamepad(motion_extra2); motion_extra2 = NULL; }
+    sensor_pad2 = 0;
+    sensor_ok2 = 0;
+    motion_restart(motion_global2());
     pad2_next_scan = 0;
     rt_log("input: player 2 gamepad released");
 }
@@ -571,23 +753,22 @@ static void pad2_release(void) {
 // disconnections fall back, and an explicit preference applies at startup or when changed by the user.
 static void scan_pads(void) {
     pad_device_seen = cfg_version();
-    const char *preferred = cfg_value("DKB_PAD_DEVICE");
+    const int coop = cfg_bool("DKB_COOP");
+    const char *preferred = cfg_value(coop ? "DKB_COOP_PAD_DEVICE" : "DKB_PAD_DEVICE");
     InputPadDevice *devices;
     int n = devices_locked(&devices);
     uint32_t current = pad && SDL_GamepadConnected(pad) ? SDL_GetGamepadID(pad) : 0;
     if (!n && current) { free(devices); return; }   // do not interpret a failed snapshot as a topology change
-    pad_selection.keep = cfg_bool("DKB_COOP");   // a second gamepad joins as player 2 instead of taking player 1 over
-    uint32_t wanted = input_pad_choose(&pad_selection, devices, n, preferred, current);
+    pad_selection.keep = coop;
+    uint32_t wanted = input_pad_choose(&pad_selection, devices, n, preferred,
+                                      coop ? cfg_value("DKB_PAD2_DEVICE") : "auto", current);
     if (current && current == wanted) { free(devices); return; }
-    SDL_Gamepad *next = wanted ? open_pad_locked(wanted) : NULL;
+    SDL_Gamepad *next = open_pad1_locked(devices, n, wanted, current, pad_selection.reserved);
     if (!next && current) {   // a failed arrival must not discard a still-working controller
         pad_selection.automatic = 1;
         free(devices);
         return;
     }
-    if (!next)
-        for (int i = 0; i < n && !next; i++)
-            if (devices[i].id != wanted) next = open_pad_locked(devices[i].id);
     if (next && SDL_GetGamepadID(next) != wanted) pad_selection.automatic = 1;
     free(devices);
     if (pad != next) pad2_next_scan = 0;
@@ -600,6 +781,9 @@ static void scan_pads(void) {
         SDL_CloseGamepad(pad); pad = NULL; sensor_pad = 0; sensor_ok = 0;
         pad_rumble = pad_switch = 0;
         motion_restart(motion_global());
+        // Its gyro bias and an attempt collecting from it go with it; the next pad gets its own in pad_bias_select.
+        motion_bias_reset(motion_global());
+        calib_pad_name[0] = 0;
         plat_xchg32(&pad_layout_shown, -1);
         for (int i = 0; i < 4; i++) plat_xchg32(&pad_labels[i], PAD_LABEL_NONE);
         rt_log(current ? "input: gamepad released for selection change" : "input: gamepad disconnected");
@@ -611,6 +795,7 @@ static void scan_pads(void) {
         }
     }
     pad = next;
+    pad1_used = 0;
     if (!pad) return;
     hd_attach(pad);
     pad_rumble = SDL_GetBooleanProperty(SDL_GetGamepadProperties(pad), SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false);
@@ -638,8 +823,14 @@ static void scan_pads(void) {
     }
     pad_layout = -1;
     int motion = SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) && SDL_GamepadHasSensor(pad, SDL_SENSOR_ACCEL);
-    rt_log("input: gamepad \"%s\" (%s, %s, east button %s)", SDL_GetGamepadName(pad), pad_rumble ? "rumble" : "no rumble",
+    uint16_t rv, rp;
+    raw_ids(SDL_GetGamepadID(pad), &rv, &rp);
+    rt_log("input: gamepad \"%s\" %04x:%04x%s (%s, %s, east button %s)", SDL_GetGamepadName(pad), rv, rp,
+           steam_virtual(pad) ? " Steam Input" : "", pad_rumble ? "rumble" : "no rumble",
            motion ? "gyro and accelerometer" : "no motion sensors", pad_east_a ? "labelled A" : "not labelled A");
+    if (switch2 && !hidapi_libusb_on && !SDL_IsJoystickVirtual(SDL_GetGamepadID(pad)))
+        rt_log("input: Switch 2 controller %04x:%04x connected over USB while SDL libusb is off; "
+               "plug it in before starting the game or set pad_libusb = on (F1 > Controls)", vid, pid);
 }
 
 // Under lock: the layout of the open gamepad, picked again when a setting or the gamepad changed; logs each change.
@@ -659,7 +850,7 @@ static int pad_layout_get(void) {
 // The DKB_BIND_* values last applied, one per line; the tables are built again when one changes (the menu's remapping rows write
 // them while the game runs). Under lock.
 static unsigned binds_seen = ~0u;
-static char binds_applied[4096];
+static char binds_applied[2 * ACTION_COUNT * 260];
 
 static void binds_refresh(void) {
     unsigned v = cfg_version();
@@ -667,9 +858,9 @@ static void binds_refresh(void) {
     binds_seen = v;
     char now[sizeof binds_applied];
     size_t len = 0;
-    for (int a = 0; a < ACTION_COUNT; a++) {
-        char var[32];
-        snprintf(var, sizeof var, "DKB_BIND_%s", input_action_name(a));
+    for (int a = 0; a < 2 * ACTION_COUNT; a++) {   // the normal lines, then the map screen's
+        char var[40];
+        snprintf(var, sizeof var, a < ACTION_COUNT ? "DKB_BIND_%s" : "DKB_BIND_MAP_%s", input_action_name(a % ACTION_COUNT));
         const char *s = cfg_get(var);
         len += (size_t)snprintf(now + len, len < sizeof now ? sizeof now - len : 0, "%s\n", s ? s : "");
     }
@@ -709,10 +900,85 @@ static void test_pad_attach(void) {
     rt_log("input: test gamepad attached, sticks at %d,%d %d,%d", v[0], v[1], v[2], v[3]);
 }
 
+#ifdef _WIN32
+// Query Windows' PnP device tree for currently connected USB devices without opening any device or sending any
+// DeviceIoControl (unlike libusb_get_device_list, which can deadlock on XInput controllers such as the 8BitDo Pro 2,
+// #627). cfgmgr32.dll is loaded at run time so the executable gains no extra import library.
+static int win_usb_needs_libusb(uint16_t *vid, uint16_t *pid) {
+    typedef unsigned long (WINAPI *SizeFn)(unsigned long *, const wchar_t *, unsigned long);
+    typedef unsigned long (WINAPI *ListFn)(const wchar_t *, wchar_t *, unsigned long, unsigned long);
+    enum { CR_OK = 0, CR_BUF_SMALL = 0x1A, FILTER_ENUM = 0x00000001, FILTER_PRESENT = 0x00000100 };
+    _Static_assert(sizeof(wchar_t) == sizeof(uint16_t), "Windows wchar_t is 16-bit");
+    HMODULE mod = LoadLibraryA("cfgmgr32.dll");
+    if (!mod) return 0;
+    SizeFn get_size = (SizeFn)(void *)GetProcAddress(mod, "CM_Get_Device_ID_List_SizeW");
+    ListFn get_list = (ListFn)(void *)GetProcAddress(mod, "CM_Get_Device_ID_ListW");
+    int found = 0;
+    if (get_size && get_list) {
+        unsigned long flags = FILTER_ENUM | FILTER_PRESENT;
+        for (int tries = 0; tries < 4; tries++) {
+            unsigned long len = 0;
+            if (get_size(&len, L"USB", flags) != CR_OK || len < 2) break;
+            wchar_t *buf = calloc((size_t)len + 2, sizeof *buf);
+            if (!buf) break;
+            unsigned long r = get_list(L"USB", buf, len, flags);
+            if (r == CR_OK) {
+                found = input_libusb_scan_id_list_u16((const uint16_t *)buf, vid, pid);
+                free(buf);
+                break;
+            }
+            free(buf);
+            if (r != CR_BUF_SMALL) break;
+        }
+    }
+    FreeLibrary(mod);
+    return found;
+}
+#endif
+
+// Before SDL_Init(SDL_INIT_GAMEPAD): decide whether SDL's HIDAPI layer may load libusb-1.0.dll (#627).
+// SDL's LIBUSB_hid_enumerate calls libusb_get_device_list across every USB device before applying its whitelist,
+// which can hang on Windows with XInput controllers such as the 8BitDo Pro 2. On Windows, auto enables libusb only
+// when a controller that needs it (Switch 2 USB or Nintendo GameCube adapter) is already connected at start.
+static void hidapi_libusb_configure(void) {
+    const char *env = getenv("SDL_HIDAPI_LIBUSB");
+    if (env && *env) {
+        hidapi_libusb_on = SDL_GetHintBoolean(SDL_HINT_HIDAPI_LIBUSB, true) ? 1 : 0;
+        if (!hidapi_libusb_logged) {
+            hidapi_libusb_logged = 1;
+            rt_log("input: SDL libusb %s (SDL_HIDAPI_LIBUSB=%s)", hidapi_libusb_on ? "on" : "off", env);
+        }
+        return;
+    }
+    const char *set = cfg_value("DKB_PAD_LIBUSB");
+    uint16_t vid = 0, pid = 0;
+    int has_usb = 0;
+#ifdef _WIN32
+    int is_win = 1;
+    if (strcmp(set, "off") && strcmp(set, "0") && strcmp(set, "on") && strcmp(set, "1"))
+        has_usb = win_usb_needs_libusb(&vid, &pid);
+#else
+    int is_win = 0;
+#endif
+    hidapi_libusb_on = input_libusb_decide(set, has_usb, is_win);
+    SDL_SetHint(SDL_HINT_HIDAPI_LIBUSB, hidapi_libusb_on ? "1" : "0");
+    if (!hidapi_libusb_logged) {
+        hidapi_libusb_logged = 1;
+        if (is_win && has_usb && hidapi_libusb_on)
+            rt_log("input: SDL libusb on for USB device %04x:%04x (pad_libusb = %s)", vid, pid, set);
+        else if (is_win && !hidapi_libusb_on && strcmp(set, "off") && strcmp(set, "0"))
+            rt_log("input: SDL libusb off (no Switch 2 controller or GameCube adapter on USB at start; pad_libusb = %s)", set);
+        else
+            rt_log("input: SDL libusb %s (pad_libusb = %s)", hidapi_libusb_on ? "on" : "off", set);
+    }
+}
+
 static void start(void) {
     binds_refresh();
     const char *e = cfg_get("DKB_INPUT");
     if (e && !strcmp(e, "none")) { state = -1; rt_log("input: disabled (DKB_INPUT=none)"); return; }
+    steam_reveal();
+    hidapi_libusb_configure();
     if (!SDL_Init(SDL_INIT_GAMEPAD)) { state = -1; rt_log("input: SDL gamepad init failed (%s), keyboard only", SDL_GetError()); }
     else state = 1;
 #ifdef _WIN32
@@ -818,6 +1084,9 @@ static int pad_read(uint64_t *b, int32_t sl[2], int32_t sr[2]) {
     float dead = stick_dead_get();
     stick(SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY, dead, sl);
     stick(SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY, dead, sr);
+    if (pad_any_held(pd) || abs(sl[0]) > STICK_DIR || abs(sl[1]) > STICK_DIR || abs(sr[0]) > STICK_DIR ||
+        abs(sr[1]) > STICK_DIR)
+        pad1_used = 1;
     return 1;
 }
 
@@ -841,12 +1110,16 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
         if (ikb_foreground()) {
             uint8_t down[KEY_COUNT] = {0};
             // Mouse buttons count only while the cursor is captured, and a button already held when the capture began
-            // (the click that refocused the window) is ignored until it is released.
+            // (the click that refocused the window) is ignored until it is released. The wheel counts only while captured.
             static int was_captured;
             static uint8_t mouse_ignore[KEY_COUNT];
             int cap = ikb_captured();
             for (int k = 1; k < KEY_COUNT; k++) {
                 down[k] = ikb_down(k);
+                if (k == KEY_WHEEL_UP || k == KEY_WHEEL_DOWN) {
+                    if (!cap) down[k] = 0;
+                    continue;
+                }
                 if (k < KEY_MOUSE_L || k > KEY_MOUSE_X2) continue;
                 if (cap && !was_captured) mouse_ignore[k] = down[k];
                 if (!down[k]) mouse_ignore[k] = 0;
@@ -979,24 +1252,34 @@ int input_pad_read(uint64_t *buttons, int32_t *lx, int32_t *ly) {
     return ok;
 }
 
-// Player 2 (coop = 1, ov_input.c): the first connected gamepad in SDL's order that is not player 1's. With no gamepad
-// on player 1 there is no player 2 either, so one gamepad always plays player 1. Under lock.
+// Player 2 uses a saved controller or the first eligible SDL gamepad in Auto. Player 1 always has priority. Under lock.
 static void pad2_scan(void) {
     SDL_JoystickID p1 = pad && SDL_GamepadConnected(pad) ? SDL_GetGamepadID(pad) : 0;
-    if (p1 && pad2 && SDL_GamepadConnected(pad2) && SDL_GetGamepadID(pad2) != p1) return;
-    pad2_release();
+    SDL_JoystickID current = pad2 && SDL_GamepadConnected(pad2) ? SDL_GetGamepadID(pad2) : 0;
+    if (!p1 || !current || current == p1) {
+        pad2_release();
+        current = 0;
+    }
     if (!p1) return;
+    unsigned version = cfg_version();
     uint64_t now = plat_now_ns() / 1000000u;
-    if (now < pad2_next_scan) return;
-    pad2_next_scan = now + RESCAN_MS;
+    if (pad2_config_seen == version && pad2_next_scan && (current || now < pad2_next_scan)) return;
+    pad2_config_seen = version;
     InputPadDevice *devices;
     int n = devices_locked(&devices);
-    uint32_t want = input_pad2_choose(devices, n, p1, 0);
+    const char *preferred = cfg_value("DKB_PAD2_DEVICE");
+    uint32_t want = input_pad2_choose(devices, n, p1, current, preferred);
+    if (want != current) {
+        pad2_release();
+        if (want) pad2 = open_pad_locked(want);
+        if (!pad2 && !strcmp(preferred, "auto"))
+            pad2 = open_next_pad_locked(devices, n, want, p1);
+    }
     free(devices);
-    if (want) pad2 = open_pad_locked(want);
-    if (!pad2) return;
+    pad2_next_scan = now + RESCAN_MS;
+    if (want == current || !pad2) return;
     pad2_east_a = SDL_GetGamepadButtonLabel(pad2, SDL_GAMEPAD_BUTTON_EAST) == SDL_GAMEPAD_BUTTON_LABEL_A;
-    rt_log("input: player 2 gamepad \"%s\" (ID %u; player 1 is ID %u, its rumble goes to it, motion follows player 1)",
+    rt_log("input: player 2 gamepad \"%s\" (ID %u; player 1 is ID %u, its rumble goes to it, her motion comes from it)",
            SDL_GetGamepadName(pad2), (unsigned)SDL_GetGamepadID(pad2), (unsigned)p1);
 }
 
@@ -1021,6 +1304,16 @@ int input_poll2(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_
                 float dead = stick_dead_get();
                 input_pad_stick(SDL_GetGamepadAxis(pad2, SDL_GAMEPAD_AXIS_LEFTX), -(int32_t)SDL_GetGamepadAxis(pad2, SDL_GAMEPAD_AXIS_LEFTY), dead, sl);
                 input_pad_stick(SDL_GetGamepadAxis(pad2, SDL_GAMEPAD_AXIS_RIGHTX), -(int32_t)SDL_GetGamepadAxis(pad2, SDL_GAMEPAD_AXIS_RIGHTY), dead, sr);
+                // Player 2 plays while player 1's gamepad never has: hand player 1 over at the next scan_pads
+                // (pad_physical). Marking pad1_used keeps a failed open from asking again on every poll.
+                if (!pad1_used && pad && SDL_GamepadConnected(pad) &&
+                    (b || abs(sl[0]) > STICK_DIR || abs(sl[1]) > STICK_DIR || abs(sr[0]) > STICK_DIR || abs(sr[1]) > STICK_DIR)) {
+                    pad1_used = 1;
+                    pad_selection.takeover = SDL_GetGamepadID(pad2);
+                    next_scan = 0;
+                    rt_log("input: \"%s\" takes over player 1: player 1's gamepad \"%s\" has had no input since it was opened",
+                           SDL_GetGamepadName(pad2), SDL_GetGamepadName(pad));
+                }
             }
         }
     }
@@ -1046,6 +1339,10 @@ int input_pad_layout(void) {
 int input_sony_pad_present(void) {
     const char *e = cfg_get("DKB_INPUT");
     if (e && !strcmp(e, "none")) return 0;
+    // pad_libusb is decided here too, before this first SDL_Init: SDL reads its libusb hint only when HIDAPI starts
+    // (SDL_hid_init), and on Linux the subsystem stays up for start(). One decision for both calls means start() never
+    // depends on the quit below taking HIDAPI back down.
+    hidapi_libusb_configure();
     // SDL_Init counts its callers, so start() initialising the subsystem again later is harmless.
     if (!SDL_Init(SDL_INIT_GAMEPAD)) {
         rt_log("input: PlayStation prompts: SDL gamepad init failed (%s)", SDL_GetError());
@@ -1093,11 +1390,12 @@ int input_pad_label(int pad_id) {
     return (int)plat_cas32(&pad_labels[pad_id - PAD_SOUTH], 0, 0);
 }
 
-void input_map_snapshot(InputMap *m) {
+void input_map_snapshot(InputMap *m, int map) {
     plat_mutex_lock(&lock);
     if (!state) start();
     if (state > 0) binds_refresh();
-    *m = input_map;
+    if (map) input_map_copy_map(m);
+    else *m = input_map;
     plat_mutex_unlock(&lock);
 }
 
@@ -1166,6 +1464,7 @@ void input_hd_set_enabled(int on) {
 }
 
 void input_shutdown(void) {
+    rec_flush_all();   // plat_exit runs no atexit handler: close the recording and write its scenario folder here
 #ifdef _WIN32
     if (!hd_is_loaded()) return;
     plat_mutex_lock(&lock);   // not the crash path: it may stop pads the input thread is using
@@ -1220,7 +1519,7 @@ int input_rumble(uint16_t low, uint16_t high, uint32_t ms) {
 int input_rumble2(uint16_t low, uint16_t high, uint32_t ms) {
     int ok = 0;
     plat_mutex_lock(&lock);
-    if (state == 1 && pad2 && pad && SDL_GamepadConnected(pad) &&
+    if (state == 1 && cfg_bool("DKB_COOP") && pad2 && pad && SDL_GamepadConnected(pad) &&
         SDL_GetBooleanProperty(SDL_GetGamepadProperties(pad2), SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false))
         ok = SDL_RumbleGamepad(pad2, low, high, ms);
     plat_mutex_unlock(&lock);
@@ -1243,21 +1542,218 @@ void input_motion_axes(const float a[3], const float g[3], double acc[3], double
     gyro[2] = g[1];
 }
 
-// Under lock: (re)enable the sensors when the open gamepad changed; 1 if it has both and they are on.
-static int sensors_ready(void) {
-    SDL_JoystickID id = SDL_GetGamepadID(pad);
+static int has_motion(SDL_Gamepad *g) {
+    return SDL_GamepadHasSensor(g, SDL_SENSOR_GYRO) && SDL_GamepadHasSensor(g, SDL_SENSOR_ACCEL);
+}
+
+// The gyro bias's pad identity and selection below come from TotK Recomp's input.c at 889da4e (pull request #1197 and
+// its follow-up 0efa904, MIT).
+// Copy a controller name into cap bytes without splitting a UTF-8 sequence: a name cut mid-character would show as
+// garbage in the menu and be written to dkb.ini the same way.
+static void copy_name(char *dst, size_t cap, const char *src) {
+    if (!src) src = "";
+    size_t n = strlen(src);
+    if (n >= cap) {
+        n = cap - 1;
+        while (n > 0 && ((unsigned char)src[n] & 0xC0) == 0x80) n--;   // back off to the start of the character
+    }
+    memcpy(dst, src, n);
+    dst[n] = 0;
+}
+
+// Under lock: the identity of src (motion_source) for the saved bias. Its name, plus a hash of SDL's serial when the pad
+// reports one (Switch and PlayStation pads report their Bluetooth address), so two controllers of one model keep their
+// own bias; the hash keeps the address out of dkb.ini and the log, which players post with bug reports.
+static void pad_identity(SDL_Gamepad *src, char *dst, size_t cap) {
+    const char *name = SDL_GetGamepadName(src), *serial = SDL_GetGamepadSerial(src);
+    char id[160];
+    if (serial && *serial) {
+        uint32_t h = 2166136261u;   // FNV-1a
+        for (const char *c = serial; *c; c++) h = (h ^ (uint8_t)*c) * 16777619u;
+        snprintf(id, sizeof id, "%s #%08x", name ? name : "", h);
+    } else snprintf(id, sizeof id, "%s", name ? name : "");
+    // Steam's virtual pad takes the name of the controller behind it but sends Steam's corrected motion: its bias is
+    // its own (pad_bias_select would otherwise load the raw controller's). A controller read past Steam Input sends
+    // what Steam set it to: on the Steam Controller that is motion the controller already corrected, so the bias of the
+    // same controller read with Steam closed does not apply either.
+    if (steam_virtual(src)) strncat(id, " (Steam Input)", sizeof id - strlen(id) - 1);
+    else if (steam_hidden_n && steam_hidden_id(SDL_GetGamepadID(src)))
+        strncat(id, " (under Steam)", sizeof id - strlen(id) - 1);
+    copy_name(dst, cap, id);
+}
+
+// Under lock, for each gamepad the sensor code sees (a first one, one connected after another went away, or another
+// one chosen as Controller Device): the previous controller's bias and any attempt still collecting from it are
+// dropped, then the bias saved in dkb.ini is taken when gyro_bias_pad names this controller. It is taken with
+// gyro_calibration off too: the switch only decides whether motion_feed subtracts it, so turning the switch on mid-run
+// applies the saved bias.
+static void pad_bias_select(SDL_Gamepad *src) {
+    char id[128];
+    pad_identity(src, id, sizeof id);
+    motion_bias_reset(motion_global());
+    calib_pad_name[0] = 0;
+    const char *saved = cfg_get("DKB_GYRO_BIAS_PAD");
+    if (saved && !strcmp(saved, id)) {
+        motion_bias_load(motion_global());
+        copy_name(calib_pad_name, sizeof calib_pad_name, SDL_GetGamepadName(src));
+        rt_log("input: gyro bias loaded from dkb.ini for %s", calib_pad_name);
+    }
+}
+
+// Under lock: the gamepad the sensors are read from, NULL without one. The open pad when it has a gyro and an
+// accelerometer, or when Steam hid nothing. Otherwise (Steam's virtual pad, which has neither) the first controller
+// Steam hid that has both, looked for once a RESCAN_MS; one without them is not opened again until it reconnects.
+static SDL_Gamepad *motion_source(void) {
+    static SDL_JoystickID rejected[8];
+    if (motion_extra && !SDL_GamepadConnected(motion_extra)) {
+        rt_log("input: \"%s\" (motion only) disconnected", SDL_GetGamepadName(motion_extra));
+        SDL_CloseGamepad(motion_extra);
+        motion_extra = NULL;
+    }
+    int pad_on = pad && SDL_GamepadConnected(pad);
+    // Newer Steam clients give the virtual pad motion too, but already corrected by Steam (and gated by the layout's
+    // gyro settings). Under Steam Input the real controller's raw sensors come first; the virtual pad's are the fallback.
+    if (pad_on && has_motion(pad) && !(steam_hidden_n && steam_virtual(pad))) {
+        if (motion_extra) { SDL_CloseGamepad(motion_extra); motion_extra = NULL; }
+        return pad;
+    }
+    if (!motion_extra && steam_hidden_n && plat_now_ns() / 1000000u >= next_motion_scan) {
+        next_motion_scan = plat_now_ns() / 1000000u + RESCAN_MS;
+        int n = 0;
+        SDL_JoystickID *ids = SDL_GetGamepads(&n), skip = pad_on ? SDL_GetGamepadID(pad) : 0;
+        // Player 2's motion-only pad is off limits: she reads it, and a rescan after a Bluetooth hiccup would otherwise
+        // take it and leave both players fed from her controller.
+        SDL_JoystickID skip2 = motion_extra2 ? SDL_GetGamepadID(motion_extra2) : 0;
+        // His virtual pad reports the vendor and product of the controller behind it: prefer the candidate with those ids,
+        // then any other hidden pad with both sensors. Hers is skipped when it is a different model (same model: no way
+        // to tell them apart, first come first served), or a rescan would take her controller and player 2 would lose
+        // motion; motion_source2 skips his in the same way.
+        uint16_t want_v = pad_on ? SDL_GetGamepadVendor(pad) : 0, want_p = pad_on ? SDL_GetGamepadProduct(pad) : 0;
+        int pad2_open = pad2 && SDL_GamepadConnected(pad2);
+        uint16_t pad2_v = pad2_open ? SDL_GetGamepadVendor(pad2) : 0;
+        uint16_t pad2_p = pad2_open ? SDL_GetGamepadProduct(pad2) : 0;
+        int pad2_differs = pad2_open && (pad2_v != want_v || pad2_p != want_p);
+        for (int pass = 0; pass < 2 && !motion_extra; pass++) {
+            for (int i = 0; ids && i < n && !motion_extra; i++) {
+                int seen = 0;
+                for (int r = 0; r < 8; r++) seen |= rejected[r] == ids[i];
+                if (ids[i] == skip || ids[i] == skip2 || seen || !steam_hidden_id(ids[i])) continue;
+                uint16_t v = 0, p = 0;
+                raw_ids(ids[i], &v, &p);
+                if (pad2_differs && v == pad2_v && p == pad2_p) continue;
+                if (pass == 0 && (v != want_v || p != want_p)) continue;
+                SDL_Gamepad *g = SDL_OpenGamepad(ids[i]);
+                if (g && has_motion(g)) {
+                    motion_extra = g;
+                    rt_log("input: motion from \"%s\" (%04x:%04x), the controller behind Steam Input's virtual gamepad",
+                           SDL_GetGamepadName(g), v, p);
+                } else {
+                    if (g) SDL_CloseGamepad(g);
+                    memmove(rejected + 1, rejected, sizeof rejected - sizeof rejected[0]);
+                    rejected[0] = ids[i];
+                }
+            }
+        }
+        SDL_free(ids);
+    }
+    return motion_extra ? motion_extra : pad_on ? pad : NULL;
+}
+
+// Under lock: player 2's sensors (Pauline in co-op), NULL without a second gamepad playing. The same shape as
+// motion_source: her pad when it has a gyro and Steam hid nothing, otherwise the controller Steam hid that has both.
+// Her fusion is never calibrated (only the player 1 gamepad's gyro bias is measured and saved).
+static SDL_Gamepad *motion_source2(void) {
+    static SDL_JoystickID rejected2[8];
+    // One controller feeds one player. If her motion-only pad became someone's gamepad, or player 1's motion source,
+    // drop it here: SDL's open is reference-counted, so both players would read the same sensors.
+    if (motion_extra2 && (motion_extra2 == pad || motion_extra2 == motion_extra || !SDL_GamepadConnected(motion_extra2))) {
+        rt_log("input: \"%s\" (player 2 motion only) released", SDL_GetGamepadName(motion_extra2));
+        SDL_CloseGamepad(motion_extra2);
+        motion_extra2 = NULL;
+    }
+    // A co-op pad stays open after DisconnectNpad(1) (nothing calls input_poll2 while allowed2 is 0, so pad2_release
+    // does not run), but her fusion must not keep running at 250 Hz once co-op is turned off. A pad opened for her sensors is ours to close.
+    int pad2_on = pad2 && SDL_GamepadConnected(pad2) && cfg_bool("DKB_COOP");
+    if (!pad2_on) {   // no second player: nothing reads her fusion, so no pad is opened for it
+        if (motion_extra2) {
+            rt_log("input: \"%s\" (player 2 motion only) released: no co-op gamepad",
+                   SDL_GetGamepadName(motion_extra2));
+            SDL_CloseGamepad(motion_extra2);
+            motion_extra2 = NULL;
+            sensor_pad2 = 0;
+            sensor_ok2 = 0;
+        }
+        return NULL;
+    }
+    if (has_motion(pad2) && !(steam_hidden_n && steam_virtual(pad2))) {
+        if (motion_extra2) { SDL_CloseGamepad(motion_extra2); motion_extra2 = NULL; }
+        return pad2;
+    }
+    if (!motion_extra2 && steam_hidden_n && plat_now_ns() / 1000000u >= next_motion_scan2) {
+        next_motion_scan2 = plat_now_ns() / 1000000u + RESCAN_MS;
+        int n = 0;
+        SDL_JoystickID *ids = SDL_GetGamepads(&n);
+        SDL_JoystickID skip2 = SDL_GetGamepadID(pad2);
+        SDL_JoystickID skip1 = motion_extra ? SDL_GetGamepadID(motion_extra) : 0;
+        SDL_JoystickID skip1pad = pad && SDL_GamepadConnected(pad) ? SDL_GetGamepadID(pad) : 0;
+        // Her virtual pad reports the vendor and product of the controller behind it, so the candidate with those ids is
+        // her controller and not player 1's. Prefer it; only then take any other hidden pad with both sensors.
+        uint16_t want_v = SDL_GetGamepadVendor(pad2), want_p = SDL_GetGamepadProduct(pad2);
+        // Player 1's controller, when it is a different model. For up to RESCAN_MS after his motion-only pad drops (a
+        // Bluetooth hiccup) motion_extra is NULL. If her scan fired in that window it would take his controller, and
+        // motion_source would then skip it as hers: he loses motion so she can read his sensors.
+        int pad_open = pad && SDL_GamepadConnected(pad);
+        uint16_t pad_v = pad_open ? SDL_GetGamepadVendor(pad) : 0;
+        uint16_t pad_p = pad_open ? SDL_GetGamepadProduct(pad) : 0;
+        // Same model: no way to tell them apart, first come first served.
+        int pad_differs = pad_open && (pad_v != want_v || pad_p != want_p);
+        for (int pass = 0; pass < 2 && !motion_extra2; pass++) {
+            for (int i = 0; ids && i < n && !motion_extra2; i++) {
+                int seen = 0;
+                for (int r = 0; r < 8; r++) seen |= rejected2[r] == ids[i];
+                if (ids[i] == skip2 || ids[i] == skip1 || ids[i] == skip1pad || seen || !steam_hidden_id(ids[i])) continue;
+                uint16_t v = 0, p = 0;
+                raw_ids(ids[i], &v, &p);
+                if (pad_differs && v == pad_v && p == pad_p) continue;
+                if (pass == 0 && (v != want_v || p != want_p)) continue;
+                SDL_Gamepad *g = SDL_OpenGamepad(ids[i]);
+                if (g && has_motion(g)) {
+                    motion_extra2 = g;
+                    rt_log("input: player 2 motion from \"%s\" (%04x:%04x), the controller behind Steam Input's "
+                           "virtual gamepad", SDL_GetGamepadName(g), v, p);
+                } else {
+                    if (g) SDL_CloseGamepad(g);
+                    memmove(rejected2 + 1, rejected2, sizeof rejected2 - sizeof rejected2[0]);
+                    rejected2[0] = ids[i];
+                }
+            }
+        }
+        SDL_free(ids);
+    }
+    return motion_extra2 ? motion_extra2 : pad2;
+}
+
+// Under lock: (re)enable the sensors when the motion source changed; 1 if it has both and they are on.
+static int sensors_ready(SDL_Gamepad *src) {
+    SDL_JoystickID id = SDL_GetGamepadID(src);
     if (id == sensor_pad) return sensor_ok;
     sensor_pad = id;
+    pad_bias_select(src);
     // Nothing drains the SDL event queue: no event per sample (the data still updates, SDL_SendJoystickSensor)
     SDL_SetEventEnabled(SDL_EVENT_GAMEPAD_SENSOR_UPDATE, false);
-    sensor_ok =SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) && SDL_GamepadHasSensor(pad, SDL_SENSOR_ACCEL) &&
-                SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_GYRO, true) &&
-                SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_ACCEL, true);
-    if (sensor_ok) rt_log("input: motion sensors on (gyro %.0f Hz, accelerometer %.0f Hz)",
-                          (double)SDL_GetGamepadSensorDataRate(pad, SDL_SENSOR_GYRO),
-                          (double)SDL_GetGamepadSensorDataRate(pad, SDL_SENSOR_ACCEL));
+    sensor_ok = has_motion(src) &&
+                SDL_SetGamepadSensorEnabled(src, SDL_SENSOR_GYRO, true) &&
+                SDL_SetGamepadSensorEnabled(src, SDL_SENSOR_ACCEL, true);
+    if (sensor_ok) {
+        rt_log("input: motion sensors on (gyro %.0f Hz, accelerometer %.0f Hz)",
+               (double)SDL_GetGamepadSensorDataRate(src, SDL_SENSOR_GYRO),
+               (double)SDL_GetGamepadSensorDataRate(src, SDL_SENSOR_ACCEL));
+        motion_restart(motion_global());   // another source: its own orientation, from its first reading
+    } else if (has_motion(src))   // the SDL error, not "no sensors", when enabling them failed
+        rt_log("input: \"%s\" has a gyro and an accelerometer but SDL could not turn them on (%s): the six-axis sensor "
+               "reads a controller at rest", SDL_GetGamepadName(src), SDL_GetError());
     else rt_log("input: \"%s\" has no gyro and accelerometer: the six-axis sensor reads a controller at rest",
-                SDL_GetGamepadName(pad));
+                SDL_GetGamepadName(src));
     return sensor_ok;
 }
 
@@ -1279,34 +1775,106 @@ static void motion_main(void *arg) {
     (void)arg;
     for (;;) {
         plat_wait_ns(4000000);
-        float a[3], g[3];
-        int have = 0;
+        float a[3], g[3], a2[3], g2[3];
+        int have = 0, have2 = 0;
         plat_mutex_lock(&lock);
-        if (pad && SDL_GamepadConnected(pad)) {
-            SDL_UpdateGamepads();
-            have = !pad_dropped && sensors_ready() && SDL_GetGamepadSensorData(pad, SDL_SENSOR_ACCEL, a, 3) &&
-                   SDL_GetGamepadSensorData(pad, SDL_SENSOR_GYRO, g, 3);
+        SDL_Gamepad *src = motion_source();
+        // In co-op the second gamepad drives Pauline (npad No.2, which asks for its own six-axis handle). Her samples go
+        // into her own fusion: sharing player 1's would make her aim follow DK's controller.
+        SDL_Gamepad *src2 = motion_source2();
+        if (src || src2) SDL_UpdateGamepads();
+        if (src) {
+            have = !pad_dropped && sensors_ready(src) && SDL_GetGamepadSensorData(src, SDL_SENSOR_ACCEL, a, 3) &&
+                   SDL_GetGamepadSensorData(src, SDL_SENSOR_GYRO, g, 3);
+        }
+        if (src2) {
+            if (SDL_GetGamepadID(src2) != sensor_pad2) {
+                sensor_pad2 = SDL_GetGamepadID(src2);
+                SDL_SetEventEnabled(SDL_EVENT_GAMEPAD_SENSOR_UPDATE, false);   // nothing drains the queue (sensors_ready)
+                sensor_ok2 = has_motion(src2) &&
+                             SDL_SetGamepadSensorEnabled(src2, SDL_SENSOR_GYRO, true) &&
+                             SDL_SetGamepadSensorEnabled(src2, SDL_SENSOR_ACCEL, true);
+                motion_restart(motion_global2());   // another source: her orientation starts from its first reading
+                if (sensor_ok2)
+                    rt_log("input: player 2 motion sensors on (gyro %.0f Hz, accelerometer %.0f Hz)",
+                           (double)SDL_GetGamepadSensorDataRate(src2, SDL_SENSOR_GYRO),
+                           (double)SDL_GetGamepadSensorDataRate(src2, SDL_SENSOR_ACCEL));
+                else if (has_motion(src2))
+                    rt_log("input: \"%s\" (player 2) has a gyro and an accelerometer but SDL could not turn them on (%s): "
+                           "her six-axis sensor reads a controller at rest", SDL_GetGamepadName(src2), SDL_GetError());
+                else
+                    rt_log("input: \"%s\" (player 2) has no gyro and accelerometer: her six-axis sensor reads a "
+                           "controller at rest", SDL_GetGamepadName(src2));
+            }
+            have2 = !pad2_bg_latch && sensor_ok2 && SDL_GetGamepadSensorData(src2, SDL_SENSOR_ACCEL, a2, 3) &&
+                    SDL_GetGamepadSensorData(src2, SDL_SENSOR_GYRO, g2, 3);
         }
         plat_mutex_unlock(&lock);
-        if (!have || !input_motion_enabled()) continue;
-        double acc[3], gyro[3];
-        input_motion_axes(a, g, acc, gyro);
-        motion_feed(motion_global(), acc, gyro, kern_now_ns());
+        if (!input_motion_enabled()) continue;
+        if (have) {
+            double acc[3], gyro[3];
+            input_motion_axes(a, g, acc, gyro);
+            motion_feed(motion_global(), acc, gyro, kern_now_ns());
+        }
+        if (have2) {
+            double acc2[3], gyro2[3];
+            input_motion_axes(a2, g2, acc2, gyro2);
+            motion_feed(motion_global2(), acc2, gyro2, kern_now_ns());
+        }
+    }
+}
+
+// Under lock: the sensor thread, once; -1 when SDL is not running.
+static void motion_thread_start(void) {
+    if (!state) start();
+    if (motion_thread) return;
+    if (!input_motion_enabled()) rt_log("input: motion off (DKB_MOTION=0); it can be turned on while the game runs");
+    if (state != 1) motion_thread = -1;
+    else {
+        if (!plat_thread_spawn(motion_main, NULL, "motion", 0)) rt_fatal("input: cannot start the motion thread");
+        motion_thread = 1;
     }
 }
 
 void input_motion_start(void) {
     plat_mutex_lock(&lock);
-    if (!state) start();
-    if (!motion_thread) {
-        if (!input_motion_enabled()) rt_log("input: motion off (DKB_MOTION=0); it can be turned on while the game runs");
-        if (state != 1) motion_thread = -1;
-        else {
-            if (!plat_thread_spawn(motion_main, NULL, "motion", 0)) rt_fatal("input: cannot start the motion thread");
-            motion_thread = 1;
-        }
+    motion_thread_start();
+    plat_mutex_unlock(&lock);
+}
+
+void input_motion_calibrate(void) {
+    plat_mutex_lock(&lock);
+    // The menu can run before the game starts the six-axis sensor (the title screen): the thread starts here then.
+    if (input_gyro_calibration_enabled() && input_motion_enabled()) motion_thread_start();
+    const char *why = NULL;
+    SDL_Gamepad *src = motion_thread == 1 ? motion_source() : NULL;
+    if (!input_gyro_calibration_enabled()) why = "gyro_calibration is off";
+    else if (!input_motion_enabled()) why = "motion is off (DKB_MOTION=0)";
+    else if (motion_thread != 1) why = "no SDL gamepad support";
+    else if (!src) why = "no gamepad";
+    else if (pad_dropped) why = "the gamepad is ignored while the game window is in the background (pad_background = 0)";
+    // sensors_ready here, not at the sensor thread's next look at a new pad: that look selects the pad's bias and
+    // would cancel the attempt that starts below.
+    else if (!sensors_ready(src)) why = "the gamepad has no gyro and accelerometer";
+    if (why) rt_log("input: calibrate gyro ignored: %s", why);
+    else {
+        char id[128];
+        pad_identity(src, id, sizeof id);
+        copy_name(calib_pad_name, sizeof calib_pad_name, SDL_GetGamepadName(src));
+        motion_calibrate_start(motion_global(), id, kern_now_ns());
+        rt_log("input: gyro calibration started on %s", calib_pad_name);
     }
     plat_mutex_unlock(&lock);
+}
+
+int input_gyro_calibration_enabled(void) { return motion_calibration_enabled(); }
+
+int input_motion_calib_state(char *pad, size_t cap) {
+    plat_mutex_lock(&lock);
+    int st = motion_thread == 1 ? motion_calib_poll(motion_global(), kern_now_ns()) : MOTION_CALIB_NONE;
+    if (pad && cap) snprintf(pad, cap, "%s", calib_pad_name);
+    plat_mutex_unlock(&lock);
+    return st;
 }
 
 int input_pad_info(InputPadInfo *info) {

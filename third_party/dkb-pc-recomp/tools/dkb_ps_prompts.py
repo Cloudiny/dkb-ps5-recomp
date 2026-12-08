@@ -24,6 +24,14 @@ glyphs each Switch button's glyph shows, ABYX being A, B, then Y's glyph for X a
 game's own charstrings (the diamonds follow, as for --layout), so a player who swapped X and Y, or A and B, on a pad
 labelled with Switch letters (or an Xbox pad) sees the letter printed on the button that now does it.
 
+--xbox-keys takes the same permutation and adds LB, RB, LT, RT, Menu and View.
+
+--keyboard [dkb.ini] makes the overlay for mouse and keyboard play (pad_prompts = keyboard, romfs.c keys_prompts_init):
+each of A, B, X, Y, L, R, ZL, ZR, + and - shows the first key bound to it (the bind_ lines of the given dkb.ini over
+the defaults of runtime/input_map.c; no file: the defaults), as a one to three character label (KEY_LABELS) drawn by
+this tool from a 5x7 pixel font. The overlay is made for the bindings of the moment: rebinding needs this step again
+(the manifest's first line carries binds=<hash of the bind_ lines>, so the game's menu can say when they differ).
+
 The symbols are original drawings, made here from straight strokes and arcs. Only the plates and the L and R letters
 come from the user's own font, at install time. Output: <out>/Font/Font*.Nin_Ounce_NVN2.bfarc.zs and
 <out>/manifest.tsv (path, size, SHA-256, original SHA-256), under build/ or an installer workspace. Runs under the
@@ -178,6 +186,16 @@ def options_bars(n=3, length=1050, thick=210, gap=120):
     return out
 
 
+def view_windows():
+    """Xbox View: two overlapping windows, with only the exposed edges of the rear window."""
+    front = [(0, 0), (710, 0), (710, 500), (0, 500)]
+    inset = [(120, 120), (590, 120), (590, 380), (120, 380)]
+    rear = [(350, 600), (350, 790), (1080, 790), (1080, 230), (820, 230),
+            (820, 350), (960, 350), (960, 670), (470, 670), (470, 600)]
+    return [poly(wind([(CX + x - 540, CY + y - 395) for x, y in shape], i == 1))
+            for i, shape in enumerate((front, inset, rear))]
+
+
 def create_rays(thick=190):
     out = []
     for k, (deg, start, length) in enumerate(((140, 330, 430), (90, 300, 520), (40, 330, 430))):
@@ -238,6 +256,137 @@ def keys_spec(keys):
 
 
 LABELS = {0xE0E4: (0xE0E6, 1), 0xE0E5: (0xE0E7, 1), 0xE0E6: (0xE0E6, 2), 0xE0E7: (0xE0E7, 2)}   # glyph: (letter source, digit)
+
+# ---------------------------------------------------------------------------------------------------- key labels
+# The prompt of a key is its label in a 5x7 pixel font: each row's runs of lit cells become rectangles (merged downwards
+# when two rows have the same run), so the cut-outs never overlap and need no union.
+_FONT_ROWS = {
+    'A': '.###. #...# #...# ##### #...# #...# #...#', 'B': '####. #...# #...# ####. #...# #...# ####.',
+    'C': '.#### #.... #.... #.... #.... #.... .####', 'D': '####. #...# #...# #...# #...# #...# ####.',
+    'E': '##### #.... #.... ####. #.... #.... #####', 'F': '##### #.... #.... ####. #.... #.... #....',
+    'G': '.#### #.... #.... #.### #...# #...# .###.', 'H': '#...# #...# #...# ##### #...# #...# #...#',
+    'I': '##### ..#.. ..#.. ..#.. ..#.. ..#.. #####', 'J': '..### ...#. ...#. ...#. ...#. #..#. .##..',
+    'K': '#...# #..#. #.#.. ##... #.#.. #..#. #...#', 'L': '#.... #.... #.... #.... #.... #.... #####',
+    'M': '#...# ##.## #.#.# #.#.# #...# #...# #...#', 'N': '#...# ##..# #.#.# #..## #...# #...# #...#',
+    'O': '.###. #...# #...# #...# #...# #...# .###.', 'P': '####. #...# #...# ####. #.... #.... #....',
+    'Q': '.###. #...# #...# #...# #.#.# #..#. .##.#', 'R': '####. #...# #...# ####. #.#.. #..#. #...#',
+    'S': '.#### #.... #.... .###. ....# ....# ####.', 'T': '##### ..#.. ..#.. ..#.. ..#.. ..#.. ..#..',
+    'U': '#...# #...# #...# #...# #...# #...# .###.', 'V': '#...# #...# #...# #...# #...# .#.#. ..#..',
+    'W': '#...# #...# #...# #.#.# #.#.# ##.## #...#', 'X': '#...# #...# .#.#. ..#.. .#.#. #...# #...#',
+    'Y': '#...# #...# .#.#. ..#.. ..#.. ..#.. ..#..', 'Z': '##### ....# ...#. ..#.. .#... #.... #####',
+    '0': '.###. #...# #..## #.#.# ##..# #...# .###.', '1': '..#.. .##.. ..#.. ..#.. ..#.. ..#.. .###.',
+    '2': '.###. #...# ....# ...#. ..#.. .#... #####', '3': '####. ....# ....# .###. ....# ....# ####.',
+    '4': '...#. ..##. .#.#. #..#. ##### ...#. ...#.', '5': '##### #.... ####. ....# ....# #...# .###.',
+    '6': '.###. #.... #.... ####. #...# #...# .###.', '7': '##### ....# ...#. ..#.. .#... .#... .#...',
+    '8': '.###. #...# #...# .###. #...# #...# .###.', '9': '.###. #...# #...# .#### ....# ....# .###.',
+    '-': '..... ..... ..... ##### ..... ..... .....', '+': '..... ..#.. ..#.. ##### ..#.. ..#.. .....',
+    '=': '..... ##### ..... ##### ..... ..... .....', '.': '..... ..... ..... ..... ..... .##.. .##..',
+    ',': '..... ..... ..... ..... ..#.. ..#.. .#...', '/': '....# ....# ...#. ..#.. .#... #.... #....',
+    '\\': '#.... #.... .#... ..#.. ...#. ....# ....#', '[': '###.. #.... #.... #.... #.... #.... ###..',
+    ']': '..### ....# ....# ....# ....# ....# ..###', ';': '..... ..#.. ..#.. ..... ..#.. ..#.. .#...',
+    "'": '..#.. ..#.. ..#.. ..... ..... ..... .....', '`': '.#... ..#.. ...#. ..... ..... ..... .....',
+    '*': '..... #.#.# .###. ##### .###. #.#.# .....', '\u2191': '..#.. .###. #.#.# ..#.. ..#.. ..#.. ..#..',
+    '\u2193': '..#.. ..#.. ..#.. ..#.. #.#.# .###. ..#..', '\u2190': '..... ..#.. .#... ##### .#... ..#.. .....',
+    '\u2192': '..... ..#.. ...#. ##### ...#. ..#.. .....', '\u21e7': '..#.. .#.#. #...# ##.## .#.#. .#.#. .###.'}
+GLYPH_ROWS = {c: r.split() for c, r in _FONT_ROWS.items()}
+assert all(len(r) == 7 and all(len(x) == 5 for x in r) for r in GLYPH_ROWS.values())
+
+# The label of each key name (the names of dkb.ini's bind_ lines, runtime/input_map.c key_names): at most three of the
+# characters above. Letters, digits and the punctuation keys show their own character.
+KEY_LABELS = {'space': 'SP', 'tab': 'TB', 'lshift': '\u21e7', 'rshift': '\u21e7', 'lctrl': 'CT', 'rctrl': 'CT',
+              'lalt': 'AL', 'enter': 'EN', 'backspace': 'BS', 'capslock': 'CL', 'insert': 'IN', 'delete': 'DL',
+              'home': 'HM', 'end': 'ED', 'pageup': 'PU', 'pagedown': 'PD', 'up': '\u2191', 'down': '\u2193',
+              'left': '\u2190', 'right': '\u2192', 'mouse_l': 'M1', 'mouse_r': 'M2', 'mouse_m': 'M3', 'mouse_x1': 'M4',
+              'mouse_x2': 'M5', 'wheel_up': 'WU', 'wheel_down': 'WD', 'num_add': 'N+', 'num_sub': 'N-', 'num_mul': 'N*', 'num_div': 'N/', 'num_decimal': 'N.',
+              'minus': '-', 'equals': '=', 'lbracket': '[', 'rbracket': ']', 'semicolon': ';', 'apostrophe': "'",
+              'comma': ',', 'period': '.', 'slash': '/', 'backslash': '\\', 'grave': '`'}
+KEY_LABELS.update({f'f{n}': f'F{n}' for n in (2, 3, 4, 5, 6, 7, 9, 12)})
+KEY_LABELS.update({f'num{n}': f'N{n}' for n in range(10)})
+# Switch button -> glyph, and the key each has by default (runtime/input_map.c DEFAULT_KEYS: the first of its keys).
+KEYBOARD_GLYPHS = {'A': 0xE0E0, 'B': 0xE0E1, 'X': 0xE0E2, 'Y': 0xE0E3, 'L': 0xE0E4, 'R': 0xE0E5, 'ZL': 0xE0E6,
+                   'ZR': 0xE0E7, 'PLUS': 0xE0EF, 'MINUS': 0xE0F0}
+DEFAULT_KEYS = {'A': ['e'], 'B': ['lshift'], 'X': ['space'], 'Y': ['mouse_l'], 'L': ['q'], 'R': ['r'],
+                'ZL': ['mouse_r', 'z'], 'ZR': ['f', 'x'], 'PLUS': ['tab'], 'MINUS': ['m']}
+
+
+def key_label(name):
+    """The label for a key name of the bind_ lines, or None when it has none."""
+    name = name.strip().lower()
+    label = KEY_LABELS.get(name) or (name.upper() if len(name) == 1 else None)
+    return label if label and all(c in GLYPH_ROWS for c in label) else None
+
+
+def binding_labels(ini_text=''):
+    """{button: label} for A, B, X, Y, L, R, ZL, ZR, PLUS and MINUS: the first key of each bind_ line of a dkb.ini (the
+    last line of a button counts; key:default stands for the defaults in its place; a line with no key: entry leaves
+    the button no key), the default key for a button without a line. A button whose key has no label is left out."""
+    lines = {}
+    for raw in ini_text.splitlines():
+        m = re.fullmatch(r'\s*bind_(\w+)\s*=\s*(.*?)\s*', raw, re.I)
+        if m and m.group(1).upper() in DEFAULT_KEYS:
+            lines[m.group(1).upper()] = m.group(2)
+    out = {}
+    for button, default in DEFAULT_KEYS.items():
+        keys = default
+        if button in lines:
+            keys = []
+            for entry in lines[button].split(','):
+                kind, _, name = entry.strip().partition(':')
+                if kind.strip().lower() == 'key':
+                    keys += default if name.strip().lower() == 'default' else [name]
+        label = key_label(keys[0]) if keys else None
+        if label:
+            out[button] = label
+    return out
+
+
+# The names of the bind_ lines (runtime/input_map.c action_names). The overlay records a hash of the bind_ lines it was made
+# from, so the menu can tell when the bindings have moved on (runtime/input_map.c input_bind_hash is the same hash).
+BIND_NAMES = ('A', 'B', 'X', 'Y', 'LCLICK', 'RCLICK', 'L', 'R', 'ZL', 'ZR', 'PLUS', 'MINUS', 'LEFT', 'UP', 'RIGHT', 'DOWN',
+              'LSTICK_LEFT', 'LSTICK_UP', 'LSTICK_RIGHT', 'LSTICK_DOWN', 'RSTICK_LEFT', 'RSTICK_UP', 'RSTICK_RIGHT',
+              'RSTICK_DOWN')
+
+
+def bind_hash(ini_text=''):
+    """FNV-1a 64 over the sorted 'BIND_<NAME>=<value>' lines (each ended by a newline) of the bind_ lines in a dkb.ini; the
+    last line of a name counts and an empty value counts for nothing (runtime/input_map.c build_from_cfg), values are
+    trimmed as runtime/cfg.c cfg_load trims them. No lines: the offset basis."""
+    values = {}
+    for raw in ini_text.splitlines():
+        m = re.fullmatch(r'\s*bind_(\w+)\s*=\s*(.*?)\s*', raw, re.I)
+        if m and m.group(1).upper() in BIND_NAMES:
+            values[m.group(1).upper()] = m.group(2)
+    h = 0xcbf29ce484222325
+    for line in sorted(f'BIND_{n}={v}\n' for n, v in values.items() if v):
+        for b in line.encode():
+            h = (h ^ b) * 0x100000001b3 & 0xffffffffffffffff
+    return h
+
+
+def label_contours(label, cx, cy, max_w, max_h, cell=170):
+    """The label centred on (cx, cy), as clockwise cut-outs, its cell shrunk to fit max_w by max_h."""
+    n = len(label)
+    cols = 6 * n - 1
+    cell = min(cell, max_w / cols, max_h / 7)
+    x0, y0 = cx - cols * cell / 2, cy + 3.5 * cell   # y0: the top of the first row
+    out = []
+    for k, ch in enumerate(label):
+        rows = GLYPH_ROWS[ch]
+        open_runs = {}   # (first column, last column + 1) -> row where it started
+        for r in range(8):
+            runs = set()
+            if r < 7:
+                runs = {(m.start(), m.end()) for m in re.finditer(r'#+', rows[r])}
+            for run in list(open_runs):
+                if run not in runs:
+                    a, b = run
+                    top, bottom = y0 - open_runs.pop(run) * cell, y0 - r * cell
+                    xa, xb = x0 + (6 * k + a) * cell, x0 + (6 * k + b) * cell
+                    out.append(poly(wind([(xa, bottom), (xb, bottom), (xb, top), (xa, top)], False)))
+            for run in runs:
+                open_runs.setdefault(run, r)
+    return out
+
 
 # ---------------------------------------------------------------------------------------------------- CFF reading
 
@@ -624,6 +773,12 @@ def shifted(c, dx):
     return [(op, (a[0] + dx, a[1]) if op != 'C' else tuple((p[0] + dx, p[1]) for p in a)) for op, a in c]
 
 
+def shoulder_letter(contours):
+    inner = [c for c in contours if c is not plate_of(contours)]
+    z = min(inner, key=lambda c: bbox(c)[0])
+    return [c for c in inner if bbox(c)[0] > bbox(z)[1] - 40]   # L or R, with the R's counter
+
+
 def ps_font(font, layout):
     """The plain OpenType HardKey font with the PlayStation glyphs."""
     tables = sfnt_tables(font)
@@ -639,9 +794,7 @@ def ps_font(font, layout):
         width, cs = original[code]
         plate = plate_of(cs)
         _, src = original[source]
-        inner = [c for c in src if c is not plate_of(src)]
-        z = min(inner, key=lambda c: bbox(c)[0])
-        letter = [c for c in inner if bbox(c)[0] > bbox(z)[1] - 40]   # the L or R, with the R's counter
+        letter = shoulder_letter(src)
         lx0 = min(bbox(c)[0] for c in letter)
         lx1 = max(bbox(c)[1] for c in letter)
         ly0 = min(bbox(c)[2] for c in letter)
@@ -673,6 +826,67 @@ def keys_font(font, keys):
     for code, cs in new.items():
         cff.charstrings[gid[code]] = cs
     return sfnt_build(font, {**tables, b'CFF ': cff.build()})
+
+def xbox_font(font, keys):
+    """Keep the face-letter permutation and add Xbox labels for shoulders, triggers, Menu and View."""
+    tables = sfnt_tables(keys_font(font, keys))
+    cff = Cff(tables[b'CFF '])
+    gid = {code: cmap_lookup(tables[b'cmap'], code) for code in LABELS}
+    original = {code: cff.glyph(g) for code, g in gid.items()}
+    letter_b = [(0, 0), (.55, 0), (.68, .13), (.68, .39), (.59, .5), (.68, .61), (.68, .87),
+                (.55, 1), (0, 1)]
+    letter_t = [(0, .79), (.24, .79), (.24, 0), (.45, 0), (.45, .79), (.69, .79), (.69, 1), (0, 1)]
+    counters = [[(.2, y), (.47, y), (.47, y + .18), (.2, y + .18)] for y in (.18, .64)]
+    for code, (source, which) in LABELS.items():
+        width, contours = original[code]
+        plate = plate_of(contours)
+        left = shoulder_letter(original[source][1])
+        lx0 = min(bbox(c)[0] for c in left)
+        lx1 = max(bbox(c)[1] for c in left)
+        ly0 = min(bbox(c)[2] for c in left)
+        ly1 = max(bbox(c)[3] for c in left)
+        px0, px1, _, _ = bbox(plate)
+        height = ly1 - ly0
+        first_width = lx1 - lx0
+        second_start = first_width + height * .12
+        label_width = second_start + height * .69
+        scale = min(1.0, (px1 - px0) * .68 / label_width)
+        start = (px0 + px1 - label_width * scale) / 2
+
+        def point(p):
+            return (start + (p[0] - lx0) * scale, p[1])
+
+        first = [[(op, tuple(point(p) for p in arg) if op == 'C' else point(arg)) for op, arg in c] for c in left]
+        art = [letter_b, *counters] if which == 1 else [letter_t]
+        right = [poly(wind([(start + (second_start + x * height) * scale, ly0 + y * height)
+                            for x, y in shape], i > 0)) for i, shape in enumerate(art)]
+        cff.charstrings[gid[code]] = encode_charstring(width, [plate, *first, *right])
+    for code, art in ((0xE0EF, options_bars), (0xE0F0, view_windows)):
+        g = cmap_lookup(tables[b'cmap'], code)
+        width, contours = cff.glyph(g)
+        cff.charstrings[g] = encode_charstring(width, [plate_of(contours), *art()])
+    return sfnt_build(font, {**tables, b'CFF ': cff.build()})
+
+
+def keyboard_font(font, labels):
+    """The OpenType HardKey font with the plates of the buttons in labels ({button: label}) showing their labels."""
+    tables = sfnt_tables(font)
+    cff = Cff(tables[b'CFF '])
+    gid = {KEYBOARD_GLYPHS[b]: cmap_lookup(tables[b'cmap'], KEYBOARD_GLYPHS[b]) for b in labels}
+    new = {}
+    for button, label in labels.items():
+        code = KEYBOARD_GLYPHS[button]
+        width, contours = cff.glyph(gid[code])
+        plate = plate_of(contours)
+        px0, px1 = bbox(plate)[:2]
+        if code in LABELS:   # L, R, ZL, ZR: a wide plate
+            new[code] = encode_charstring(width, [plate, *label_contours(label, (px0 + px1) / 2, CY, (px1 - px0) * .68, 1000)])
+        else:
+            new[code] = encode_charstring(width, [plate, *label_contours(label, CX, CY, 1250, 1100)])
+    for code, cs in new.items():
+        cff.charstrings[gid[code]] = cs
+    return sfnt_build(font, {**tables, b'CFF ': cff.build()})
+
 
 # ---------------------------------------------------------------------------------------------------- the archives
 
@@ -720,12 +934,14 @@ def sarc_replace(data, new):
     return bytes(out)
 
 
-def generate(romfs, out, layout, keys=None):
+def generate(romfs, out, layout, keys=None, xbox_keys=None, labels=None, binds=None):
     index = json.loads((romfs / 'index.json').read_text(encoding='utf-8'))
     if index.get('status') != 'pass':
         raise ValueError('the RomFS index has not passed its extraction check')
     files = index['files']
-    lines = ['# path\tsize\tsha256\toriginal_sha256 (tools/dkb_ps_prompts.py ' + (f'--keys {keys}' if keys else f'--layout {layout}') + ')']
+    mode = '--keyboard' if labels is not None else f'--xbox-keys {xbox_keys}' if xbox_keys else f'--keys {keys}' if keys else f'--layout {layout}'
+    lines = [f'# path\tsize\tsha256\toriginal_sha256 (tools/dkb_ps_prompts.py {mode})'
+             + (f' binds={binds:016x}' if binds is not None else '')]
     outputs, made = [], {}
     with romfs_index.open_image(romfs, index) as image:
         def read(row):
@@ -758,7 +974,15 @@ def generate(romfs, out, layout, keys=None):
                 key, font = bfotf_unwrap(wrapped)
                 if font[:4] != b'OTTO':
                     raise ValueError(f'{row["path"]}:{FONT_MEMBER} is not a CFF OpenType font')
-                made[digest] = bfotf_wrap(wrapped[:4], key, keys_font(font, keys) if keys else ps_font(font, layout))
+                if labels is not None:
+                    patched_font = keyboard_font(font, labels)
+                elif xbox_keys:
+                    patched_font = xbox_font(font, xbox_keys)
+                elif keys:
+                    patched_font = keys_font(font, keys)
+                else:
+                    patched_font = ps_font(font, layout)
+                made[digest] = bfotf_wrap(wrapped[:4], key, patched_font)
             patched = zstd_compress(sarc_replace(sarc, {FONT_MEMBER: made[digest]}))
             outputs.append((row['path'], raw, patched))
     for path, raw, patched in outputs:
@@ -770,7 +994,7 @@ def generate(romfs, out, layout, keys=None):
     temporary = out / 'manifest.tsv.tmp'
     temporary.write_text('\n'.join(lines) + '\n', encoding='utf-8')
     temporary.replace(out / 'manifest.tsv')   # the manifest last: an interrupted run leaves no valid overlay
-    print(f'{"Switch letters" if keys else "PlayStation prompts"} ({keys or layout + " layout"}): {len(outputs)} font archives in {out}')
+    print(f'{mode}: {len(outputs)} font archives in {out}')
 
 
 def main():
@@ -780,8 +1004,13 @@ def main():
     ap.add_argument('--layout', default='xbox',
                     help='xbox: Switch A on the bottom button (cross); nintendo: on the right one (circle); or the '
                          'positions of A, B, X, Y as four letters of s e w n (senw: A south, B east, X north, Y west)')
-    ap.add_argument('--keys', help='instead of PlayStation symbols, a permutation of ABXY: the letter each of the A, B, X, Y '
-                                   'glyphs shows (ABYX swaps X and Y)')
+    letters = ap.add_mutually_exclusive_group()
+    letters.add_argument('--keys', help='instead of PlayStation symbols, a permutation of ABXY: the letter each of the A, B, X, Y '
+                                        'glyphs shows (ABYX swaps X and Y)')
+    letters.add_argument('--xbox-keys', help='a permutation of ABXY with Xbox shoulder, trigger, Menu and View icons')
+    letters.add_argument('--keyboard', nargs='?', const='', metavar='DKB_INI',
+                         help='prompts for mouse and keyboard: the first key bound to each button in this dkb.ini '
+                              '(bind_ lines over the defaults), or the default keys with no file')
     ap.add_argument('--installer-workspace', type=Path, help='owned installer workspace containing build staging')
     args = ap.parse_args()
     build = (Path(__file__).resolve().parents[1] / 'build').resolve()
@@ -796,11 +1025,16 @@ def main():
         ap.error('game-derived overlays must be in a dedicated directory under build/')
     try:
         face_spec(args.layout)
-        if args.keys:
-            keys_spec(args.keys)
+        if args.keys or args.xbox_keys:
+            keys_spec(args.keys or args.xbox_keys)
     except ValueError as error:
         ap.error(str(error))
-    generate(args.romfs, out, args.layout, args.keys)
+    labels = binds = None
+    if args.keyboard is not None:
+        ini_text = Path(args.keyboard).read_text(encoding='utf-8-sig') if args.keyboard else ''
+        labels, binds = binding_labels(ini_text), bind_hash(ini_text)
+        print('keyboard labels:', ' '.join(f'{b}={l}' for b, l in labels.items()).encode('ascii', 'backslashreplace').decode())
+    generate(args.romfs, out, args.layout, args.keys, args.xbox_keys, labels, binds)
 
 
 if __name__ == '__main__':

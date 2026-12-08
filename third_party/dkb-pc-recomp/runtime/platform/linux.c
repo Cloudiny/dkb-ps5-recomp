@@ -478,7 +478,7 @@ void plat_timer_1ms(void) { prctl(PR_SET_TIMERSLACK, 1000ul, 0, 0, 0); }
 const char *plat_console_hide(void) { return NULL; }
 
 // clock_nanosleep wakes within the timer slack (50 us by default) of its deadline; the last PLAT_SPIN_NS are spent
-// yielding so the deadline is met closely, as on Windows.
+// yielding so the deadline is met closely (platform/win32.c plat_sleep_ns spins instead).
 #define PLAT_SPIN_NS 100000u
 
 void plat_sleep_ns(uint64_t ns) {
@@ -833,6 +833,7 @@ int plat_file_list(const char *dir, const char *ext, int (*cb)(const char *name,
 enum { PS_FREE, PS_RESERVED, PS_NONE, PS_READ, PS_RW };   // PS_NONE.. are committed: PLAT_PROT_* + PS_NONE
 static uint8_t *pstate;
 static int ww_fd = -1, pm_fd = -1;   // userfaultfd and /proc/self/pagemap; -1 when write watch is unavailable
+static int ww_fast_ok;               // the kernel's PAGE_IS_WRITTEN-only fast path reads swap entries right (6.10+)
 static PlatMutex vm_lock = PLAT_MUTEX_INIT;
 
 static void ps_set(uint64_t addr, uint64_t n, uint8_t v) {
@@ -854,6 +855,10 @@ static void ww_open(void) {
         close(fd);
         return;
     }
+    struct utsname u;
+    int kmaj = 0, kmin = 0;
+    if (!uname(&u)) sscanf(u.release, "%d.%d", &kmaj, &kmin);
+    ww_fast_ok = kmaj > 6 || (kmaj == 6 && kmin >= 10);
     ww_fd = fd;
 }
 
@@ -934,9 +939,18 @@ int plat_mem_state(uint64_t addr, uint64_t limit, uint64_t *end) {
     return v == PS_FREE ? PLAT_MEM_FREE : v == PS_RESERVED ? PLAT_MEM_RESERVED : v - PS_NONE;
 }
 
-uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int reset) {
+// PLAT_WW_FAST in how (DKB_WW_FAST, memory.c): the filter is PAGE_IS_WRITTEN alone, which the kernel answers on a
+// fast path (fs/proc/task_mmu.c pagemap_scan_pmd_entry: only the uffd bit of each PTE) instead of classifying every
+// PTE (pagemap_page_category). On a Ryzen 7 5700X3D with Linux 7.3 that took 0.6-1.0 us per scanned MiB against
+// 3.2-4.0 with the filter below. That filter also leaves out the pages that were never populated or were zapped
+// (MADV_DONTNEED) since their last protection, which the fast path reports as written; a reset protects them with a
+// marker as it reports them, so each is reported once more (a superset: an extra copy, never a missed write) and is
+// then like any other page, a read of it mapping the zero page protected. Kernels before 6.10 read the present-PTE bit
+// of swap entries on that path and could miss a written page that was swapped out: there the flag is ignored.
+uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int how) {
     if (!max || !n) return 0;
     if (ww_fd < 0) return UINT64_MAX;
+    int fast = (how & PLAT_WW_FAST) && ww_fast_ok, reset = how & PLAT_WW_RESET;
     struct page_region r[256];
     uint64_t got = 0;
     for (uint64_t at = addr, end = addr + n; at < end && got < max;) {
@@ -951,6 +965,7 @@ uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t m
                                   .category_mask = PAGE_IS_WRITTEN | PAGE_IS_PFNZERO,
                                   .category_anyof_mask = PAGE_IS_PRESENT | PAGE_IS_SWAPPED,
                                   .return_mask = PAGE_IS_WRITTEN};
+        if (fast) arg.category_inverted = 0, arg.category_mask = PAGE_IS_WRITTEN, arg.category_anyof_mask = 0;
         long k = ioctl(pm_fd, PAGEMAP_SCAN, &arg);
         if (k < 0) return UINT64_MAX;
         for (long i = 0; i < k; i++)
@@ -1245,6 +1260,21 @@ int plat_exe_path(char *out, size_t cap) {
     if (n <= 0 || (size_t)n >= cap - 1) return 0;
     out[n] = 0;
     return 1;
+}
+
+void plat_firmware_ids(char sys_vendor[64], char product[64], char board_vendor[64], char board[64]) {
+    char *out[4] = {sys_vendor, product, board_vendor, board};
+    static const char *const field[4] = {"sys_vendor", "product_name", "board_vendor", "board_name"};
+    for (int i = 0; i < 4; i++) {
+        char path[64];
+        snprintf(path, sizeof path, "/sys/class/dmi/id/%s", field[i]);
+        out[i][0] = 0;
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        if (fgets(out[i], 64, f)) out[i][strcspn(out[i], "\r\n")] = 0;
+        else out[i][0] = 0;
+        fclose(f);
+    }
 }
 
 size_t plat_getenv(const char *name, char *out, size_t cap) {

@@ -102,6 +102,7 @@ enum { FRZ_HOLES = 1, FRZ_WHOLE = 2, FRZ_EMPTY = 3 };
 static volatile uint8_t frz[RT_ADDRESS_LIMIT >> FRZ_SHIFT];
 static uint32_t thaw_ms[RT_ADDRESS_LIMIT >> FRZ_SHIFT];   // frz_lock: GetTickCount of the last thaw request, 0 never
 static volatile int32_t nfrz;
+static volatile uint32_t thaw_n[RT_ADDRESS_LIMIT >> FRZ_SHIFT];   // thaws of each region, any cause (mem_thaws)
 static PlatMutex frz_lock = PLAT_MUTEX_INIT;
 static volatile int64_t frz_count[4];   // freezes; thaws by a write fault, by mem_thaw, by a mapping change
 // mem_freeze's refusals by reason (host.h MEM_FRZ_NO_N): a guarded page in the region (GPU-owned or the read probe's),
@@ -167,6 +168,7 @@ static void thaw_locked(uint64_t r, int why, int writable) {
         if (plat_mem_state(a, end, &b) == PLAT_PROT_READ && !plat_mem_protect(a, b - a, PLAT_PROT_RW))
             rt_fatal("memory: thawing %#llx+%#llx failed", (unsigned long long)a, (unsigned long long)(b - a));
     __atomic_store_n(&frz[r], 0, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&thaw_n[r], 1, __ATOMIC_RELEASE);
     plat_dec32(&nfrz);
     plat_inc64(&frz_count[why]);
 }
@@ -330,6 +332,7 @@ int mem_freeze(uint64_t a) {
 }
 
 int mem_frozen(uint64_t a) { return a < RT_ADDRESS_LIMIT && __atomic_load_n(&frz[a >> FRZ_SHIFT], __ATOMIC_ACQUIRE); }
+uint32_t mem_thaws(uint64_t a) { return a < RT_ADDRESS_LIMIT ? __atomic_load_n(&thaw_n[a >> FRZ_SHIFT], __ATOMIC_ACQUIRE) : 0; }
 
 // ---- read probe (DKB_STAGED_READ_PROBE=1, off by default; Windows only)
 // Whether anything on the CPU reads the bytes the GPU writes into a staged pool (vk_memory.c staged mirror): once the
@@ -965,12 +968,20 @@ void mem_commit_report(const char *when) {
            resident / M, gpu);
 }
 
+// DKB_WW_FAST (on by default; 0 off, ab alternates with the A/B blocks of DKB_AB): the write-watch queries take the
+// kernel's fast path (platform/linux.c plat_mem_written, PLAT_WW_FAST; Linux 6.10 or later, ignored elsewhere): a
+// fraction of the cost per scanned MiB, and pages never written since they were populated or zapped are reported once
+// (extra copies, never a missed write).
+static int ww_fast = -1;
+
 // A range inside one watched reservation (stack and heap block, or alias region) only.
 static uint64_t written_pages(uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max, int reset) {
     if (!max || !size) return 0;
     if (!watched(addr, size)) return UINT64_MAX;
+    if (ww_fast < 0) ww_fast = rt_knob("WW_FAST", "1");
+    int how = (reset ? PLAT_WW_RESET : 0) | (RT_KNOB_ON(ww_fast) ? PLAT_WW_FAST : 0);
     uint64_t ph = perf_ph_begin();   // DKB_TRACE=perf: a part of the replay (perf.c ph_frame)
-    uint64_t n = plat_mem_written(addr, size, pages, max, reset);
+    uint64_t n = plat_mem_written(addr, size, pages, max, how);
     perf_ph_end(PERF_PH_WW, ph);
     return n;
 }

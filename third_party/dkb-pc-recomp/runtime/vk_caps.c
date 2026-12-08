@@ -48,9 +48,11 @@ void vk_caps_driver(VkPhysicalDevice p) {
     vk_caps.amd_sc = drv.driverID == VK_DRIVER_ID_AMD_PROPRIETARY && strstr(drv.driverInfo, "shader compiler");
     vk_caps.moltenvk = drv.driverID == VK_DRIVER_ID_MOLTENVK;
     vk_caps.radv = drv.driverID == VK_DRIVER_ID_MESA_RADV;
-    // A discrete AMD GPU on AMD's proprietary driver: the AMD setups the replay threads were measured on (vk_exec.c
-    // par_threads). The two that lost the device with them were integrated.
-    vk_caps.amd_slices = vk_caps.amd && drv.driverID == VK_DRIVER_ID_AMD_PROPRIETARY &&
+    vk_caps.nvidia_prop = drv.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+    // A discrete AMD GPU on AMD's proprietary driver or on RADV: the AMD setups the replay threads were measured on
+    // (vk_exec.c par_threads). The two that lost the device with them were integrated.
+    vk_caps.amd_slices = vk_caps.amd &&
+                         (drv.driverID == VK_DRIVER_ID_AMD_PROPRIETARY || drv.driverID == VK_DRIVER_ID_MESA_RADV) &&
                          p2.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
 }
 
@@ -124,6 +126,7 @@ void vk_caps_init(VkCtx *c) {
     uint32_t geometry_told = vk_caps.sg_pin_stages & VK_SHADER_STAGE_GEOMETRY_BIT ? want : sg.subgroupSize;
     gfx_shader_set_geometry_host(geometry_told);
     gfx_spirv_set_lq_fold_platform(c->props.vendorID == 0x10de);   // the light-quad fold is for NVIDIA (gfx_spirv.c)
+    gfx_spirv_set_precise_fma_platform(vk_caps.moltenvk);   // precise multiplies and adds as fma (gfx_spirv.c)
     if (gather) rt_log("vk caps: gather coordinates biased for %u sub-texel bits (DKB_GATHER_BIAS)", gather);
 
     char dv[32];

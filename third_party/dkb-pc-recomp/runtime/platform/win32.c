@@ -315,7 +315,9 @@ uint64_t plat_now_ns(void) {
 }
 
 // A high-resolution waitable timer per sleeping thread (Windows 10 1803+; one handle per thread, kept until exit)
-// wakes within about 0.1-0.5 ms; the last PLAT_SPIN_NS are spent yielding so the deadline is met closely.
+// wakes within about 0.1-0.5 ms; the last PLAT_SPIN_NS are spent spinning so the deadline is met closely. Not yielding:
+// with every logical processor busy, SwitchToThread hands the core to a ready thread for the rest of its quantum, and a
+// pacing wait measured on 4 logical processors came back 16 to 23 ms late.
 // Without that timer kind, Sleep(1) granularity applies.
 #define PLAT_SPIN_NS 300000u
 
@@ -337,7 +339,7 @@ void plat_wait_ns(uint64_t ns) {
 void plat_sleep_ns(uint64_t ns) {
     uint64_t end = plat_now_ns() + ns;
     if (ns > PLAT_SPIN_NS) plat_wait_ns(ns - PLAT_SPIN_NS);
-    while (plat_now_ns() < end) SwitchToThread();
+    while (plat_now_ns() < end) plat_pause();
 }
 
 void plat_sleep_ms(uint32_t ms) { Sleep(ms); }
@@ -716,14 +718,14 @@ int plat_mem_access_hook(int (*fn)(uint64_t addr)) { (void)fn; return 0; }
 
 // Adapted from LAS Recomp runtime/platform/windows.c:40-63 @ da35b83 (MIT, Copyright (c) 2026 Peiikai): GetWriteWatch
 // with the reset flag.
-uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int reset) {
+uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int how) {
     if (!max || !n) return 0;
     ULONG_PTR got = (ULONG_PTR)max;
     DWORD gran;
     _Static_assert(sizeof(PVOID) == sizeof(uint64_t), "page addresses are written straight into a uint64_t array");
     int op = plat_op_begin(PLAT_OP_WRITE_WATCH, addr, n);
-    UINT r = GetWriteWatch(reset ? WRITE_WATCH_FLAG_RESET : 0, (void *)(uintptr_t)addr, (SIZE_T)n, (PVOID *)pages, &got,
-                           &gran);
+    UINT r = GetWriteWatch((how & PLAT_WW_RESET) ? WRITE_WATCH_FLAG_RESET : 0, (void *)(uintptr_t)addr, (SIZE_T)n,
+                           (PVOID *)pages, &got, &gran);
     plat_op_end(op, 0);
     return r ? UINT64_MAX : got;
 }
@@ -1621,6 +1623,20 @@ size_t plat_getenv(const char *name, char *out, size_t cap) {
     if (!n || n >= WPATH) return 0;
     int m = WideCharToMultiByte(CP_UTF8, 0, v, -1, out, (int)cap, NULL, NULL);
     return m ? (size_t)m - 1 : 0;
+}
+
+void plat_firmware_ids(char sys_vendor[64], char product[64], char board_vendor[64], char board[64]) {
+    char *out[4] = {sys_vendor, product, board_vendor, board};
+    static const wchar_t *const value[4] = {L"SystemManufacturer", L"SystemProductName", L"BaseBoardManufacturer",
+                                            L"BaseBoardProduct"};
+    for (int i = 0; i < 4; i++) {
+        wchar_t w[64];
+        DWORD n = sizeof w;
+        out[i][0] = 0;
+        if (RegGetValueW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\BIOS", value[i], RRF_RT_REG_SZ, NULL, w, &n) ||
+            !WideCharToMultiByte(CP_UTF8, 0, w, -1, out[i], 64, NULL, NULL))
+            out[i][0] = 0;
+    }
 }
 
 uint32_t plat_thread_id(void) { return GetCurrentThreadId(); }

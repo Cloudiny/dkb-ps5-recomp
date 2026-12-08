@@ -30,6 +30,9 @@ extern unsigned rt_trace;                       // from DKB_TRACE=svc,host,ipc,f
 // PERF_TEX: texture uploads on the render thread (deswizzle, decode, staging), PERF_ASTC included
 enum { PERF_PACE, PERF_FENCE, PERF_DRAIN, PERF_PIPE, PERF_XLATE, PERF_TEX, PERF_ASTC, PERF_N };
 void prof_start(void);
+// DKB_FNPROF function-entry counts (main.c): a window ends and one named label starts; the last dump at exit.
+void fnprof_mark(const char *label);
+void fnprof_write(void);
 void prof_write(void);                          // idempotent; boot.c calls it before _exit
 uint64_t perf_begin(void);                      // start time of a wait; pair with perf_end
 void perf_end(int kind, uint64_t t0);           // counts render-thread time only
@@ -70,6 +73,11 @@ enum { PERF_CNT_PIPE_ASYNC, PERF_CNT_PIPE_SKIP, PERF_CNT_TEX_UP, PERF_CNT_TEX_RE
        PERF_CNT_PIPE_WAIT, PERF_CNT_ONESHOT_WAIT, PERF_CNT_PIPE_BUILT, PERF_CNT_TEX_NEW, PERF_CNT_TEX_ALIAS,
        PERF_CNT_WB, PERF_CNT_WB_SKIP, PERF_CNT_N };
 void perf_count(int kind);
+// The Debug tab's totals (ui/menu.cpp): draws recorded by the replay and graphics pipelines built, running since the
+// overlay's counting started (the tab turns it on); pipeline jobs queued or running; stalls the watchdog reported.
+void perf_debug_totals(uint64_t *draws, int64_t *pipes_built);
+uint32_t vk_pipeline_inflight(void);   // vk_pipeline.c
+uint32_t kern_stall_count(void);       // kernel.c
 // DKB_TRACE=perf: a contended acquire of one of the replay's shared locks waited ns (callers time only after a failed
 // try). The perf line counts the waits over 100 us per lock and the longest: slices of parallel passes stalled for
 // milliseconds now and then, and a lock held by another thread is one cause.
@@ -197,6 +205,8 @@ int mem_freeze(uint64_t a);                                // makes the 2 MiB re
                                                            // mem_thaw thaws it; 1 frozen (or already), 0 refused
 int mem_frozen(uint64_t a);                                // the 2 MiB region of a is frozen: no page in it changed
                                                            // since its freeze
+uint32_t mem_thaws(uint64_t a);                            // how many times the 2 MiB region of a was thawed (any
+                                                           // cause): a freeze-pass backoff reads it (vk_memory.c)
 // Thaws the regions over [a, a+n) for good: mem_freeze refuses them.
 void mem_freeze_exclude(uint64_t a, uint64_t n);
 // Called by mem_thaw, before its lock, for a range with such regions.
@@ -281,10 +291,16 @@ uint8_t *ldr_read_verified(const char *dir, const char *file, size_t *len);   //
 typedef struct { const char *file, *sha256; } RtFileHash;
 extern const RtFileHash rt_exefs_sha256[];                 // tools/data/expected-<version>.json "exefs_sha256"
 extern const int rt_exefs_sha256_count;
+// Code patches of mods (installer/exefs_patch.py, docs/mods.md): bytes written into a module's guest image right after
+// it is loaded. Setup records them in gen/exefs_patches.json; the table is empty (count 0) without patches.
+typedef struct { const char *module; uint32_t offset, size; const uint8_t *data; } RtModPatch;
+extern const RtModPatch rt_mod_patches[];
+extern const int rt_mod_patch_count;
 extern const char rt_default_exefs[], rt_default_romfs[], rt_default_profile[];
 extern const int rt_game_version;                          // the game build: 111 (1.1.1), 121 (1.2.1) or 143 (1.4.3)
 extern const char rt_game_target[];                        // build target, including dkb100 and dkb458752
 extern const char rt_game_display[];                       // the same version as a release name: 1.4.3, 1.0.0+458752
+const char *rt_stale_tools(void);                          // main.c: the setup tools' version when it differs from rt_port_version's release, else NULL
 extern const char rt_port_version[];                       // VERSION at the build's root: 0.1.0, 0.1.0+973c626 in a release
 #define RT_V111 (rt_game_version == 111)                    // 1.1.1: its own boot constants and data slots
 #define RT_V143 (rt_game_version >= 143)
@@ -335,6 +351,7 @@ uint32_t kern_event_readable(uint32_t writable);
 void kern_event_signal(uint32_t writable);
 void kern_bind_system_event(Cpu *c, uint64_t ev, int autoclear);   // guest thread only
 void kern_signal_system_event(uint64_t ev);                // any thread
+void kern_forget_system_event(uint64_t ev);                // any thread: ev was destroyed, a later bind makes it anew
 int kern_svc(Cpu *c, uint32_t imm);                        // thread/sync SVCs; 1 if handled
 uint64_t kern_now_ns(void);
 extern uint64_t rt_guest_start_ns;   // kern_now_ns when the guest started (boot.c), 0 before
@@ -374,6 +391,7 @@ void dkb_native_aa_live(void);                             // re-read the Upscal
 // 3.0); 0 for auto or a word that is none of them.
 float dkb_dlss_mode_ratio(const char *mode);
 int dkb_ui_overlay(void);                                  // wider than 16:9, or taller with Vert+
+int dkb_wide_fov(int pct);                                 // DKB_FOV through the Vert+ sites; 0 without them
 int dkb_wide_output(unsigned out[2]);                      // active mode; optional output gets its size or the stock size
 void dkb_wide_upscale_output(unsigned out[2]);             // Bananza: the size the game's upscaler writes
 int res_sizes(unsigned out[2], unsigned scene[2]);         // the output and scene sizes in effect (the game's own
@@ -398,6 +416,8 @@ void rt_patch_switch(int set, int on);                     // at run time (live 
 void *rt_patch_page(void);                                 // the page the patched code reads (NULL without the table)
 void rt_guard_stats(uint64_t *checks, uint64_t *misses);   // pointer guards run and page-cache misses since the last call
 void dkb_camera_init(void);                                // camera patch callbacks, before hostfn_seal
+void dkb_map_init(void);                                   // map screen enter and exit callbacks, before hostfn_seal
+void dkb_map_file_opened(const char *path);                // a stage file open ends the map bindings (input.c)
 void frame_step_init(void);                                // after rt_patches_init: the real-time step's first value
 int frame_step_realtime(void);                             // the real-time step is on: presents ignore the interval
 uint64_t frame_step_cap_ns(void);                          // with the real-time step: the shortest frame in ns
@@ -410,20 +430,22 @@ uint64_t frame_step_ticks(void);                           // game time since th
 // without DKB_AB. rt_knob(name, def) reads the switch
 // DKB_<name> once per call (def when unset): 0 off, 2 for "ab" (on in the B blocks only), 1 for anything else;
 // callers keep it and test it with RT_KNOB_ON. The perf line counts the B frames of its window (tools/ab_summary.py
-// compares the windows that are wholly A or wholly B).
+// compares the windows that are wholly A or wholly B). With DKB_AB set, the fps lines (frame_rate.c speed_report, every
+// 120 presents) are printed without DKB_TRACE=perf too, with their window's B frames and world clock, so an A/B can
+// run without the perf trace's own costs (its CPU-time reads around each write-watch query, for one).
 int rt_ab(void);
 int rt_knob(const char *name, const char *def);
 #define RT_KNOB_ON(mode) ((mode) == 2 ? rt_ab() : (mode))
-void frame_step_present(uint64_t display_ns, int interval); // nvnQueuePresentTexture: the frame's display time and
-                                                           // present interval (60 Hz ticks)
+void frame_step_present(uint64_t display_ns, uint64_t phase_ns, int interval); // display time, pacer phase, 60 Hz ticks
 // ---- boot (boot.c, main.c)
 typedef struct { const char *exefs, *romfs, *profile; int boot; double seconds; const char *shot, *gpu; } RtConfig;
                                                            // romfs: directory with romfs.bin and index.json;
                                                            // frames: --frames N (0 = no limit); shot: --shot
                                                            // PATH; gpu: DKB_GPU
 const RtConfig *rt_config(void);
-// 8-bit RGBA PNG with stored deflate blocks (boot.c); stops with rt_fatal when the file cannot be written.
+// 8-bit RGBA PNG with stored deflate blocks (boot.c); logs and skips the picture when the file cannot be written.
 void rt_write_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h);
+void rt_shots_drain(void);   // waits (at most 2 s) for the DKB_SHOTS writer threads (boot.c series_shot)
 void rt_boot_event(const char *what, Cpu *c, const char *detail);   // checkpoint log; "nvn" ends --boot
 void rt_boot(void);                                        // boot.c
 // Modes of dkb.exe. main.c has run mem_init and parsed the paths; each mode calls ldr_load itself if it needs the
@@ -452,3 +474,4 @@ int probe_splash(void);                                    // vk_splash.c: the s
 int vk_pipeline_prepare_shaders(void);                     // vk_pipeline.c: --prepare-shaders (tools/prepare_shaders.py)
 int vk_pipeline_translate_shaders(void);                  // vk_pipeline.c: --translate-shaders (installer/bananza.py)
 int vk_pipeline_warm_shaders(void);                       // vk_pipeline.c: --warm-shaders (tools/build_game.py)
+int vk_pipeline_warm_shaders_if_needed(void);             // vk_pipeline.c: --warm-shaders-if-needed (launcher)

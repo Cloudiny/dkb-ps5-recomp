@@ -436,8 +436,11 @@ const char *plat_console_hide(void) { return NULL; }
 
 void plat_sleep_ns(uint64_t ns) {
     uint64_t end = plat_now_ns() + ns;
-    while (plat_now_ns() + PLAT_SPIN_NS < end) {
-        uint64_t left = end - PLAT_SPIN_NS - plat_now_ns();
+    // One clock reading per pass, used both for the test and for the time left. With two readings, a thread
+    // preempted between them past end - PLAT_SPIN_NS computed an unsigned difference that wrapped to about 2^64 ns
+    // and stayed in nanosleep until a signal came: the game froze with no frame (tests/plat_sleep.c).
+    for (uint64_t now; (now = plat_now_ns()) + PLAT_SPIN_NS < end;) {
+        uint64_t left = end - PLAT_SPIN_NS - now;
         struct timespec ts = {(time_t)(left / 1000000000u), (long)(left % 1000000000u)};
         nanosleep(&ts, NULL);
     }
@@ -826,8 +829,8 @@ int plat_mem_reserve(uint64_t addr, uint64_t n, int watch) {
     if (vm_init() && addr + n <= PS_LIMIT) {
         if (watch && !ww_warned) {
             ww_warned = 1;
-            fprintf(stderr, "platform: macOS has no write watch (no userfaultfd): written memory is not tracked, "
-                            "texture uploads run in full\n");
+            fprintf(stderr, "platform: macOS has no write watch (no userfaultfd): written memory is not tracked, so "
+                            "textures are checked by a content hash (vk_texture.c, DKB_TEX_HASH)\n");
         }
         mach_vm_address_t a = addr;
         kern_return_t kr = mach_vm_allocate(mach_task_self(), &a, n, VM_FLAGS_FIXED);
@@ -995,8 +998,8 @@ int plat_mem_access_hook(int (*fn)(uint64_t addr)) { (void)fn; return 0; }
 
 // No userfaultfd, no PAGEMAP_SCAN: the pages the CPU wrote since the last reset cannot be read back. The caller
 // (vk_memory.c) uploads the whole range again when it sees this.
-uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int reset) {
-    (void)addr, (void)n, (void)pages, (void)max, (void)reset;
+uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int how) {
+    (void)addr, (void)n, (void)pages, (void)max, (void)how;
     return UINT64_MAX;
 }
 
@@ -1266,6 +1269,10 @@ int plat_exe_path(char *out, size_t cap) {
     char real[PATH_MAX];
     const char *p = realpath(tmp, real) ? real : tmp;
     return snprintf(out, cap, "%s", p) < (int)cap;
+}
+
+void plat_firmware_ids(char sys_vendor[64], char product[64], char board_vendor[64], char board[64]) {
+    sys_vendor[0] = product[0] = board_vendor[0] = board[0] = 0;
 }
 
 size_t plat_getenv(const char *name, char *out, size_t cap) {

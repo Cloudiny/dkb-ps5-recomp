@@ -34,6 +34,7 @@
 #include "host.h"
 #include "input.h"
 #include "input_map.h"
+#include "mods.h"
 #include "mods_scan.h"
 #include "romfs_config.h"
 #include "romfs_path.h"
@@ -246,21 +247,29 @@ static void overlay_push(uint64_t i, uint64_t size, const char *file, const char
 // A folder of loose files (no manifest.tsv): see the comment at the top of the file.
 typedef struct { size_t replace, add; } LooseScan;
 
+// The index row of RomFS path name, UINT64_MAX when the RomFS lacks it. Windows lists the case on disk: a RomFS path that
+// differs only in case is that file (logged with log).
+static uint64_t find_known(const char *name, int log) {
+    uint64_t i = lower(name);
+    if (i < file_count && !strcmp(entry_name(entry(i)), name)) return i;
+    for (uint64_t k = 0; k < file_count; k++)
+        if (!strcasecmp(entry_name(entry(k)), name)) {
+            if (log) rt_log("RomFS mods: %s matches %s in another case; using the RomFS's", name, entry_name(entry(k)));
+            return k;
+        }
+    return UINT64_MAX;
+}
+
 static int loose_file(const char *name, const char *file, uint64_t size, void *ctx) {
     LooseScan *s = ctx;
+    (void)size;   // the open below reads the size
     if (!romfs_path_valid_relative(name)) {
         rt_log("RomFS mods: skipped %s (not a valid RomFS path)", file);
         return 1;
     }
-    uint64_t i = lower(name);
-    int known = i < file_count && !strcmp(entry_name(entry(i)), name);
-    if (!known) {   // Windows lists the case on disk: a RomFS path that differs only in case is that file
-        for (uint64_t k = 0; k < file_count && !known; k++)
-            if (!strcasecmp(entry_name(entry(k)), name)) {
-                rt_log("RomFS mods: %s matches %s in another case; using the RomFS's", name, entry_name(entry(k)));
-                i = k, name = entry_name(entry(k)), known = 1;
-            }
-    }
+    uint64_t i = find_known(name, 1);
+    int known = i != UINT64_MAX;
+    if (known) name = entry_name(entry(i));
     PlatFile *f = open_read(file);
     if (!f) {
         rt_log("RomFS mods: skipped %s (cannot open it)", file);
@@ -268,17 +277,72 @@ static int loose_file(const char *name, const char *file, uint64_t size, void *c
     }
     Identity id = identity_of(f);
     plat_file_close(f);
-    overlay_push(known ? i : ADDED, id.size, file, name, id, 1);
+    overlay_push(known ? i : ADDED, id.size, file, name, id, 1);   // name: the RomFS's own spelling when known
     if (known) s->replace++;
     else s->add++;
-    if (s->replace + s->add <= 16) rt_log("RomFS mods: %s (%llu bytes) %s", name, (unsigned long long)size,
+    if (s->replace + s->add <= 16) rt_log("RomFS mods: %s (%llu bytes) %s", name, (unsigned long long)id.size,
                                           known ? "replaces the original" : "is added");
+    return 1;
+}
+
+// The mods root (DKB_ROMFS_MODS, else "mods" beside the executable); NULL when switched off ("0") or unknown.
+static const char *mods_root;
+
+static const char *mods_dir(void) {
+    static char def[PLAT_PATH_MAX + 8];
+    const char *dir = cfg_get("DKB_ROMFS_MODS"), *cut;
+    if (!dir || !*dir) {   // unset: the mods folder next to the executable
+        int len = plat_exe_path(def, PLAT_PATH_MAX);
+        if (len <= 0 || len >= PLAT_PATH_MAX || !(cut = plat_last_sep(def))) return NULL;
+        strcpy((char *)cut, "/mods");
+        // Created when missing (a failure is harmless: no mods), so the folder RecompLauncher's Open Mods Folder
+        // button opens (tools/release/recomplauncher.json folders.mods) exists after the first start.
+        plat_fs_mkdir(def);
+        dir = def;
+    }
+    return strcmp(dir, "0") ? dir : NULL;
+}
+
+static int hook_romfs_dir(const char *name, void *ctx) {
+    (void)ctx;
+    char p[300];
+    snprintf(p, sizeof p, "%s/", name);
+    uint64_t i = lower(p);
+    return i < file_count && !strncmp(entry_name(entry(i)), p, strlen(p));
+}
+
+static int hook_known(const char *rel, void *ctx) {
+    (void)ctx;
+    return find_known(rel, 0) != UINT64_MAX;
+}
+
+int romfs_mods_scan(ModList *out, int log) {
+    static const ModsHooks hooks = {hook_romfs_dir, hook_known, NULL};
+    const char *dir = mods_dir();
+    memset(out, 0, sizeof *out);
+    if (!dir || !index_bytes) return 0;
+    return mods_scan(dir, cfg_get("DKB_MODS_ORDER"), cfg_get("DKB_MODS_DISABLED"), &hooks, log, out);
+}
+
+int romfs_mods_dir(char *out, size_t cap) {
+    const char *dir = mods_dir();
+    return dir && snprintf(out, cap, "%s", dir) < (int)cap;
+}
+
+// The mods root is managed (mods.c): folders are mods, in priority order. Any other loose folder is flat.
+static int mods_load_managed(LooseScan *s) {
+    ModList l;
+    if (!romfs_mods_scan(&l, 1)) return 0;
+    for (size_t k = 0; k < l.n; k++)
+        for (size_t i = 0; l.mod[k].enabled && i < l.mod[k].nfile; i++)
+            if (l.mod[k].file[i].winner) loose_file(l.mod[k].file[i].rel, l.mod[k].file[i].full, l.mod[k].file[i].size, s);
+    mods_free(&l);
     return 1;
 }
 
 static void overlay_load_loose(const char *dir) {
     LooseScan s = {0, 0};
-    if (!mods_walk(dir, loose_file, &s)) {
+    if (!(mods_root && !strcmp(dir, mods_root) ? mods_load_managed(&s) : mods_walk(dir, loose_file, &s))) {
         rt_log("RomFS mods: none (%s)", dir);
         return;
     }
@@ -307,9 +371,11 @@ static int overlay_load(const char *dir, int optional) {
         if (line[0] == '#' || line[0] == '\n' || line[0] == '\r') continue;
         char name[4096], sha[65], orig[65], hex[65];
         unsigned long long size = 0;
-        need(sscanf(line, "%4095[^\t]\t%llu\t%64[0-9a-f]\t%64[0-9a-f-]", name, &size, sha, orig) == 4 &&
-             strlen(sha) == 64 && (strlen(orig) == 64 || !strcmp(orig, "-")), "overlay manifest line");
-        need(romfs_path_valid_relative(name), "overlay path");
+        if (sscanf(line, "%4095[^\t]\t%llu\t%64[0-9a-f]\t%64[0-9a-f-]", name, &size, sha, orig) != 4 ||
+            strlen(sha) != 64 || (strlen(orig) != 64 && strcmp(orig, "-")))
+            BAD("RomFS overlay: malformed line in %s/manifest.tsv", dir);
+        if (!romfs_path_valid_relative(name))
+            BAD("RomFS overlay: invalid path in %s/manifest.tsv: %s", dir, name);
         uint64_t i = lower(name);
         int known = i < file_count && !strcmp(entry_name(entry(i)), name), add = !strcmp(orig, "-");
         if (!known && !add)
@@ -350,6 +416,7 @@ static int overlay_load(const char *dir, int optional) {
         if (noverlay - first <= 16)
             rt_log("RomFS overlay: %s (%llu bytes) %s", name, size, add ? "is added" : "replaces the original");
     }
+    if (ferror(m)) BAD("RomFS overlay: error reading %s/manifest.tsv", dir);
     fclose(m);
     if (noverlay - first > 16) rt_log("RomFS overlay: %zu files from %s (%zu not listed)", noverlay - first, dir,
                                       noverlay - first - 16);
@@ -413,11 +480,11 @@ static void heapdef_overlay(void) {
     Overlay *base = NULL;
     for (size_t k = 0; k < noverlay; k++)
         if (overlays[k].index == i) base = &overlays[k];
-    PlatFile *f = base ? open_read(base->path) : image;
-    uint64_t off = base ? 0 : entry(i).offset, n = base ? base->size : entry(i).size;
+    PlatFile *f = base ? open_read(base->path) : image ? image : open_loose(i);
+    uint64_t off = base || !image ? 0 : entry(i).offset, n = base ? base->size : entry(i).size;
     void *in = n && n < (16u << 20) && f ? malloc((size_t)n) : NULL;
     int ok = in && read_at(f, in, (uint32_t)n, off) == (int64_t)n;
-    if (base && f) plat_file_close(f);
+    if (f && f != image) plat_file_close(f);
     void *out = NULL;
     size_t out_n = 0;
     ok = ok && res_heapdef_build(in, (size_t)n, &out, &out_n);
@@ -476,6 +543,10 @@ int romfs_xbox_prompts_active(void) { return xbox_prompts_active; }
 // Font archives, the prompts are skipped and the mod's file stays (ps_prompts_init).
 static int ps_prompts_active;
 int romfs_ps_prompts_active(void) { return ps_prompts_active; }
+static int prompt_layout = -1;
+int romfs_prompt_layout(void) { return prompt_layout; }
+static const char *prompt_style;
+const char *romfs_prompt_style(void) { return prompt_style; }
 
 // Loads a Font-archive overlay (the PlayStation or Switch-letter prompts) next to the other overlays: 1 loaded, 0 failed
 // its check, -1 a mod or patch already replaces one of its archives (logged; the mod wins and nothing of the overlay stays).
@@ -537,6 +608,34 @@ static void ps_prompts_init(void) {
                spec, dir + strlen(index_dir) + 1);
 }
 
+// The keyboard prompts (romfs-patches-keyboard) against the bindings now: 0 made for them, 1 the folder is missing, 2 made
+// for other bind_ lines (the first line of its manifest.tsv ends in binds=<hex>, tools/dkb_ps_prompts.py bind_hash). The
+// manifest is read once; the bindings are hashed on each call (the menu's remapping rows change them live).
+int romfs_keyboard_prompts_state(void) {
+    static int read, found;
+    static uint64_t made_for;
+    if (!read) {
+        read = 1;
+        char path[2200];
+        uint64_t size = 0;
+        if (snprintf(path, sizeof path, "%s/romfs-patches-keyboard/manifest.tsv", index_dir) < (int)sizeof path) {
+            char *data = (char *)plat_file_read(path, &size);
+            if (data) {
+                found = 1;
+                char head[512];
+                size_t len = 0;
+                while (len < size && len < sizeof head - 1 && data[len] != '\n') head[len] = data[len], len++;
+                head[len] = 0;
+                const char *tag = strstr(head, "binds=");
+                if (tag) made_for = strtoull(tag + 6, NULL, 16);
+                else found = 2;   // made before the hash was recorded
+                free(data);
+            }
+        }
+    }
+    return !found ? 1 : found == 2 || made_for != input_bind_hash_cfg() ? 2 : 0;
+}
+
 // Bananza's Switch letters on a pad whose face buttons do not sit where the game's letters say: an X/Y or A/B swap in the
 // bind_ lines, or pad_layout = xbox_prompts. Glyph A, B, X, Y of the button font must show the label printed on the
 // button that now does that Switch button, so tools/dkb_ps_prompts.py --keys made romfs-patches-keys-<letters> (ABYX,
@@ -553,12 +652,48 @@ static void keys_prompts_init(void) {
     if (ps_prompts_active) return;
     char spec[5], keys[5], dir[2100], manifest[2200];
     input_map_face_spec_cfg(input_pad_layout_pick(layout, 0), spec);
-    input_map_face_keys(spec, !strcasecmp(layout, "nintendo"), keys);
-    if (!strcmp(keys, "ABXY")) {   // the labels already match the Switch letters: nothing to load
+    const char *style = cfg_value("DKB_PAD_PROMPTS");
+    if (!strcasecmp(style, "keyboard")) {   // the key each button has, from tools/dkb_ps_prompts.py --keyboard
+        if (snprintf(dir, sizeof dir, "%s/romfs-patches-keyboard", index_dir) < (int)sizeof dir &&
+            snprintf(manifest, sizeof manifest, "%s/manifest.tsv", dir) < (int)sizeof manifest &&
+            plat_file_exists(manifest)) {
+            int loaded = font_overlay_load(dir);
+            if (loaded >= 0)
+                rt_log("RomFS overlay: %s", loaded ? "keyboard prompts (the keys bound when it was made)" : "keyboard prompts failed their check; Switch prompts stay");
+            return;
+        }
+        rt_log("RomFS overlay: pad_prompts = keyboard, but %s/romfs-patches-keyboard has no manifest.tsv (tools/dkb_ps_prompts.py "
+               "--keyboard); Switch prompts stay", index_dir);
+        return;
+    }
+    // Explicit letter styles choose the lettering independently of the layout. Automatic and older settings retain
+    // their original letter selection, including the combined xbox_prompts layout.
+    int nintendo_letters = !strcasecmp(style, "nintendo") ||
+                           (strcasecmp(style, "xbox") && !strcasecmp(layout, "nintendo"));
+    input_map_face_keys(spec, nintendo_letters, keys);
+    int original_letters = !strcmp(keys, "ABXY");
+    int swapped_letters = !strcmp(keys, "ABYX") || !strcmp(keys, "BAXY") || !strcmp(keys, "BAYX");
+    if (!strcasecmp(style, "xbox")) {
+        const char *xbox_keys = swapped_letters ? keys : "ABXY";
+        if (snprintf(dir, sizeof dir, "%s/romfs-patches-xbox-keys-%s", index_dir, xbox_keys) < (int)sizeof dir &&
+            snprintf(manifest, sizeof manifest, "%s/manifest.tsv", dir) < (int)sizeof manifest &&
+            plat_file_exists(manifest)) {
+            int loaded = font_overlay_load(dir);
+            if (loaded < 0) return;
+            if (loaded > 0) {
+                rt_log("RomFS overlay: Xbox button prompts (LB/RB/LT/RT; face letters %s)", xbox_keys);
+                if (!original_letters && !swapped_letters)
+                    rt_log("RomFS overlay: no face-letter overlay for bindings %s; using the original face letters", keys);
+                return;
+            }
+        }
+        rt_log("RomFS overlay: full Xbox prompts unavailable; keeping the face-letter prompts (run the setup again)");
+    }
+    if (original_letters) {   // the labels already match the Switch letters: nothing to load
         if (want_xbox) xbox_prompts_ready = xbox_prompts_active = 1;
         return;
     }
-    if (strcmp(keys, "ABYX") && strcmp(keys, "BAXY") && strcmp(keys, "BAYX")) {
+    if (!swapped_letters) {
         rt_log("RomFS overlay: pad_layout = %s and the bind_ lines put the letters %s on the glyphs A, B, X, Y; no prompt "
                "folder covers that, so the prompts name the Switch letters", layout, keys);
         return;
@@ -637,19 +772,13 @@ static void overlay_init(void) {
         def[strlen(def) - strlen("/manifest.tsv")] = 0;
         patches = def;
     }
-    const char *mods = cfg_get("DKB_ROMFS_MODS");
-    char mods_def[PLAT_PATH_MAX + 8], *cut;
-    if (!mods || !*mods) {   // unset: the mods folder next to the executable
-        int len = plat_exe_path(mods_def, PLAT_PATH_MAX);
-        if (len > 0 && len < PLAT_PATH_MAX && (cut = plat_last_sep(mods_def))) {
-            strcpy(cut, "/mods");
-            mods = mods_def;
-        }
-    }
+    const char *mods = mods_root = mods_dir();
     const char *dirs[2] = {patches, mods};
     for (int i = 0; i < 2; i++)
         if (dirs[i] && *dirs[i] && strcmp(dirs[i], "0")) overlay_load(dirs[i], 0);
     if (!rt_game_version) {
+        prompt_layout = input_pad_layout_pick(cfg_value("DKB_PAD_LAYOUT"), 0);
+        prompt_style = cfg_value("DKB_PAD_PROMPTS");
         ps_prompts_init();
         keys_prompts_init();
     }

@@ -67,6 +67,7 @@ static bool g_held;                      // the last row's left / right has been
 static float g_bottom;                   // opt_reserve_bottom: kept free under the panes
 static bool g_disable_next;              // opt_disable_next: the next row is greyed out with g_disable_note
 static UiTextId g_disable_note;
+static const char *g_raw_title, *g_raw_body;   // opt_text_row: the next row's title and description as given
 
 // Help belongs to the current page. Copy status text because callers can reuse their formatting buffers.
 struct Desc {
@@ -81,15 +82,15 @@ static ImGuiID g_last_help;
 // disabled: the note of a row opt_disable_next greyed out, else NULL.
 static void offer_help(ImGuiID row, bool hovered, bool focused, const char *title, UiTextId desc,
                        const char *key, const CfgMeta *m, const char *disabled,
-                       bool is_default = false, const char *status = nullptr) {
+                       bool is_default = false, const char *status = nullptr, bool show_restart = true) {
     bool previous = row == g_last_help;
     if (!hovered && !focused && !previous && g_first.row) return;
     Desc d = {};
     d.row = row;
     d.title = title;
-    d.body = menu_text(desc);
+    d.body = g_raw_body ? g_raw_body : menu_text(desc);
     bool from_env = cfg_from_env(key) != 0;
-    d.restart = !disabled && !from_env && m && !m->live;
+    d.restart = show_restart && !disabled && !from_env && m && !m->live;
     d.is_default = is_default && !disabled && !from_env;
     if (disabled)
         snprintf(d.requirement, sizeof d.requirement, "%s", disabled);
@@ -195,6 +196,9 @@ struct RowView {
     int pill = 0;        // dk theme: the value sits in a green (1) or red (2) pill, a toggle's on / off
     float frac = -1;     // dk theme: a slider's position 0..1 drawn as a track with a grab; -1 none
     const char *status = nullptr;   // optional longer description-panel status; note remains concise on the row
+    bool show_restart = true;
+    bool button = false; // the value is the caption of a push button drawn where a choice row has its field
+    bool click_ok = false;   // a stepper whose mouse click outside the two arrows is still a step 2
 };
 
 struct ChoiceList {
@@ -271,8 +275,9 @@ static int row(const char *key, UiTextId label, UiTextId desc, const RowView &v,
             ImGui::SetKeyOwner(k, ImGui::GetItemID());
         }
     }
-    const char *title = menu_text(label);
-    offer_help(ImGui::GetItemID(), hov, foc, title, desc, key, m, disabled, v.is_default, v.status ? v.status : v.note);
+    const char *title = g_raw_title ? g_raw_title : menu_text(label);
+    offer_help(ImGui::GetItemID(), hov, foc, title, desc, key, m, disabled, v.is_default, v.status ? v.status : v.note,
+               v.show_restart);
 
     ImDrawList *dl = ImGui::GetWindowDrawList();
     ImFont *font = ImGui::GetFont();
@@ -291,7 +296,7 @@ static int row(const char *key, UiTextId label, UiTextId desc, const RowView &v,
     if (off) {
         note = disabled ? disabled : menu_text(UI_MENU_SET_BY_ENV);
         note_color = P->off_note;
-    } else if (m && !m->live) {
+    } else if (v.show_restart && m && !m->live) {
         note = menu_text(UI_MENU_AFTER_RESTART);
         note_color = P->set_note;
     }
@@ -330,7 +335,7 @@ static int row(const char *key, UiTextId label, UiTextId desc, const RowView &v,
             float xs[] = {value_left, right - button_w};
             float mx = ImGui::GetIO().MousePos.x;
             bool mouse_click = step == 2 && ImGui::IsMouseReleased(ImGuiMouseButton_Left);
-            if (mouse_click) step = 0;
+            if (mouse_click) step = v.click_ok ? 2 : 0;
             for (int i = 0; i < 2; ++i) {
                 float x = xs[i];
                 bool hot = !off && hov && mx >= x && mx < x + button_w;
@@ -343,6 +348,16 @@ static int row(const char *key, UiTextId label, UiTextId desc, const RowView &v,
             ImVec4 clip(value_left + button_w, y0, right - button_w, y1);
             dl->AddText(font, fs, ImVec2(x, cy - fs * 0.5f), vc, v.value, nullptr, 0, &clip);
         }
+    } else if (v.button) {   // a push button as wide as a choice row's field, so the rows line up
+        float width = floorf(fminf(300 * g_scale, w * 0.47f)), round = 4 * g_scale;
+        float y0 = p.y + (h - field_height) * 0.5f, y1 = y0 + field_height;
+        value_left = right - width;
+        ImU32 bg = ImGui::GetColorU32(off ? ImGuiCol_FrameBg : hov || foc ? ImGuiCol_ButtonHovered : ImGuiCol_Button);
+        dl->AddRectFilled(ImVec2(value_left, y0), ImVec2(right, y1), bg, round);
+        dl->AddRect(ImVec2(value_left, y0), ImVec2(right, y1), off ? P->border_idle_off : P->border_idle, round);
+        ImVec2 size = ImGui::CalcTextSize(v.value);
+        dl->AddText(ImVec2((value_left + right - size.x) * 0.5f, (y0 + y1 - size.y) * 0.5f),
+                    off ? kGrey : ImGui::GetColorU32(ImGuiCol_Text), v.value);
     } else if (v.value[0]) {
         float vx = right - ImGui::CalcTextSize(v.value).x;
         if (P->dk && v.pill) {   // green for on, red for off; the text stays white for contrast
@@ -417,6 +432,22 @@ bool opt_button(const char *id, UiTextId label, UiTextId desc, const char *value
     return row(id, label, desc, v) == 2;   // A or a click; left and right do nothing
 }
 
+int opt_text_row(const char *id, const char *title, const char *note, const char *body, bool on) {
+    RowView v = {menu_text(on ? UI_MENU_ON : UI_MENU_OFF), false, true, note};
+    v.click_ok = true;
+    g_raw_title = title;
+    g_raw_body = body;
+    int step = row(id, UI_MENU_ON, UI_MENU_ON, v);
+    g_raw_title = g_raw_body = nullptr;
+    return step;
+}
+
+bool opt_action(const char *id, UiTextId label, UiTextId desc, UiTextId caption, const char *note) {
+    RowView v = {menu_text(caption), false, false, note};
+    v.button = true;
+    return row(id, label, desc, v) == 2;
+}
+
 void opt_group(UiTextId title) {
     ImGui::Dummy(ImVec2(0, 6 * g_scale));
     ImGui::TextColored(P->accent, "%s", menu_text(title));
@@ -430,7 +461,7 @@ void opt_text(UiTextId text, bool warn) {
 }
 
 bool opt_choice_list(const char *key, UiTextId label, const char *const *values, const char *const *names, int n,
-                     UiTextId desc, int cur, const char *note, const char *status) {
+                     UiTextId desc, int cur, const char *note, const char *status, const char *unlisted, bool show_restart) {
     const CfgMeta *m = cfg_meta(key);
     const char *now = cfg_value(key);
     if (cur < 0)
@@ -440,8 +471,9 @@ bool opt_choice_list(const char *key, UiTextId label, const char *const *values,
     for (int i = 0; m && i < n; i++)
         if (!strcmp(values[i], m->def)) def = i;
     if (cur >= n) cur = -1;
-    RowView v = {cur >= 0 ? names[cur] : now, cur >= 0 && cur == def, false, note};
+    RowView v = {cur >= 0 ? names[cur] : unlisted ? unlisted : now, cur >= 0 && cur == def, false, note};
     v.status = status;
+    v.show_restart = show_restart;
     ChoiceList choices = {names, n, cur};
     int step = row(key, label, desc, v, &choices);
     int nv = choices.picked;

@@ -138,8 +138,13 @@ if DARWIN:
     # @executable_path first lets a release ship its own MoltenVK.
     LINK_FLAGS = ["'-Wl,-rpath,@executable_path'", "'-Wl,-rpath,/opt/homebrew/lib'", "'-L/opt/homebrew/lib'"]
     # CoreFoundation: plat_ui_language and plat_user_locale read the system's preferred languages and locale from it.
-    LINK_LIBS = ['-lvulkan', '-lSDL3', '-lopus', '-lvpx', '-lzstd', '-lc++', '-lm',
-                 '-framework', 'CoreFoundation']
+    # Metal, QuartzCore and Foundation: the Metal back end (runtime/mtl_*.m, DKB_GPU=metal); SPIRV-Cross (Homebrew's
+    # spirv-cross, static) writes its shaders' Metal source.
+    LINK_LIBS = ['-lvulkan', '-lSDL3', '-lopus', '-lvpx', '-lzstd',
+                 '-lspirv-cross-c', '-lspirv-cross-msl', '-lspirv-cross-hlsl', '-lspirv-cross-cpp', '-lspirv-cross-reflect',
+                 '-lspirv-cross-glsl', '-lspirv-cross-util', '-lspirv-cross-core', '-lc++', '-lm',
+                 '-framework', 'CoreFoundation', '-framework', 'Metal', '-framework', 'QuartzCore',
+                 '-framework', 'Foundation']
     VMA_INCLUDE = ROOT / 'toolchain' / 'vma'   # Homebrew ships no vk_mem_alloc.h; the pinned copy is fetched there
 # Without a system vk_mem_alloc.h, the header the Windows release pins (tools/make_release.py, VMA 3.4.0) is fetched once
 # into toolchain/vma: one MIT header (THIRD_PARTY_NOTICES.md), checked against its hash.
@@ -243,6 +248,15 @@ def read_layout(gen):
     return [(m['name'], int(m['base'], 16), int(m['size'], 16)) for m in data]
 
 
+def read_mod_patches(gen):
+    """[(module, image offset, bytes)] from gen/exefs_patches.json, which setup writes when mods carry code patches
+    (installer/exefs_patch.py); none without the file."""
+    path = gen / 'exefs_patches.json'
+    if not path.is_file():
+        return []
+    return [(e['module'], e['offset'], bytes.fromhex(e['hex'])) for e in json.loads(path.read_text(encoding='utf-8'))]
+
+
 def chunk_files(gen, mod):
     """The C files of one module: the chunks listed in <mod>/manifest.json, then <mod>_table.c."""
     d = gen / mod
@@ -299,8 +313,10 @@ RUNTIME = ROOT / 'runtime'   # --runtime: a copy of runtime/ lets a task build w
 def other_os(name):
     """A runtime file for another OS: Win32 ones (*_win.*, platform/win32.c, dkb.rc, RenHDrum's bridge) off Windows, the SDL window's
     (*_sdl.*), platform/linux.c and platform/darwin.c on Windows, platform/darwin.c on Linux. On Darwin
-    platform/darwin.c replaces both win32.c and linux.c."""
-    stem = name.rsplit('.', 1)[0]
+    platform/darwin.c replaces both win32.c and linux.c. Objective-C (*.m, the Metal back end) is Darwin's only."""
+    stem, _, ext = name.rpartition('.')
+    if ext in ('m', 'mm') and not DARWIN:
+        return True
     if WIN:
         return stem.endswith('_sdl') or name in ('linux.c', 'darwin.c')
     if DARWIN:
@@ -309,9 +325,9 @@ def other_os(name):
 
 
 def runtime_sources(skip=()):
-    """Every runtime/*.c, *.cpp, platform/*.c, *.rc, the in-game menu (ui/*.cpp) and Dear ImGui of this OS except the
-    names in skip, so a task adds a file without editing this script."""
-    pats = ('*.c', '*.cpp', 'platform/*.c', '*.rc', 'ui/*.cpp', 'third_party/imgui/*.cpp',
+    """Every runtime/*.c, *.cpp, *.m, platform/*.c, *.rc, the in-game menu (ui/*.cpp) and Dear ImGui of this OS except
+    the names in skip, so a task adds a file without editing this script."""
+    pats = ('*.c', '*.cpp', '*.m', 'platform/*.c', '*.rc', 'ui/*.cpp', 'third_party/imgui/*.cpp',
             'third_party/imgui/backends/*.cpp', 'third_party/renhdrum/*.c')
     found = sorted(p for pat in pats for p in RUNTIME.glob(pat) if p.name not in skip and not other_os(p.name))
     listing = RUNTIME / 'sources.txt'   # written by make_release.py: a release unpacked over an older one leaves
@@ -328,9 +344,9 @@ def runtime_object(out, src):
     return out / 'obj' / 'runtime' / rel.with_suffix('.o')
 
 
-def module_glue(layout, linked, hashes, paths, version, expected=None):
+def module_glue(layout, linked, hashes, paths, version, expected=None, mod_patches=()):
     """C for build/<version>/modules.c: the layout table, the linked modules' function tables (dispatch.h), the
-    expected ExeFS hashes, the game version and its display name, and the default game paths (host.h). expected is the
+    expected ExeFS hashes, the mods' code patches (mod_patches: [(module, image offset, bytes)], docs/mods.md), the game version and its display name, and the default game paths (host.h). expected is the
     validated tools/data/expected-<version>.json, whose display_version names the build."""
     out = [f'// Module glue written by tools/build_game.py; do not edit. {GENERATED_MARKER}',
            '#include "dispatch.h"', '#include "host.h"', '#include "layout.h"', '']
@@ -353,6 +369,11 @@ def module_glue(layout, linked, hashes, paths, version, expected=None):
     out += ['const RtFileHash rt_exefs_sha256[] = {']
     out += [f'    {{{c_string(f)}, {c_string(h)}}},' for f, h in sorted(hashes.items())]
     out += ['};', f'const int rt_exefs_sha256_count = {len(hashes)};', '']
+    for i, (name, offset, data) in enumerate(mod_patches):
+        out.append(f'static const uint8_t rt_mod_patch_{i}[] = {{{",".join(str(b) for b in data)}}};')
+    out += ['const RtModPatch rt_mod_patches[] = {']
+    out += [f'    {{{c_string(name)}, {offset:#x}, {len(data)}, rt_mod_patch_{i}}},' for i, (name, offset, data) in enumerate(mod_patches)]
+    out += ['    {0, 0, 0, 0}   // keeps the array non-empty', '};', f'const int rt_mod_patch_count = {len(mod_patches)};', '']
     for name in ('exefs', 'romfs', 'profile'):
         out.append(f'const char rt_default_{name}[] = {c_string(paths[name].as_posix())};')
     number = int(DISPLAY_VERSIONS[version].replace('.', '')) if version in DISPLAY_VERSIONS else 0   # 1.4.3 -> 143
@@ -466,9 +487,10 @@ def ninja_file(gen, out, mods, pool_depth, skip=(), prebuilt=False, runtime_lib=
         digest = h.hexdigest()[:16]
     for src in sources:
         o = runtime_object(out, src)
-        if digest and src.suffix in ('.c', '.cpp') and src.is_relative_to(RUNTIME):
+        if digest and src.suffix in ('.c', '.cpp', '.m') and src.is_relative_to(RUNTIME):
             lines.append(f'build {ninja_path(o)}: cc_rt {ninja_path(src)}')
             extra = f' -std=c++20 -I {cmd_path(RUNTIME / "third_party" / "eglantine")}' if src.suffix == '.cpp' else ''
+            extra += ' -fobjc-arc' if src.suffix == '.m' else ''
             lines.append(f'  rtflags = $rtflags{extra} -DRT_TREE_DIGEST=0x{digest}')
             rt.append(o)
             continue
@@ -479,6 +501,8 @@ def ninja_file(gen, out, mods, pool_depth, skip=(), prebuilt=False, runtime_lib=
             lines.append(f'build {ninja_path(o)}: cc_rt {ninja_path(src)}')
             if src.suffix == '.cpp':   # the Ampere lowering headers (runtime/third_party/eglantine) need C++20
                 lines.append(f'  rtflags = $rtflags -std=c++20 -I {cmd_path(RUNTIME / "third_party" / "eglantine")}')
+            elif src.suffix == '.m':   # the Metal back end's Objective-C uses ARC
+                lines.append('  rtflags = $rtflags -fobjc-arc')
         rt.append(o)
     objs['runtime'] = rt
     every = [o for v in objs.values() for o in v]
@@ -945,7 +969,8 @@ def main():
     missing = [n for n in names if n not in hashes]
     if missing:
         sys.exit(f'{expected}: no exefs_sha256 for {missing}')
-    write_if_changed(out / 'modules.c', module_glue(layout, linked, hashes, paths, args.version, expected_data))
+    write_if_changed(out / 'modules.c', module_glue(layout, linked, hashes, paths, args.version, expected_data,
+                                                    read_mod_patches(gen)))
     if (paths['romfs'] / 'index.json').is_file():
         count, size, dt = romfs_index.write(paths['romfs'], out)
         print(f'romfs index: {count} files, {mib(size)}, {dt:.1f} s')

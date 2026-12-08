@@ -108,6 +108,23 @@
 # split_draws = 64
 # split_us = 1000
 
+# Low-spec options, all off by default (from evolis-game's low-spec fork; docs/dkb-lowend.md, "Low-spec options").
+# Render each shadow map one frame in N (2 to 60; 0 or 1 = every frame). The map keeps its last content in between, so
+# shadows lag by up to N frames. Applies from frame 120.
+# shadow_rate = 0
+# The same for the dynamic cubemap faces (reflections): rendered one frame in N of every 6 (2 to 60; 0 or 1 = every frame).
+# cubemap_rate = 0
+# Replace the game's own SMAA passes (edge detection, blend weights, blend) with a copy of its input, 0 or 1.
+# smaa_bypass = 0
+# Integrated GPU only: let textures use the host-visible heap when video memory fills (0 off, 1 above 74% of the budget,
+# or 50% for compressed ones, 2 for every compressed one), instead of crowding the shared memory twice.
+# tex_uma_host = 0
+# Check an uploaded texture's storage for guest writes once per frame instead of once per submit, 0 or 1.
+# tex_frame_epoch = 0
+# Replace the game's upscaler compute shader with a linear blit of its input on any GPU (on by default on MoltenVK only), 0 or 1.
+# With 1 the blit also takes priority over upscaler = dlss or fsr3 for the game's upscaler dispatch.
+# mvk_upscale_blit = 0
+
 # Vulkan.
 # Vulkan validation layer: checks every call and slows the game down a lot. Needs the layer installed (Vulkan SDK).
 # vk_validation = 0
@@ -122,9 +139,10 @@
 # vk_subgroup_pin = 1
 
 [display]
-# Device profile: auto (the Steam Deck when this is one), desktop or deck. On a Steam Deck the keys this file does not
-# set default to fullscreen = 1, window_size = 1280x800, output_res = 1280x800, render_scale = game, vk_present = fifo
-# and fps_limit = 40 (starting points, not measured yet). Read at start.
+# Device profile: auto (the handheld the firmware names), desktop (none), deck, ally, legiongo or claw. Under a profile the
+# keys this file does not set default to fullscreen = 1, render_scale = game, vk_present = fifo and, per profile,
+# window_size = output_res = 1280x800 (deck, legiongo) or 1920x1080 (ally, claw), fps_limit = 40.
+# Starting points, not measured yet. Read at start.
 # device_profile = auto
 # Presentation mode: mailbox (default when the driver offers it, vsync otherwise), fifo (vsync) or immediate.
 # vk_present = mailbox
@@ -168,6 +186,7 @@
 # 1280x800, 1680x1050, 1920x1200 and 2560x1600 (16:10). Any other size
 # gets the camera's view but a 16:9 HUD, stretched over the picture, unless you build its layout with
 # tools/make_romfs_patches.py --aspect WxH. Read at start.
+# Sizes from 640x360 (from evolis-game's low-spec fork) to 7680x4320 are accepted on Bananza.
 # output_res = 1920x1080
 # 3D render scale: the scene's size relative to the game resolution, game (5/6, the game's own 1600x900 at 1080p) or
 # a percentage (25 to 400, at most 4096 pixels a side); above 100 supersamples the scene (anti-aliasing). Read at start.
@@ -189,26 +208,61 @@
 # upscaler = fsr
 # The folder AMD's FSR 4 library is looked for in first (upscaler = fsr4); the game's program's folder comes after it.
 # fsr_dir =
+# While FSR 3.1 upscales (upscaler = fsr3): a mask of what moves on its own while the camera holds still (a face
+# turning, a mouth talking), where FSR 3.1 trusts its history less, against the ghosting of issue #580
+# (docs/dkb-dlss.md): off (the default), on, view (the mask in red over the picture in grey, in place of the picture)
+# or ab (on in the B blocks of DKB_AB only). Takes effect at once.
+# reactive_mask = off
+# While FSR 3.1 upscales (upscaler = fsr3): AMD's RCAS sharpening of its picture before the game's HUD is drawn, 0 (off,
+# the default) to 100 (most). Applies on top of sharpness, which sharpens the finished frame when the window is larger
+# than it. Takes effect at once.
+# fsr3_sharpness = 0
+# While FSR 3.1 upscales (upscaler = fsr3, or fsr4 without AMD's library; experimental): AMD's shading-change scale in
+# whole percent, 100 (the default: AMD's own value, nothing changes) to 0. A lower value keeps FSR 3.1's history where
+# the shading changes, which removes the speckle on fine bright edges: under the Canyon Layer title, 309 changed pixels
+# a frame in a patch of sunlit path at 100, 165 at 50, 27 at 25 and 15 at 10 (FSR 4: 11). At 25 faces ghosted with
+# objmv = 0 and not with objmv = 2, so pair low values with objmv = 2. reactive_mask = on brings the speckle back (897
+# at 25). A fraction such as 0.25 is not a whole number and reads as 100. Takes effect at once and keeps FSR 3.1's
+# history.
+# fsr3_shading_change = 100
 # How the finished picture is scaled to the window, with any upscaler (the menu's Window scaling filter row): fsr1 (the
 # default: AMD FSR 1 where the window is larger than the game's picture, as before, and nothing else), or linear,
 # catmull_rom or lanczos, which also sharpen with Sharpness at any window size and scale the game's own HDR picture
 # (hdr_native) on its PQ code values. A window smaller than the picture is filtered over the pixels each window pixel
 # covers. Takes effect at once.
 # window_filter = fsr1
-# Bananza only: auto keeps the game's dynamic 3D resolution (usually two thirds of output_res on each side), full draws
+# The objects' own motion in the motion vectors of upscaler = dlss, fsr3 and fsr4, for the rigid meshes, terrain and
+# skinned characters that move by themselves, against their smear (issue #580, docs/dkb-dlss.md; experimental): 0, the
+# default, off; 2 on; 1 keeps the objects' transforms without drawing them, 3 also shows the vectors as colours in place
+# of the picture, 4 is a consistency test, ab is 2 with the pass in the B blocks of DKB_AB only. Meshes drawn only
+# blended, particles and objects that moved too far in one frame keep the camera's vectors. Read at start.
+# objmv = 0
+# Bananza only: auto keeps the game's dynamic 3D resolution (usually two thirds of output_res on each side; on update
+# 3.2.0 with upscaler = dlss, fsr3 or fsr4 and dlss_mode = auto, output_res divided by 2.25, see dlss_mode), full draws
 # the 3D scene at output_res (sharper, more GPU cost; no upscaler then, except that on update 3.2.0 upscaler = fsr3,
-# fsr4 or dlss runs at that size as native anti-aliasing, docs/dkb-testing.md), a ratio from 1.0 to 3.0 draws it at
+# fsr4 or dlss runs at that size as native anti-aliasing, docs/dkb-testing.md), a ratio from 1.0 to 4.0 draws it at
 # output_res divided by that ratio and upscales it to output_res (1.5 with upscaler = dlss: DLSS Quality at output_res).
 # Read at start.
 # scene_res = auto
-# Bananza only: the 3D scene ratio of upscaler = dlss, fsr3 or fsr4 by name, used while scene_res is auto: auto, dlaa
-# (1.0), quality (1.5), balanced (1.724), performance (2.0) or ultra_performance (3.0). Read at start.
+# Bananza only: the 3D scene ratio of upscaler = dlss, fsr3 or fsr4 by name, used while scene_res is auto: dlaa (1.0),
+# quality (1.5), balanced (1.724), performance (2.0) or ultra_performance (3.0). auto on update 3.2.0 draws the scene at
+# output_res divided by 2.25 (about the size the game's own control settles on) and the upscaler writes the whole
+# output_res, where the game would write two thirds of it and stretch it 1.5x (#649); with another upscaler, or on
+# 1.0.0, auto leaves the game's resolution alone. Read at start: a change of upscaler applies at the next start.
 # dlss_mode = auto
+# Run DLSS on the linear HDR scene buffer before bloom and tonemapping (0 = legacy post-tonemap, 1 = pre-tonemap HDR).
+# dlss_pre_tonemap = 0
+# Depth of field timing when dlss_pre_tonemap = 1 (pre = run at render resolution before DLSS, post = defer after DLSS).
+# dlss_pre_tonemap_dof = pre
 # A set of defaults for a class of PC (output_res, scene_res, upscaler, astc_bc, fps_limit, frame_gen): custom (nothing
 # changes), recommended (from your GPU memory, RAM and processors) or 1 Minimum, 2 Low, 3 Medium, 4 High, 5 Ultra
-# (docs/dkb-testing.md). A key you set here wins over it. Read at start.
+# (docs/dkb-testing.md), or lowspec: the integrated GPU profile of docs/dkb-lowend.md (astc = gpu, astc_bc = 1,
+# tex_uma_host = 1, tex_vram_pressure = 72, vram_headroom = 0, shadow_rate = 8, cubemap_rate = 6, replay_threads = 2).
+# A key you set here wins over it. Read at start.
 # preset = custom
-# auto chooses mip levels for the upscaled size with a temporal upscaler below full scene resolution. Restart to apply.
+# auto chooses mip levels for the upscaled size with a temporal upscaler below full scene resolution; amd is the rule of
+# AMD's FSR documentation, one stop sharper than auto (log2(render / display) - 1.0), applied with any temporal upscaler
+# as auto is. Restart to apply.
 # lod_bias = off
 # Sharpening of the finished picture, 0 (off) to 100, at any window size, the game resolution's size included, and on the
 # game's own HDR picture too. Takes effect at once.
@@ -236,11 +290,13 @@
 # The Display tab of the settings menu (F1) has this as Frame generation.
 # frame_gen = off
 # What makes the frames of frame_gen = 2x (experimental): builtin, the default, from the picture alone; fsr3, AMD FSR 3.1's
-# frame interpolation, which also uses the scene's depth and motion. fsr3 runs only while a temporal upscaler (upscaler =
+# frame interpolation, which also uses the scene's depth and motion; dlss (Windows only), NVIDIA's DLSS Frame Generation
+# from the same inputs, on an RTX 40 or newer (NGX decides)
+# (docs/dkb-framegen.md). fsr3 and dlss run only while a temporal upscaler (upscaler =
 # dlss, fsr3 or fsr4) draws the 3D below the output size, at 2x, with the display's refresh over twice the game's rate; a
-# frame it cannot make (no depth or motion, a camera cut, the first frame after a gap) gets the built-in one, and the other
-# frame_gen values always use the built-in one, as does the game's own HDR picture (hdr_native), which AMD's passes do
-# not take. AMD's passes are given the picture copied before the game draws its HUD, so the HUD is not moved with the
+# frame they cannot make (no depth or motion, a camera cut, the first frame after a gap) gets the built-in one, and the other
+# frame_gen values always use the built-in one, as does the game's own HDR picture (hdr_native), which neither
+# takes. Both are given the picture copied before the game draws its HUD, so the HUD is not moved with the
 # scene. Changes while the game runs take effect at once.
 # The menu's Frame generation made by row shows while frame_gen is 2x.
 # frame_gen_by = builtin
@@ -250,7 +306,8 @@
 # once.
 # aspect = fit
 # Field of view, in percent of the game's own: 70 to 140, 100 (the default) leaves the camera as it is. Higher shows
-# more of the world around Link. Game version 1.4.3 only. Changes while the game runs take effect at once.
+# more of the world around the character. Bananza (1.0.0 and 3.2.0) and TotK 1.4.3. Changes while the game runs take
+# effect at once.
 # fov = 100
 # Colour adjustment of the picture, HUD included, before it is scaled to the window: brightness (-30 to 30, added in %),
 # contrast and saturation (70 to 150 and 50 to 200 %), gamma (0.8 to 1.2, below 1 brightens dark tones). At 0, 100,
@@ -286,15 +343,24 @@
 # lang = en-US
 # System mode reported to the game: docked or handheld.
 # operation_mode = docked
-# Language of the settings menu and the overlay: en or ru. Default: the Windows display language, English if it is
-# neither.
+# Language of the settings menu and the overlay: en, ru, zh-Hans or pt-BR. Default: the system language, Chinese,
+# Russian or Portuguese, English if it is none of them.
 # menu_lang = en
+# Show a short hint about the settings menu (F1, or Minus + Plus on a controller) for 15 seconds at start-up: 0 or 1.
+# menu_hint = 1
+# Size of the F1 menu's text and rows in percent (50 to 200). 100 on a desktop; the handheld profiles use 120.
+# menu_scale = 100
 
 [audio]
 # none mixes without opening an audio device.
 # audio = default
 # Audio the output queues before it starts, in ms (0 to 500).
 # audio_prefill_ms = 20
+# The audio device's period in frames at 48 kHz, 0 for automatic (240 on Linux, and on Windows when the device opened
+# with a period that is not a multiple of 240). A device that crackles or hisses while the mix itself is clean (issue
+# #576) may want a longer one: 960 (20 ms) or 1024. SDL_AUDIO_DEVICE_SAMPLE_FRAMES wins when set. Takes effect at the
+# next start.
+# audio_period = 0
 # Volume in percent (0 to 100), on top of the game's own. Changes while the game runs take effect at once.
 # volume = 100
 # Speakers: auto (5.1 when the default output device has six or more channels, stereo otherwise), stereo or 5.1. The
@@ -319,6 +385,26 @@
 # pad_background = 1
 # Gamepad motion controls (0 = off) and vibration (0 = off).
 # motion = 1
+# Gyro bias calibration (1 = on): the Controls tab's "Calibrate gyro" row measures the controller's resting drift over
+# two seconds and subtracts it from the gyro readings, which removes the yaw drift; an attempt where the controller
+# moved is rejected and the row says so. Nothing changes until a controller is calibrated. Off, the fusion takes the raw
+# gyro and an attempt in progress is dropped; the four keys below stay in the file, so turning it back on restores the
+# last calibration.
+# gyro_calibration = 1
+# Gyro drift at rest (1 = on, off by default): whenever the controller lies still (on a table, not held) for half a second, the game
+# learns the drift left in its gyro, after the calibration above if there is one, and subtracts it, as the Switch's
+# hid service does for its own controllers. It catches a bias that changes as the controller warms up and works
+# without a calibration. The log says "gyro drift at rest learned" once it has settled. A controller held in the hand
+# is not learned from, and there is no dead zone, so slow aiming is untouched. Off, nothing is learned or subtracted.
+# gyro_auto_bias = 0
+# The measured bias in rad/s and the controller it was measured from, written by the game when calibration finishes;
+# they are not meant to be typed. The bias applies only while gyro_bias_pad names the connected controller (its name,
+# plus a hash of its serial number when it reports one), so another controller starts with no bias. One controller's
+# bias is kept: calibrating another one replaces it.
+# gyro_bias_x = 0
+# gyro_bias_y = 0
+# gyro_bias_z = 0
+# gyro_bias_pad = Nintendo Switch Pro Controller #1a2b3c4d
 # rumble = 1
 # Rumble strength in percent (0 to 300; 0 = off) and the exponent on the amplitude (0.2 to 1.5; lower = weak pulses
 # stronger, 1 = linear). rumble_triggers = 1 also drives the impulse triggers of an Xbox pad.
@@ -327,16 +413,24 @@
 # rumble_triggers = 0
 # HD rumble (Switch Pro Controller / Joy-Con): auto uses it on genuine pads, off (the default) sends plain rumble; several third-party Switch Pro pads broke with it (#363, #383).
 # rumble_hd = off
-# Detailed haptics through RenHDrum (DualSense, Switch Pro, Xbox pads) on Windows: auto uses renhdrum.dll when it sits next to dkb.exe (RenHDrum 0.5), off never loads it.
+# Detailed haptics through RenHDrum (DualSense, Switch Pro, Xbox pads) on Windows: auto uses renhdrum.dll when it sits next to dkb.exe (RenHDrum 0.7.0;
+# setup downloads it), off (the default) never loads it. Off by default because it reaches every pad, third-party ones too.
 # It sends HD packets to any 057E:2009 pad regardless of rumble_hd; a third-party Switch Pro pad that drops with rumble_hd = auto will do the same, set renhdrum = off.
-# renhdrum = auto
+# renhdrum = off
 # Switch 2 controllers (Pro Controller 2, Joy-Con 2) over Bluetooth LE, with HD rumble: 1 on, 0 off, 2 on and logs
 # every advertising Bluetooth device once (for a report when one is not found). Hold Sync on a controller with the game
 # open to pair it with this PC; after that any button reconnects it. Do not pair it in the system's Bluetooth settings.
 # Over USB they work through SDL without this. Takes effect at the next start. docs/controls.md, "Switch 2 controllers".
 # switch2 = 0
+# SDL HIDAPI libusb backend (Windows ships libusb-1.0.dll to wake Switch 2 controllers and Nintendo GameCube adapters
+# over USB without Steam, #496): auto (default) enables it on Windows only when one is already connected at start so
+# libusb enumeration cannot hang XInput controllers such as the 8BitDo Pro 2 (#627); on always enables it (needed to
+# hot-plug a Switch 2 USB controller after the game starts); off never loads libusb. Takes effect at the next start.
+# pad_libusb = auto
 # Two-player mode (Bananza: Pause > Co-op mode > Share controllers, player 2 is Pauline): a second gamepad is player 2
 # while one is connected, and it no longer takes player 1 over when it is plugged in. 0 keeps one controller.
+# The exception: a second gamepad that gives input while player 1's gamepad has had none yet takes player 1 over
+# (streaming such as Sunshine or Steam Remote Play, a paired pad lying idle).
 # coop = 1
 # Which gamepad button is Switch A: nintendo (by position: east A, south B, west Y, north X), xbox (south A, east B,
 # west X, north Y, as an Xbox pad labels them; cross A on a PlayStation pad) or auto (nintendo for a pad with Nintendo
@@ -346,7 +440,10 @@
 # pad_layout = auto
 # Bananza: the button prompts for a PlayStation pad (cross, circle, square, triangle, L1 to R2, Options, Create;
 # docs/controls.md, "PlayStation button prompts"). auto takes them when a DualShock or DualSense pad is connected at
-# start, playstation always, switch never. The game reads its fonts at boot, so a change takes effect at the next start.
+# start, playstation always. nintendo and xbox select their respective letter styles. The old switch value keeps the
+# layout-based letter behavior. keyboard shows the key bound to each button (docs/controls.md, "Keyboard prompts"); it
+# needs the folder tools/dkb_ps_prompts.py --keyboard makes for the bind_ lines of the moment. The game reads its fonts
+# at boot, so a change takes effect at the next start.
 # pad_prompts = auto
 # Gamepad stick dead zone in percent of full deflection (0 to 50). Raise it for a stick that drifts: inside the circle
 # the stick reads centred, and the rest of its travel is scaled to start there.
@@ -377,14 +474,36 @@
 # Folder with RomFS mod files that replace or add game files (docs/dkb-testing.md, "Mods"). Default: the mods folder next
 # to dkb.exe; 0 turns mods off.
 # romfs_mods =
+# The mods in that folder (docs/mods.md): folder names, comma-separated. mods_order lists them highest priority first (the
+# rest follow alphabetically, loose files last); mods_disabled names the ones that stay off. The menu's Mods tab (F1) writes
+# both. Default: unset, every mod on, in alphabetical order.
+# mods_order =
+# mods_disabled =
 # The extracted RomFS folder the game reads in place of romfs/romfs.bin. The setup writes it when "Use the RomFS where it
 # is" is ticked (--romfs-in-place); the folder must then stay where it is. Default: unset, the packed romfs.bin.
 # romfs_dir =
+# amiibo (docs/amiibo.md): the tag file at the game's NFC reader, a dump of your own figure (.bin, or a Flipper Zero
+# .nfc). The menu's Amiibo tab (F1) sets it from the files of the amiibo folder. Default: unset, no NFC reader.
+# amiibo =
+# The folder the Amiibo tab lists tag files from. Default: the amiibo folder next to dkb.exe.
+# amiibo_dir =
+# The subfolder of the amiibo folder the Amiibo tab shows. The menu writes it. Default: the top folder.
+# amiibo_folder =
 
 [diagnostics]
-# Experimental Switch 2 reads of up to 4 KiB without waiting; requires replay_async = 1. Opt-in only: its background
-# write-back can overwrite mapped CPU writes made after invalidate returns. Keep 0 for synchronous read-back.
+# Experimental Switch 2 reads of up to 4 KiB without waiting for a GPU write still in flight, with either replay. Opt-in
+# only: its background write-back can overwrite mapped CPU writes made after invalidate returns. Keep 0 for
+# synchronous read-back.
 # nx2_read_nowait = 0
+# Copies the render targets the CPU reads back every frame right behind the submission that rendered them, so a read
+# whose render has completed waits for that copy alone instead of the work queued since (docs/dkb-testing.md,
+# DKB_WB_AHEAD). Measured as a gain only together with nx2_read_nowait = 1.
+# wb_ahead = 0
+# Signals the game's frame fence before the temporal upscaler (FSR 4, FSR 3.1, DLSS) and the passes after it, when they
+# write nothing the game reads, so the next frame does not wait for them (docs/dkb-testing.md, DKB_FENCE_EARLY). Only
+# with the replay on the submitting thread, shadow storage (Linux) and objmv = 0. 0 off, 1 on, ab alternates with DKB_AB's
+# blocks.
+# fence_early = 0
 # Extra lines in the log, comma separated: svc, host, ipc, fs, gfx, perf, sched, audio, present or all. The menu's
 # Performance log sets perf (frame timings). Default: none.
 # trace = perf

@@ -1,0 +1,616 @@
+"""installer/ bookkeeping with fake steps: fresh install, resume after a failure or cancel, transient steps, update
+with a newer release, dkb.ini and the event stream. No game files, no tools; stdlib only.
+
+Run: python tests/installer_test.py
+"""
+import contextlib
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from installer import ini, runner, state, steps  # noqa: E402
+from installer.cli import main as cli_main, source_inputs  # noqa: E402
+from installer.events import LauncherReporter, Reporter  # noqa: E402
+from installer.layout import Layout  # noqa: E402
+
+
+class Fake(runner.Step):
+    """A step whose output is <dir>/<id>.out holding its key; dir is the temp folder for a transient step."""
+
+    def __init__(self, id, transient=False, always=False, previous=None):
+        self.id, self.transient, self.always, self.previous = id, transient, always, previous
+
+    def out(self, ctx):
+        return (ctx.temp if self.transient else ctx.dest) / f'{self.id}.out'
+
+    def key(self, ctx):
+        upstream = ctx.keys[self.previous] if self.previous else ''
+        return f'{self.id}:{ctx.options.inputs.get(self.id, "v1")}:{upstream}'
+
+    def current(self, ctx, record):
+        p = self.out(ctx)
+        return p.is_file() and p.read_text() == ctx.keys[self.id]
+
+    def verify(self, ctx, record):
+        ctx.options.verified.append(self.id)
+        return ctx.options.verify_ok.get(self.id, True)
+
+    def run(self, ctx):
+        o = ctx.options
+        o.ran.append(self.id)
+        if self.id in ctx.forced:
+            o.forced.append(self.id)
+        if self.id == 'check':
+            ctx.verify_kept(self.id)
+        failure = o.fail.pop(self.id, None)
+        if failure == 'error':
+            raise runner.InstallError('fake.failed', step=self.id)
+        if failure == 'cancel':
+            raise KeyboardInterrupt
+        if self.id == 'cleanup':
+            for p in ctx.temp.glob('*.out'):
+                p.unlink()
+            return {}
+        p = self.out(ctx)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(ctx.keys[self.id])
+        return {'note': self.id}
+
+
+def fake_steps():
+    return [Fake('check', always=True), Fake('extract'), Fake('lift', transient=True, previous='extract'),
+            Fake('compile', previous='lift'), Fake('prepare', previous='compile'), Fake('cleanup', always=True)]
+
+
+class Bed:
+    """A dest and temp folder plus one run of the fake steps per call."""
+
+    def __init__(self, base):
+        self.dest, self.temp = base / 'dest', base / 'temp'
+        self.temp.mkdir()
+
+    def run(self, release='1.0', inputs=None, fail=None, verify_ok=None, verify=False):
+        layout = Layout(root=Path('.'), dev=True, release=release, python=Path('python'), tools=Path('tools'),
+                        recomp=Path('recomp'), llvm=Path('llvm'),
+                        deps=Path('deps'), runtime=Path('rt'), runtime_lib=Path('lib'), ninja=Path('ninja'),
+                        hactool=Path('hactool'), xlate=Path('xlate'))
+        options = SimpleNamespace(inputs=inputs or {}, fail=dict(fail or {}), verify_ok=verify_ok or {}, ran=[],
+                                  verified=[], forced=[])
+        out = io.StringIO()
+        ctx = runner.Context(layout, self.dest, self.temp, Reporter(out=out), options, state=state.load(self.dest),
+                             verify=verify)
+        mode = ctx.mode
+        result = runner.run_steps(fake_steps(), ctx)
+        events = [json.loads(line) for line in out.getvalue().splitlines()]
+        return SimpleNamespace(result=result, ran=options.ran, verified=options.verified, forced=options.forced,
+                               events=events, mode=mode,
+                               state=state.load(self.dest))
+
+    @staticmethod
+    def skipped(r):
+        return {e['step']: e['reason'] for e in r.events if e['type'] == 'step' and e['state'] == 'skipped'}
+
+
+ALL = ['check', 'extract', 'lift', 'compile', 'prepare', 'cleanup']
+
+
+class RunnerTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.bed = Bed(Path(self.tmp.name))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_fresh_install_runs_everything_and_records_it(self):
+        r = self.bed.run()
+        self.assertEqual((r.result, r.mode, r.ran), ('ok', 'install', ALL))
+        self.assertEqual(set(r.state['steps']), {'extract', 'lift', 'compile', 'prepare'})
+        self.assertEqual(r.state['steps']['compile']['note'], 'compile')
+        self.assertEqual(r.state['release'], '1.0')
+        started = [e['step'] for e in r.events if e['type'] == 'step' and e['state'] == 'started']
+        done = [e['step'] for e in r.events if e['type'] == 'step' and e['state'] == 'done']
+        self.assertEqual((started, done), (ALL, ALL))
+
+    def test_rerun_skips_finished_steps_and_unneeded_transient(self):
+        self.bed.run()
+        r = self.bed.run()
+        self.assertEqual((r.result, r.mode, r.ran), ('ok', 'resume', ['check', 'cleanup']))
+        self.assertEqual(self.bed.skipped(r), {'extract': 'current', 'lift': 'not_needed', 'compile': 'current',
+                                               'prepare': 'current'})
+        self.assertEqual(r.verified, [])   # same release: no full checks
+
+    def test_resume_after_failure(self):
+        r = self.bed.run(fail={'compile': 'error'})
+        self.assertEqual((r.result, r.ran), ('failed', ['check', 'extract', 'lift', 'compile']))
+        error = [e for e in r.events if e['type'] == 'error'][0]
+        self.assertEqual((error['id'], error['step'], error['params']), ('fake.failed', 'compile', {'step': 'compile'}))
+        self.assertEqual(set(r.state['steps']), {'extract', 'lift'})
+        r = self.bed.run()
+        # lift's output is still in the temp folder (no cleanup ran), so only compile and later run.
+        self.assertEqual((r.result, r.mode, r.ran), ('ok', 'resume', ['check', 'compile', 'prepare', 'cleanup']))
+
+    def test_resume_after_cancel_with_transient_output_gone(self):
+        r = self.bed.run(fail={'prepare': 'cancel'})
+        self.assertEqual(r.result, 'cancelled')
+        self.assertNotIn('prepare', r.state['steps'])
+        for p in self.bed.temp.glob('*.out'):
+            p.unlink()
+        r = self.bed.run()
+        self.assertEqual(r.ran, ['check', 'prepare', 'cleanup'])
+        self.assertEqual(self.bed.skipped(r)['lift'], 'not_needed')
+
+    def test_failed_check_writes_nothing(self):
+        r = self.bed.run(fail={'check': 'error'})
+        self.assertEqual(r.result, 'failed')
+        self.assertFalse(self.bed.dest.exists())
+
+    def test_removed_output_runs_again(self):
+        self.bed.run()
+        (self.bed.dest / 'compile.out').unlink()
+        r = self.bed.run()
+        self.assertEqual(r.ran, ['check', 'lift', 'compile', 'cleanup'])
+
+    def test_update_with_new_lifter_keeps_extraction(self):
+        self.bed.run(release='1.0')
+        r = self.bed.run(release='1.1', inputs={'lift': 'v2'})
+        self.assertEqual((r.result, r.mode), ('ok', 'update'))
+        self.assertEqual(r.ran, ['check', 'lift', 'compile', 'prepare', 'cleanup'])
+        self.assertEqual(r.verified, ['extract'])   # kept from another release: full check
+        self.assertEqual(r.state['steps']['extract']['release'], '1.0')
+        self.assertEqual(r.state['steps']['compile']['release'], '1.1')
+        self.assertEqual(r.state['release'], '1.1')
+
+    def test_update_that_changes_nothing_skips_the_rebuild(self):
+        self.bed.run(release='1.0')
+        r = self.bed.run(release='1.1')
+        self.assertEqual(r.ran, ['check', 'cleanup'])
+        self.assertEqual(r.verified, ['extract', 'compile', 'prepare'])
+
+    def test_update_with_changed_kept_files_extracts_again(self):
+        self.bed.run(release='1.0')
+        r = self.bed.run(release='1.1', verify_ok={'extract': False})
+        self.assertEqual(r.ran, ['check', 'extract', 'cleanup'])
+        self.assertEqual(r.forced, ['extract'])   # the step knows not to trust what it left behind
+        warnings = [e for e in r.events if e['type'] == 'warning']
+        self.assertEqual([(w['id'], w['params']) for w in warnings], [('state.output_changed', {'step': 'extract'})])
+
+    def test_verify_option_checks_same_release(self):
+        self.bed.run()
+        r = self.bed.run(verify=True)
+        self.assertEqual(r.verified, ['extract', 'compile', 'prepare'])
+
+    def test_state_errors(self):
+        self.bed.dest.mkdir()
+        (self.bed.dest / state.NAME).write_text('{not json')
+        with self.assertRaises(state.StateError) as e:
+            state.load(self.bed.dest)
+        self.assertEqual(e.exception.id, 'state.unreadable')
+        (self.bed.dest / state.NAME).write_text(json.dumps({'format': 99, 'steps': {}}))
+        with self.assertRaises(state.StateError) as e:
+            state.load(self.bed.dest)
+        self.assertEqual(e.exception.id, 'state.newer_format')
+
+
+class IniTest(unittest.TestCase):
+    EXAMPLE = '[display]\n# vk_present = mailbox\n\n[language]\n# locale = en-US\n# lang = en-US\n# x = 1\n'
+
+    def test_example_line_is_activated(self):
+        out = ini.set_language(self.EXAMPLE, 'ru')
+        self.assertIn('\nlang = ru\n', out)
+        self.assertNotIn('# lang', out)
+        self.assertIn('# locale = en-US', out)
+
+    def test_active_line_is_rewritten_and_the_rest_kept(self):
+        text = '[display]\nvk_present = fifo\n[language]\n  LANG =  ja  \nfps60 = 0\n'
+        out = ini.set_language(text, 'de')
+        self.assertEqual(out, '[display]\nvk_present = fifo\n[language]\n  lang =  de\nfps60 = 0\n')
+        self.assertEqual(ini.get_language(out), 'de')
+
+    def test_missing_section_is_added(self):
+        self.assertEqual(ini.set_language('fps60 = 0\n', 'fr'), 'fps60 = 0\n\n[language]\nlang = fr\n')
+        self.assertEqual(ini.set_language('[language]\nlocale = de-DE\n', 'fr'),
+                         '[language]\nlang = fr\nlocale = de-DE\n')
+
+    def test_old_chinese_codes_are_written_as_the_canonical_ones(self):
+        self.assertEqual(ini.canonical_language('zh-CN'), 'zh-Hans')
+        self.assertEqual(ini.canonical_language('zh-TW'), 'zh-Hant')
+        self.assertEqual(ini.canonical_language('ja'), 'ja')
+        self.assertNotIn('zh-CN', ini.LANGUAGES)
+        self.assertNotIn('zh-TW', ini.LANGUAGES)
+        out = ini.set_language(self.EXAMPLE, 'zh-CN')
+        self.assertEqual(ini.get_language(out), 'zh-Hans')
+        self.assertEqual(ini.get_language(ini.set_language(out, 'zh-TW')), 'zh-Hant')
+
+    def test_write_keeps_user_lines(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            example = d / 'dkb.ini.example'
+            example.write_text(self.EXAMPLE)
+            path = ini.write(d / '', 'en-GB', example)
+            self.assertEqual(ini.get_language(path.read_text()), 'en-GB')
+            path.write_text(path.read_text().replace('# vk_present = mailbox', 'vk_present = fifo'))
+            ini.write(d, 'ja', example)
+            text = path.read_text()
+            self.assertIn('vk_present = fifo', text)
+            self.assertEqual(ini.get_language(text), 'ja')
+
+
+class CleanupTest(unittest.TestCase):
+    """The real Cleanup step on a finished install whose romfs/ is intact, emptied or gone (#107)."""
+
+    def setUp(self):
+        self.steps = steps
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        self.dest, temp = base / 'dest', base / 'temp'
+        (self.dest / 'romfs').mkdir(parents=True)
+        temp.mkdir()
+        image = b'romfs image'
+        (self.dest / 'romfs' / 'romfs.bin').write_bytes(image)
+        digest = steps.extract.sha256(self.dest / 'romfs' / 'romfs.bin')
+        (self.dest / 'romfs' / 'index.json').write_text(json.dumps({'romfs_size': len(image), 'romfs_sha256': digest}))
+        self.expected = {'romfs': {'size': len(image), 'sha256': digest}}
+        self.ctx = SimpleNamespace(reporter=Reporter(out=io.StringIO(), log_path=base / 'x.log'), dest=self.dest,
+                                   temp=temp, lang='en-US', state={},
+                                   layout=SimpleNamespace(ini_example=ROOT / 'dkb.ini.example'))
+        self.saved = steps.expected_update
+        steps.expected_update = lambda ctx: self.expected
+
+    def tearDown(self):
+        self.steps.expected_update = self.saved
+        self.ctx.reporter.close()
+        self.tmp.cleanup()
+
+    def run_cleanup(self):
+        try:
+            self.steps.Cleanup().run(self.ctx)
+            return 'ok'
+        except self.steps.InstallError as e:
+            return e.id
+
+    def test_intact_romfs_passes(self):
+        self.assertEqual(self.run_cleanup(), 'ok')
+
+    def test_emptied_romfs_fails(self):
+        for p in (self.dest / 'romfs').iterdir():
+            p.unlink()
+        self.assertEqual(self.run_cleanup(), 'cleanup.romfs_unreadable')
+
+    def test_missing_romfs_fails(self):
+        self.steps.remove(self.dest / 'romfs')
+        self.assertEqual(self.run_cleanup(), 'cleanup.romfs_unreadable')
+
+    def test_romfs_of_another_size_fails(self):
+        (self.dest / 'romfs' / 'romfs.bin').write_bytes(b'short')
+        self.assertEqual(self.run_cleanup(), 'cleanup.romfs_unreadable')
+
+
+class EventsTest(unittest.TestCase):
+    def test_lines_are_json_and_the_log_is_english(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = io.StringIO()
+            rep = Reporter(out=out, log_path=Path(d) / 'x.log')
+            rep.step('check', 'started')
+            rep.progress('extract', 'copy', 0, 10, 'bytes')
+            rep.progress('extract', 'copy', 5, 10, 'bytes')    # throttled
+            rep.progress('extract', 'copy', 10, 10, 'bytes')   # last one always goes out
+            rep.error('check.disk_space', {'path': 'D:\\x', 'need_gb': 40, 'free_gb': 3}, step='check')
+            rep.close()
+            events = [json.loads(line) for line in out.getvalue().splitlines()]
+            self.assertEqual([e['type'] for e in events], ['step', 'progress', 'progress', 'error'])
+            self.assertEqual([e.get('done') for e in events[1:3]], [0, 10])
+            self.assertTrue(all('t' in e for e in events))
+            log = (Path(d) / 'x.log').read_text(encoding='utf-8')
+            self.assertIn('40 GB needed, 3 GB free', log)
+            self.assertIn('[check.disk_space]', log)
+
+    def test_catalog_has_every_id_the_code_uses(self):
+        catalog = json.loads((ROOT / 'installer' / 'text' / 'en.json').read_text(encoding='utf-8'))
+        used = set()
+        for path in (ROOT / 'installer').glob('*.py'):
+            used |= set(re.findall(r"InstallError\('([a-z_.]+)'", path.read_text(encoding='utf-8')))
+            used |= set(re.findall(r"warning\('([a-z_.]+)'", path.read_text(encoding='utf-8')))
+            used |= {f'phase.{s}.{p}' for s, p in re.findall(r"progress\('(\w+)', '(\w+)'[,)]", path.read_text(encoding='utf-8'))}
+        self.assertEqual(sorted(i for i in used if i not in catalog), [])
+
+    def test_english_catalog_is_ascii(self):
+        catalog = json.loads((ROOT / 'installer' / 'text' / 'en.json').read_text(encoding='utf-8'))
+        non_ascii = [k for k, v in catalog.items() if not v.isascii()]
+        self.assertEqual(non_ascii, [])
+
+    def test_no_catalog_text_is_utf8_encoded_twice(self):
+        # Text that went through UTF-8 twice reads as Latin-1 pairs: Ð or Ñ (Cyrillic), Â, Ã or a CJK lead such as
+        # è, then a character from U+0080 to U+00BF, the second byte of the original sequence.
+        twice = re.compile('[Â-ô][\u0080-¿]')
+        for path in sorted((ROOT / 'installer' / 'text').glob('*.json')):
+            catalog = json.loads(path.read_text(encoding='utf-8'))
+            with self.subTest(path.name):
+                self.assertEqual([k for k, v in catalog.items() if twice.search(v)], [])
+
+
+class LauncherReporterTest(unittest.TestCase):
+    """--prepare: the `progress <0..1> <text>` lines RecompLauncher's prepare step reads."""
+
+    def lines(self, rep):
+        return rep.out.getvalue().splitlines()
+
+    def test_each_planned_step_gets_an_equal_share(self):
+        rep = LauncherReporter(out=io.StringIO())
+        rep.emit('plan', run=['check', 'cleanup'])
+        rep.step('check', 'started')
+        rep.step('cleanup', 'started')
+        self.assertEqual(self.lines(rep), ['progress 0.000 Checking the computer and the game files',
+                                           'progress 0.500 Cleaning up'])
+
+    def test_a_phase_with_an_amount_moves_within_its_step(self):
+        rep = LauncherReporter(out=io.StringIO())
+        rep.emit('plan', run=['check', 'extract'])
+        rep.progress('extract', 'copy', 5, 10, 'bytes')
+        self.assertTrue(self.lines(rep)[0].startswith('progress 0.750 '))
+
+    def test_the_bar_never_moves_back(self):
+        rep = LauncherReporter(out=io.StringIO())
+        rep.emit('plan', run=['check', 'extract'])
+        rep.progress('extract', 'copy', 10, 10, 'bytes')
+        rep.progress('extract', 'verify', 0, 10, 'bytes')
+        self.assertTrue(self.lines(rep)[1].startswith('progress 1.000 '))
+
+    def test_an_error_is_the_last_lines_text(self):
+        rep = LauncherReporter(out=io.StringIO())
+        rep.emit('plan', run=['check'])
+        rep.error('check.disk_space', {'path': '/games', 'need_gb': 40, 'free_gb': 3}, step='check')
+        self.assertIn('40 GB needed, 3 GB free', self.lines(rep)[-1])
+
+    def test_an_error_ends_on_a_plain_line(self):
+        # The launcher leaves progress lines out of a failed step's last lines.
+        rep = LauncherReporter(out=io.StringIO())
+        rep.error('dkb.space', {'path': '/games', 'need': 40, 'free': 3})
+        self.assertTrue(self.lines(rep)[0].startswith('progress '))
+        self.assertEqual(self.lines(rep)[-1], self.lines(rep)[0].split(' ', 2)[2])
+        self.assertFalse(any(line.startswith('wrong-input') for line in self.lines(rep)))
+
+    def test_a_wrong_file_names_the_input_it_came_from(self):
+        rep = LauncherReporter(out=io.StringIO())
+        rep.inputs = {'/d/update.nup': 'update', '/d/dlc.nup': 'dlc', '/d/extra.nup': None}
+        for path, expected in (('/d/base.nup', 'wrong-input game '), ('/d/dlc.nup', 'wrong-input dlc '),
+                               ('/d/update.nup (exefs/main)', 'wrong-input update '), ('/d/extra.nup', None)):
+            with self.subTest(path=path):
+                rep.out = io.StringIO()
+                rep.error('dkb.nup_invalid', {'path': path, 'detail': 'not a container'})
+                wrong = [line for line in self.lines(rep) if line.startswith('wrong-input')]
+                self.assertEqual([w[:len(expected)] for w in wrong], [expected] if expected else [])
+                self.assertIn('not a container', self.lines(rep)[-1])
+        rep.out = io.StringIO()
+        rep.error('dkb.addon_needs_copy', {})
+        self.assertTrue(self.lines(rep)[1].startswith('wrong-input game '))
+
+    def test_a_finished_install_ends_at_one(self):
+        rep = LauncherReporter(out=io.StringIO())
+        rep.emit('end', result='ok', seconds=1.0)
+        self.assertTrue(self.lines(rep)[-1].startswith('progress 1.000 '))
+
+    def test_no_json_events_reach_the_launcher(self):
+        rep = LauncherReporter(out=io.StringIO())
+        rep.emit('start', release='0.3.0', mode='install')
+        rep.emit('space', dest='/games', need=1, free=2)
+        self.assertEqual(self.lines(rep), [])
+
+    def test_piped_stdout_reconfigured_to_utf8(self):
+        env = dict(os.environ, PYTHONIOENCODING='cp1252', PYTHONUTF8='0')
+        script = (
+            'from installer.events import LauncherReporter; '
+            'rep = LauncherReporter(); '
+            'rep.emit("plan", run=["check"]); '
+            'rep.error("check.disk_space", {"path": "C:/J\\u00f3zef/game\\u2019s", "need_gb": 40, "free_gb": 3}, step="check")'
+        )
+        proc = subprocess.run([sys.executable, '-c', script], cwd=ROOT, env=env, capture_output=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        text = proc.stdout.decode('utf-8')
+        self.assertIn('C:/J\u00f3zef/game\u2019s', text)
+
+    def test_closed_stdout_pipe_logs_and_exits_cleanly(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / 'install.log'
+            script = (
+                'import time; '
+                'from installer.events import LauncherReporter; '
+                f'rep = LauncherReporter(log_path={str(log)!r}); '
+                'rep.emit("plan", run=["dkb_prompts"]); '
+                'rep.step("dkb_prompts", "started"); '
+                'time.sleep(0.2); '
+                'rep.progress("dkb_prompts", "dkb_run", force=True); '
+                'rep.progress("dkb_prompts", "dkb_run", force=True); '
+                'rep.emit("end", result="ok", seconds=0.2); '
+                'rep.close()'
+            )
+            with subprocess.Popen([sys.executable, '-c', script], cwd=ROOT,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                proc.stdout.readline()
+                proc.stdout.close()
+                err = proc.stderr.read()
+                rc = proc.wait(timeout=10)
+            self.assertEqual(rc, 0, err)
+            log_text = log.read_text(encoding='utf-8')
+            self.assertIn('stdout write failed:', log_text)
+            self.assertIn('"result": "ok"', log_text)
+
+
+class SourceTest(unittest.TestCase):
+    """--source: the player's copy as one path, the way RecompLauncher hands it over."""
+
+    def test_a_file_is_the_nup(self):
+        with tempfile.TemporaryDirectory() as d:
+            nup = Path(d) / 'Donkey Kong Bananza.nup'
+            nup.write_bytes(b'')
+            self.assertEqual(source_inputs(nup), (nup, None, None))
+
+    def test_a_folder_gives_its_exefs_and_romfs_in_any_case(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / 'ExeFS').mkdir()
+            (Path(d) / 'romfs').mkdir()
+            self.assertEqual(source_inputs(Path(d)), (None, Path(d) / 'ExeFS', Path(d) / 'romfs'))
+
+    def test_a_folder_without_romfs_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / 'exefs').mkdir()
+            self.assertIsNone(source_inputs(Path(d)))
+
+    def test_a_missing_path_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertIsNone(source_inputs(Path(d) / 'gone.nup'))
+
+    def test_launcher_prepare_with_separately_selected_files(self):
+        profile = json.loads((ROOT / 'tools/release/recomplauncher.json').read_text(encoding='utf-8'))
+        slots = {i['id']: i for i in profile['inputs']}
+        self.assertFalse(slots['game'].get('optional', False))
+        for name in ('update', 'dlc'):
+            self.assertTrue(slots[name]['optional'])
+            self.assertEqual(slots[name]['role'], name)
+        with tempfile.TemporaryDirectory() as d:
+            base, update, dlc = (Path(d) / name for name in ('Base game.nup', 'Title update.nup', 'DLC file.nup'))
+            for path in (base, update, dlc):
+                path.touch()
+            for extras in ({}, {'update': update}, {'dlc': dlc}, {'update': update, 'dlc': dlc}):
+                with self.subTest(extras=list(extras)):
+                    paths = {'install': d, 'input:game': base, **{'input:' + k: v for k, v in extras.items()}}
+                    args = []
+                    for arg in profile['prepare']['args']:
+                        for key, path in paths.items():
+                            arg = arg.replace('{' + key + '}', str(path))
+                        if '{input:' not in arg:  # RecompLauncher omits the whole argument for an unpicked input.
+                            args.append(arg)
+                    with patch('installer.bananza.main', return_value=0) as setup:
+                        self.assertEqual(cli_main(args), 0)
+                    options = setup.call_args.args[0]
+                    self.assertTrue(options.prepare)
+                    self.assertEqual(options.dest, Path(d) / 'game')
+                    self.assertEqual(options.nup, [base, *extras.values()])
+                    # Each picked file is known by its launcher input, for `wrong-input update|dlc` lines
+                    self.assertEqual(options.input_files, {str(v.resolve()): k for k, v in extras.items()})
+
+    def test_launcher_profile_rebuilds_from_the_kept_install(self):
+        # prepare.keeps_copy: the copy is one argument (left out without it), the build folder is the first
+        # folders.game, and prepare.done is the marker a --prepare run writes last (installer/bananza.py PREPARE_DONE).
+        from installer.bananza import PREPARE_DONE
+        profile = json.loads((ROOT / 'tools/release/recomplauncher.json').read_text(encoding='utf-8'))
+        prepare = profile['prepare']
+        self.assertTrue(prepare['keeps_copy'])
+        self.assertEqual([a for a in prepare['args'] if '{input:game}' in a], ['--source={input:game}'])
+        self.assertEqual(profile['folders']['game'][0]['path'], '{install}/game')
+        self.assertEqual(prepare['done'], ['{install}/game/' + PREPARE_DONE])
+
+    def test_launcher_rerun_without_the_copy_keeps_the_add_ons_apart(self):
+        # prepare.keeps_copy: the launcher leaves --source={input:game} out and still passes a picked update or DLC.
+        with tempfile.TemporaryDirectory() as d:
+            update = Path(d) / 'update.nup'
+            update.touch()
+            with patch('installer.bananza.main', return_value=0) as setup:
+                self.assertEqual(cli_main(['--prepare', f'--update={update}', '--dest', str(Path(d) / 'game')]), 0)
+            options = setup.call_args.args[0]
+            self.assertIsNone(options.nup)
+            self.assertEqual(options.addons, [('update', update)])
+            self.assertIsNone(options.update)
+            # The player deleted the update along with the copy after the first build, and the launcher still passes
+            # its path: the setup decides from what the install kept (bananza.py preflight), not the command line.
+            gone = Path(d) / 'deleted update.nup'
+            with patch('installer.bananza.main', return_value=0) as setup:
+                self.assertEqual(cli_main(['--prepare', f'--update={gone}', '--dest', str(Path(d) / 'game')]), 0)
+            self.assertEqual(setup.call_args.args[0].addons, [('update', gone)])
+            # Nothing but --prepare and --dest, on a folder a stopped first build left without its state: still the
+            # Bananza setup, which then asks for the copy, not the TotK one.
+            with patch('installer.bananza.main', return_value=1) as setup:
+                self.assertEqual(cli_main(['--prepare', '--dest', str(Path(d) / 'game')]), 1)
+            setup.assert_called_once()
+
+    def test_update_with_totk_options_stays_the_totk_update(self):
+        with tempfile.TemporaryDirectory() as d:
+            with patch('installer.cli.run_steps', return_value='ok') as run, contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli_main(['--base', 'b.xci', '--update', 'u.nsp', '--keys', 'p.keys', '--temp', d,
+                                           '--dest', str(Path(d) / 'x')]), 0)
+            options = run.call_args.args[1].options
+            self.assertEqual((options.update, options.addons), (Path('u.nsp'), []))
+
+    def prepare_failure(self, args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as stop:
+            cli_main(['--prepare', *args])
+        self.assertEqual(stop.exception.code, 2)
+        return out.getvalue().splitlines()
+
+    def test_launcher_gets_a_plain_reason_and_the_wrong_input(self):
+        with tempfile.TemporaryDirectory() as d:
+            lines = self.prepare_failure([f'--source={d}', '--dest', str(Path(d) / 'game')])
+            self.assertTrue(lines[0].startswith('wrong-input game Invalid command line: --source '), lines)
+            self.assertEqual(lines[-1], lines[0][len('wrong-input game '):])
+            copy = Path(d) / 'game.nup'
+            copy.touch()
+            lines = self.prepare_failure([f'--source={copy}', '--dlc', str(Path(d) / 'gone.nup'), '--dest',
+                                          str(Path(d) / 'game')])
+            self.assertTrue(lines[0].startswith('wrong-input dlc '), lines)
+            lines = self.prepare_failure(['--jobs', 'x', '--dest', d])
+            self.assertEqual(len(lines), 1)
+            self.assertFalse(lines[0].startswith(('wrong-input', 'progress', '{')), lines)
+
+    def test_a_refused_launcher_command_line_removes_the_done_marker(self):
+        # A finished older build left prepare.done; a --prepare command line refused before the setup starts must not
+        # leave it, or the launcher counts the game as set up. Without --prepare it stays.
+        from installer.bananza import PREPARE_DONE
+        with tempfile.TemporaryDirectory() as d:
+            game = Path(d) / 'game'
+            game.mkdir()
+            marker = game / PREPARE_DONE
+            for args in (['--jobs', 'x', '--dest', str(game)], [f'--source={d}', f'--dest={game}']):
+                with self.subTest(args=args):
+                    marker.write_text('old\n', encoding='utf-8')
+                    self.prepare_failure(args)
+                    self.assertFalse(marker.exists())
+            marker.write_text('old\n', encoding='utf-8')
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+                cli_main(['--jobs', 'x', '--dest', str(game)])
+            self.assertTrue(marker.exists())
+
+    def test_abbreviated_options_are_refused_before_the_setup(self):
+        # forget_prepared and the --prepare check read the full names only: an abbreviation argparse took as --dest or
+        # --prepare would run the setup with the older build's marker left in place. Refused instead, before anything
+        # runs, so the install and its marker stay as the last finished build left them.
+        from installer.bananza import PREPARE_DONE
+        with tempfile.TemporaryDirectory() as d:
+            game = Path(d) / 'game'
+            game.mkdir()
+            marker = game / PREPARE_DONE
+            # With --prepare and --dest in full, another abbreviation is a wrong option on a --prepare command line,
+            # which removes the marker first (test_a_refused_launcher_command_line_removes_the_done_marker)
+            cases = ((['--prepare', '--des', str(game)], True), (['--prepare', f'--des={game}'], True),
+                     (['--prep', '--dest', str(game)], True), (['--prepare', '--dest', str(game), '--verif'], False))
+            for args, kept in cases:
+                with self.subTest(args=args), patch('installer.bananza.main', return_value=0) as setup, \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    marker.write_text('old\n', encoding='utf-8')
+                    with self.assertRaises(SystemExit) as stop:
+                        cli_main(args)
+                    self.assertEqual(stop.exception.code, 2)
+                    setup.assert_not_called()
+                    self.assertEqual(marker.exists(), kept)
+            # The full names still work, and a --prepare run removes the marker first
+            for args in (['--prepare', '--dest', str(game)], ['--prepare', f'--dest={game}']):
+                with self.subTest(args=args), patch('installer.bananza.main', return_value=0) as setup:
+                    marker.write_text('old\n', encoding='utf-8')
+                    self.assertEqual(cli_main(args), 0)
+                    setup.assert_called_once()
+                    self.assertEqual(setup.call_args.args[0].dest, game)
+                    self.assertFalse(marker.exists())
+
+
+if __name__ == '__main__':
+    unittest.main()

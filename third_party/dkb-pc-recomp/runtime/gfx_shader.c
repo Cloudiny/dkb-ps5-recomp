@@ -51,6 +51,7 @@
 #include "nvn_geometry_control.h"
 #include "platform/platform.h"
 #include "spirv_instance_c4.h"
+#include "spirv_gs_fallback.h"
 
 #define CONTROL_SIZE 0x880
 // NVN 2 compute c0: a 16-byte driver head, eight root tables padded separately to 16 bytes (word counts +0xa9..0xb0),
@@ -121,6 +122,18 @@ struct GfxShader {
     struct GfxShader *inst_c4;
     int inst_c4_state;
     const struct GfxShader *variant_of;
+    // gfx_shader_gs_fallback: the vertex-capture copies of a vertex stage or the compute copies of a geometry stage,
+    // one for each set of Locations the draws ask for (gsfb_locs on the copy), chained through gsfb_alt from gsfb and
+    // freed with this shader. A set the rewrite refused is kept as a copy with no spirv. res_stage on a copy:
+    // 1 + the stage whose guest resources its bindings stand for, 0 its own. On the vertex-capture copy, gsfb and
+    // gsfb_state hold the depth pass's vertex stage instead (gfx_shader_gs_fallback_depth), which shares the copy's
+    // resources. gsfb_emits on the compute copy: its emits are stored for the depth pass (spirv_gs_compute *emits).
+    // gsfb_copy: any of these copies.
+    struct GfxShader *gsfb, *gsfb_alt;
+    int gsfb_state;
+    uint32_t gsfb_locs;
+    int res_stage;
+    int gsfb_emits, gsfb_copy;
 };
 
 static PlatMutex cache_lock = PLAT_MUTEX_INIT;                  // memory cache
@@ -560,6 +573,12 @@ static GfxShader *mem_find(const uint8_t key[32]) {
 
 static void shader_free(GfxShader *s) {
     if (s->inst_c4) free(s->inst_c4->spirv), free(s->inst_c4);   // the copy shares the reflection
+    for (GfxShader *c = s->variant_of ? NULL : s->gsfb, *next; c; c = next) {
+        // each copy adds one storage buffer; a capture copy's depth stage shares it
+        next = c->gsfb_alt;
+        if (c->gsfb) free(c->gsfb->spirv), free(c->gsfb);
+        free(c->spirv), free(c->res[GFX_RES_SSBO]), free(c);
+    }
     for (int k = 0; k < GFX_RES_KINDS; k++) free(s->res[k]);
     free(s->spirv), free(s->reflection), free(s);
 }
@@ -1304,21 +1323,64 @@ static void use_preload(void *arg) {
     plat_thread_priority(PLAT_PRIO_BELOW_NORMAL);
     uint64_t t0 = plat_now_ns();
     int n = 0, bad = 0;
-    for (uint32_t i = 0; i < pack_n; i++) {   // the packed masks; the loose files below add the masks found since
-        uint32_t u[5];
-        UseFile **slot, *x;
-        if (pack_ix[i].kind != PACK_USE) continue;
-        if (pack_ix[i].size != sizeof u || !pack_read_at(pack_ix[i].offset, u, sizeof u) || u[0] != USE_MAGIC ||
-            u[1] != USE_VERSION) {
-            bad++;
+    uint8_t *buf = NULL;
+    uint32_t buf_cap = 0;
+    for (uint32_t i = 0; i < pack_n; ) {   // the packed masks are contiguous in offset order; the loose files below add the masks found since
+        if (pack_ix[i].kind != PACK_USE) {
+            i++;
             continue;
         }
-        if (!*(slot = use_file_slot(pack_ix[i].name)) && (x = malloc(sizeof *x))) {
-            memcpy(x->name, pack_ix[i].name, 32);
-            x->next = NULL, x->m.slots = u[2], x->m.attrs = u[3], x->m.fouts = u[4];
-            *slot = x, n++;
+        if (pack_ix[i].size != 20) {
+            bad++;
+            i++;
+            continue;
         }
+        uint64_t run_off = pack_ix[i].offset;
+        uint32_t run_bytes = 20, j = i + 1;
+        while (j < pack_n && pack_ix[j].kind == PACK_USE && pack_ix[j].size == 20 &&
+               pack_ix[j].offset == run_off + run_bytes && run_bytes + 20 <= (4u << 20)) {
+            run_bytes += 20;
+            j++;
+        }
+        if (run_bytes > buf_cap) {
+            uint8_t *t = realloc(buf, run_bytes);
+            if (t) buf = t, buf_cap = run_bytes;
+        }
+        if (!buf || buf_cap < run_bytes) {
+            j = i + 1;
+            uint32_t u[5];
+            UseFile **slot, *x;
+            if (!pack_read_at(run_off, u, sizeof u) || u[0] != USE_MAGIC || u[1] != USE_VERSION) bad++;
+            else if (!*(slot = use_file_slot(pack_ix[i].name)) && (x = malloc(sizeof *x))) {
+                memcpy(x->name, pack_ix[i].name, 32);
+                x->next = NULL, x->m.slots = u[2], x->m.attrs = u[3], x->m.fouts = u[4];
+                *slot = x, n++;
+            }
+            i = j;
+            continue;
+        }
+        if (!pack_read_at(run_off, buf, run_bytes)) {
+            bad += (int)(j - i);
+            i = j;
+            continue;
+        }
+        for (uint32_t k = i; k < j; k++) {
+            uint32_t u[5];
+            UseFile **slot, *x;
+            memcpy(u, buf + (size_t)(k - i) * 20, sizeof u);
+            if (u[0] != USE_MAGIC || u[1] != USE_VERSION) {
+                bad++;
+                continue;
+            }
+            if (!*(slot = use_file_slot(pack_ix[k].name)) && (x = malloc(sizeof *x))) {
+                memcpy(x->name, pack_ix[k].name, 32);
+                x->next = NULL, x->m.slots = u[2], x->m.attrs = u[3], x->m.fouts = u[4];
+                *slot = x, n++;
+            }
+        }
+        i = j;
     }
+    free(buf);
     UsePreload st = {0};
     plat_file_list(cache_dir, ".use", use_preload_file, &st);
     n += st.n, bad += st.bad;
@@ -1805,8 +1867,9 @@ static const GfxShader *get_one(const Req *r, int stage, const uint8_t *control,
 // (gfx_spirv.c screen_uv_stage) need it there. An input id does not depend on the translator, so a new translator
 // keeps the table. A torn last record (a crash while appending) is ignored, and the next append overwrites it, so
 // records stay on 40-byte boundaries. note_origin records the origin of every stage it meets (the lowered code pointer
-// is only known there) in the shader and, for an input id not in the table yet, in the file: a shader shared by two
-// stages keeps the first one seen, and the file does not grow on later runs.
+// is only known there) in the shader and, for an input id not in the table yet, in a buffer: a shader shared by two
+// stages keeps the first one seen, and the file does not grow on later runs. The buffer reaches the file in
+// origin_flush, called from gfx_shader_record_flush, vk_pipeline_save and the end of prepare_nvn2.
 #define ORIGIN_SLOTS (1u << 16)
 typedef struct { uint8_t iid[32]; uint64_t origin; } OriginRec;
 static OriginRec *origin_tab;            // open addressing on the first 4 bytes of the id; origin 0 marks a free slot
@@ -1814,7 +1877,10 @@ static uint32_t origin_used;
 static long origin_good;                 // bytes of whole records in the file when it was loaded
 static int origin_read;                  // the file was opened and read: only then may a torn tail be overwritten
 static PlatMutex origin_lock = PLAT_MUTEX_INIT;
+static PlatMutex origin_io = PLAT_MUTEX_INIT;
 static PlatOnce origin_once = PLAT_ONCE_INIT;
+static uint8_t *origin_pend;
+static size_t origin_pend_n, origin_pend_cap;
 
 static OriginRec *origin_slot(const uint8_t iid[32]) {
     uint32_t h;
@@ -1853,40 +1919,66 @@ static void origin_load(void *param) {
     fclose(f);
 }
 
-static void note_origin(const GfxShader *s, const uint8_t *code) {
-    if (!s || __atomic_load_n(&s->origin, __ATOMIC_RELAXED)) return;
-    uint64_t o = nvn2_origin(code);
-    if (!o) return;
+static void note_origin_val(const GfxShader *s, uint64_t o) {
+    if (!s || !o || __atomic_load_n(&s->origin, __ATOMIC_RELAXED)) return;
     __atomic_store_n(&((GfxShader *)s)->origin, o, __ATOMIC_RELAXED);
     plat_once(&origin_once, origin_load, NULL);
     plat_mutex_lock(&origin_lock);
     OriginRec *r = origin_tab && origin_used < ORIGIN_SLOTS * 3 / 4 ? origin_slot(s->iid) : NULL;
     if (r && !r->origin && cache_dir[0]) {
-        static FILE *append;   // kept open: --translate-shaders notes thousands of stages from several threads
-        static int tried;
         origin_put(s->iid, o);
-        if (!tried) {
-            tried = 1;
-            char path[PATH_CAP + 32];
-            snprintf(path, sizeof path, "%s/nvn2-origins.bin", cache_dir);
-            // Not "ab" when the file was read: a torn tail must be overwritten, not appended after. A file that could
-            // not be read (a lock, say) is only appended to, so records already in it are never overwritten, and a
-            // failed seek writes nothing rather than appending after a torn tail.
-            if (origin_read) {
-                append = fopen(path, "r+b");
-                if (append && fseek(append, origin_good, SEEK_SET)) fclose(append), append = NULL;
-            } else {
-                append = fopen(path, "ab");
-            }
+        if (origin_pend_n + 40 > origin_pend_cap) {
+            size_t cap = origin_pend_cap ? origin_pend_cap * 2 : 4096;
+            uint8_t *t = realloc(origin_pend, cap);
+            if (t) origin_pend = t, origin_pend_cap = cap;
         }
-        if (append) {
-            uint8_t buf[40];
-            memcpy(buf, s->iid, 32), memcpy(buf + 32, &o, 8);
-            fwrite(buf, 1, sizeof buf, append);
-            fflush(append);
+        if (origin_pend_n + 40 <= origin_pend_cap) {
+            memcpy(origin_pend + origin_pend_n, s->iid, 32);
+            memcpy(origin_pend + origin_pend_n + 32, &o, 8);
+            origin_pend_n += 40;
         }
     }
     plat_mutex_unlock(&origin_lock);
+}
+
+static void note_origin(const GfxShader *s, const uint8_t *code) {
+    if (s && !__atomic_load_n(&s->origin, __ATOMIC_RELAXED)) note_origin_val(s, nvn2_origin(code));
+}
+
+// Writes the buffered records at origin_good (overwriting a torn tail), or appends when the file was not read.
+static void origin_flush(void) {
+    if (!cache_dir[0]) return;
+    plat_mutex_lock(&origin_io);
+    plat_mutex_lock(&origin_lock);
+    uint8_t *buf = origin_pend;
+    size_t n = origin_pend_n;
+    origin_pend = NULL, origin_pend_n = origin_pend_cap = 0;
+    int use_good = origin_read;
+    long good = origin_good;
+    plat_mutex_unlock(&origin_lock);
+    if (n) {
+        char path[PATH_CAP + 32];
+        snprintf(path, sizeof path, "%s/nvn2-origins.bin", cache_dir);
+        // Not "ab" when the file was read: a torn tail must be overwritten on the first flush, not appended after.
+        FILE *f = use_good ? fopen(path, "r+b") : fopen(path, "ab");
+        if (use_good && f && fseek(f, good, SEEK_SET)) {
+            fclose(f);
+            f = NULL;
+        }
+        if (f) {
+            int ok = fwrite(buf, 1, n, f) == n;
+            ok = fclose(f) == 0 && ok;
+            // Only after a whole write: later flushes then append after it. A failed open or write leaves origin_read
+            // set, so the next flush retries "r+b" at origin_good and never appends after a torn tail.
+            if (ok && use_good) {
+                plat_mutex_lock(&origin_lock);
+                origin_read = 0;
+                plat_mutex_unlock(&origin_lock);
+            }
+        }
+    }
+    free(buf);
+    plat_mutex_unlock(&origin_io);
 }
 
 uint64_t gfx_shader_origin(const GfxShader *s) {
@@ -2195,31 +2287,37 @@ static const GfxShader *translate(const Req *r, int stage, const uint8_t *contro
     return s;
 }
 
-// ---- background translation (gfx_shader_get_async)
-// svc_runtime_limit() workers, one per translator child. A job owns copies of the control section and the code, so the
-// guest may free or rewrite its program while the job waits. A key stays in X.waits while its job is queued or running,
-// and for good when the translation failed, so a failing shader is not sent again on every draw.
+// ---- background translation and disk loading (gfx_shader_get_async)
+// svc_runtime_limit() translation workers (one per translator child) plus LOAD_WORKERS disk-loader threads that
+// serve already-cached packed/loose shaders off the calling thread. A job owns copies of the control section and code,
+// so the guest may free or rewrite its program while the job waits. A key stays in X.waits while its job is queued or
+// running, and for good when the translation failed, so a failing shader is not sent again on every draw.
+#define LOAD_WORKERS 2
 typedef struct XJob {
     struct XJob *next;
     int stage;
     Req r;                                                 // r.c1 points into code
     uint8_t *control, *code;
     GfxShaderAnswers a;
+    uint64_t origin;
 } XJob;
 
 typedef struct XWait {
     struct XWait *next;
     uint8_t key[32];
     int failed;
+    int urgent;
 } XWait;
 
 static struct {
     PlatMutex lock;
-    PlatCond work, done;                         // done: a job finished (gfx_shader_await)
+    PlatCond work, done, load_work;              // done: a job finished (gfx_shader_await)
     XJob *head, *tail;
+    XJob *load_head, *load_tail;
     XWait *waits[256];
     int started;                                           // 1 running, -1 no thread could be created
-} X = {PLAT_MUTEX_INIT, PLAT_COND_INIT, PLAT_COND_INIT};
+    int load_started;
+} X = {PLAT_MUTEX_INIT, PLAT_COND_INIT, PLAT_COND_INIT, PLAT_COND_INIT};
 
 static volatile int64_t n_async;
 
@@ -2246,6 +2344,17 @@ static void note_failed(const uint8_t key[32]) {
     plat_mutex_unlock(&X.lock);
 }
 
+static void job_finish(XJob *j, const GfxShader *s) {
+    plat_mutex_lock(&X.lock);
+    XWait **w = wait_slot(j->r.key), *e = *w;
+    if (e && s) *w = e->next, free(e);
+    else if (e) e->failed = 1;
+    plat_mutex_unlock(&X.lock);
+    plat_cond_broadcast(&X.done);
+    if (s) plat_inc64(&n_async);
+    free(j->control), free(j->code), free(j);
+}
+
 static void xlate_worker(void *arg) {
     (void)arg;
     for (;;) {
@@ -2255,17 +2364,73 @@ static void xlate_worker(void *arg) {
         if (!(X.head = j->next)) X.tail = NULL;
         plat_mutex_unlock(&X.lock);
         const GfxShader *s = translate(&j->r, j->stage, j->control, j->code, &j->a);
-        plat_mutex_lock(&X.lock);
-        XWait **w = wait_slot(j->r.key), *e = *w;
-        if (e && s) *w = e->next, free(e);
-        else if (e) e->failed = 1;
-        plat_mutex_unlock(&X.lock);
-        plat_cond_broadcast(&X.done);
-        if (s) plat_inc64(&n_async);
-        free(j->control), free(j->code), free(j);
+        job_finish(j, s);
     }
     return;
 }
+
+// Caller holds X.lock.
+static void xlate_workers_start_locked(void) {
+    if (X.started) return;
+    int n = 0;
+    for (int i = 0; i < svc_runtime_limit(); i++) {
+        if (plat_thread_spawn(xlate_worker, NULL, "xlate", 0)) n++;
+    }
+    X.started = n ? 1 : -1;
+    if (n) rt_log("gfx_shader: graphics shaders are translated by %d background workers (DKB_XLATE_PROCS)", n);
+    else rt_log("gfx_shader: cannot start the translation workers; translating synchronously");
+}
+
+static void load_worker(void *arg) {
+    (void)arg;
+    for (;;) {
+        plat_mutex_lock(&X.lock);
+        while (!X.load_head) plat_cond_wait(&X.load_work, &X.lock);
+        XJob *j = X.load_head;
+        if (!(X.load_head = j->next)) X.load_tail = NULL;
+        plat_mutex_unlock(&X.lock);
+        GfxShader *loaded = request_disk_load(&j->r, j->r.key, j->r.iid);
+        if (loaded) {
+            plat_inc64(&n_hits);
+            const GfxShader *s = mem_insert(loaded);
+            job_finish(j, s);
+            continue;
+        }
+        plat_mutex_lock(&X.lock);
+        xlate_workers_start_locked();
+        XWait *e = *wait_slot(j->r.key);
+        if (X.started == 1) {
+            if (e && e->urgent) {
+                j->next = X.head;
+                X.head = j;
+                if (!X.tail) X.tail = j;
+            } else {
+                j->next = NULL;
+                if (X.tail) X.tail->next = j;
+                else X.head = j;
+                X.tail = j;
+            }
+            plat_cond_signal(&X.work);
+            plat_mutex_unlock(&X.lock);
+            continue;
+        }
+        plat_mutex_unlock(&X.lock);
+        const GfxShader *s = translate(&j->r, j->stage, j->control, j->code, &j->a);
+        job_finish(j, s);
+    }
+    return;
+}
+
+// Caller holds X.lock.
+static void load_workers_start_locked(void) {
+    if (X.load_started) return;
+    int n = 0;
+    for (int i = 0; i < LOAD_WORKERS; i++) {
+        if (plat_thread_spawn(load_worker, NULL, "shader load", 0)) n++;
+    }
+    X.load_started = n ? 1 : -1;
+}
+
 const GfxShader *gfx_shader_get_async(int stage, const uint8_t *control, const uint8_t *code, uint64_t code_size,
                                       const GfxShaderAnswers *a, int *pending) {
     *pending = 0;
@@ -2288,34 +2453,55 @@ static const GfxShader *get_async_one(Req r, int stage, const uint8_t *control, 
     if (w) return *pending = !failed, NULL;
     paths();
     if (!cache_dir[0]) return fail("no cache directory", NULL);
-    if (r.final && (s = request_disk_load(&r, r.key, r.iid))) return plat_inc64(&n_hits), mem_insert(s);
 
+    // A shader in the disk cache loads on the calling thread, so the draw that asks for it is not skipped for a frame.
+    // DKB_SHADER_LOAD_QUEUE=1 sends the load to the load workers instead (the caller sees it pending).
+    static int load_queue = -1;
+    if (load_queue < 0) { const char *q = cfg_get("DKB_SHADER_LOAD_QUEUE"); load_queue = q && !strcmp(q, "1"); }
+    int lq = r.final && load_queue;
+    if (r.final && !lq && (s = request_disk_load(&r, r.key, r.iid))) return plat_inc64(&n_hits), mem_insert(s);
+
+    uint64_t origin = nvn2_origin(code);
     XJob *j = calloc(1, sizeof *j);
     XWait *e = calloc(1, sizeof *e);
     uint8_t *ctl = malloc(CONTROL_SIZE), *cd = malloc(r.length);
     plat_mutex_lock(&X.lock);
-    if (!X.started) {
-        int n = 0;
-        for (int i = 0; i < svc_runtime_limit(); i++) {
-            if (plat_thread_spawn(xlate_worker, NULL, "xlate", 0)) n++;
-        }
-        X.started = n ? 1 : -1;
-        if (n) rt_log("gfx_shader: graphics shaders are translated by %d background workers (DKB_XLATE_PROCS)", n);
-        else rt_log("gfx_shader: cannot start the translation workers; translating synchronously");
-    }
     XWait **slot = wait_slot(r.key);
     int raced = *slot != NULL;                             // another thread queued it between the checks
-    int queued = !raced && X.started == 1 && j && e && ctl && cd;
+    GfxShader *hit = !raced ? mem_find(r.key) : NULL;
+    if (hit) {
+        plat_mutex_unlock(&X.lock);
+        free(j), free(e), free(ctl), free(cd);
+        return shader_matches_request(hit, &r) ? (plat_inc64(&n_hits), hit) : fail("cached stage contract differs from request", NULL);
+    }
+    int workers_ok = 0;
+    if (!raced) {
+        if (lq) {
+            load_workers_start_locked();
+            workers_ok = X.load_started == 1;
+        } else {
+            xlate_workers_start_locked();
+            workers_ok = X.started == 1;
+        }
+    }
+    int queued = !raced && workers_ok && j && e && ctl && cd;
     if (queued) {
         memcpy(ctl, control, CONTROL_SIZE), memcpy(cd, code, r.length);
-        *j = (XJob){.stage = stage, .r = r, .control = ctl, .code = cd, .a = *a};
+        *j = (XJob){.stage = stage, .r = r, .control = ctl, .code = cd, .a = *a, .origin = origin};
         j->r.c1 = cd + (r.length - r.c1_len);
         memcpy(e->key, r.key, 32);
         *slot = e;
-        if (X.tail) X.tail->next = j;
-        else X.head = j;
-        X.tail = j;
-        plat_cond_signal(&X.work);
+        if (lq) {
+            if (X.load_tail) X.load_tail->next = j;
+            else X.load_head = j;
+            X.load_tail = j;
+            plat_cond_signal(&X.load_work);
+        } else {
+            if (X.tail) X.tail->next = j;
+            else X.head = j;
+            X.tail = j;
+            plat_cond_signal(&X.work);
+        }
     }
     plat_mutex_unlock(&X.lock);
     if (queued) return *pending = 1, NULL;
@@ -2332,6 +2518,17 @@ const GfxShader *gfx_shader_await(int stage, const uint8_t *control, const uint8
     if (!pending || !req_init(&r, stage, control, code, code_size, NULL, a)) return s;
     uint64_t p0 = perf_begin();   // the wait counts as the render thread's translation time
     plat_mutex_lock(&X.lock);
+    XWait *w = *wait_slot(r.key);
+    if (w) w->urgent = 1;
+    for (XJob *j = X.load_head, *prev = NULL; j; prev = j, j = j->next)
+        if (!memcmp(j->r.key, r.key, 32)) {
+            if (prev) {
+                prev->next = j->next;
+                if (X.load_tail == j) X.load_tail = prev;
+                j->next = X.load_head, X.load_head = j;
+            }
+            break;
+        }
     for (XJob *j = X.head, *prev = NULL; j; prev = j, j = j->next)
         if (!memcmp(j->r.key, r.key, 32)) {                // queued: to the front, the worker takes it next
             if (prev) {
@@ -2341,7 +2538,6 @@ const GfxShader *gfx_shader_await(int stage, const uint8_t *control, const uint8
             }
             break;
         }
-    XWait *w;
     while ((w = *wait_slot(r.key)) && !w->failed) plat_cond_wait(&X.done, &X.lock);
     plat_mutex_unlock(&X.lock);
     perf_end(PERF_XLATE, p0);
@@ -2404,9 +2600,13 @@ typedef struct {
     const GfxShader **out;
     uint8_t (*other)[32];                                  // other stored inputs: translated when not cached, not loaded
     size_t n_other;
+    uint8_t (*spv)[32];                                    // keys of the loose <cache>/<key>.spv files (sorted)
+    size_t n_spv;
     volatile int64_t next, done;
     volatile int32_t missing, other_cached;
 } Warm;
+
+static int iid_cmp(const void *x, const void *y);
 
 static void warm_worker(void *arg) {
     Warm *w = arg;
@@ -2418,11 +2618,9 @@ static void warm_worker(void *arg) {
         } else {
             const uint8_t *iid = w->other[i - w->n_named];
             uint8_t key[32];
-            char hex[65], p[PATH_CAP + 80];
             key_of_input(iid, key);
-            key_hex(key, hex);
-            snprintf(p, PATH_CAP + 80, "%s/%s.spv", cache_dir, hex);
-            if (pack_find(PACK_SPV, key) || file_exists(p)) plat_inc32(&w->other_cached);
+            if (pack_find(PACK_SPV, key) || (w->n_spv && bsearch(key, w->spv, w->n_spv, 32, iid_cmp)))
+                plat_inc32(&w->other_cached);
             else gfx_shader_load_input(iid, 1), boot_progress_work(1);   // the start-up screen tells a long start by it
         }
         plat_inc64(&w->done);
@@ -2472,6 +2670,24 @@ static size_t other_inputs(const uint8_t (*named)[32], size_t n_named, uint8_t (
     return *out = l.v, l.n;
 }
 
+static int spv_collect(const char *file, void *ctx) {
+    char name[68];
+    if (strlen(file) != 68) return 1;                      // 64 hex digits + ".spv"
+    memcpy(name, file, 64);
+    memcpy(name + 64, ".in", 4);
+    return in_collect(name, ctx);
+}
+
+// The keys of the loose SPIR-V files in the cache (sorted), from one listing of the folder. The prewarm asked the file
+// system for each of its other stored inputs instead, one file_exists each: on a slow drive, or with an antivirus that
+// looks at every file opened, 24,000 of them held a player's start for six minutes with nothing to translate.
+static size_t spv_keys(uint8_t (**out)[32]) {
+    InList l = {0};
+    plat_file_list(cache_dir, ".spv", spv_collect, &l);
+    if (l.n) qsort(l.v, l.n, 32, iid_cmp);
+    return *out = l.v, l.n;
+}
+
 void gfx_shader_prewarm(const uint8_t (*iids)[32], size_t n, const GfxShader **out, int threads, int procs) {
     paths();
     double t0 = (double)plat_now_ms();
@@ -2483,6 +2699,7 @@ void gfx_shader_prewarm(const uint8_t (*iids)[32], size_t n, const GfxShader **o
     Warm w = {.named = iids, .n_named = n, .out = out};
     w.n_other = other_inputs(sorted, sorted ? n : 0, &w.other);
     free(sorted);
+    if (w.n_other) w.n_spv = spv_keys(&w.spv);
     size_t total = w.n_named + w.n_other;
     boot_progress_step(BOOT_STEP_SHADERS, total);
     threads = threads < 1 ? 1 : threads > 64 ? 64 : threads;
@@ -2503,6 +2720,7 @@ void gfx_shader_prewarm(const uint8_t (*iids)[32], size_t n, const GfxShader **o
            (long)w.missing, w.n_other, (long)w.other_cached, (unsigned long long)((uint64_t)n_xlated - xl0),
            (unsigned long long)((uint64_t)n_failures - fail0), procs, k, (double)plat_now_ms() - t0);
     free(w.other);
+    free(w.spv);
 }
 const uint32_t *gfx_shader_spirv(const GfxShader *s, uint64_t *words) {
     if (words) *words = s->words;
@@ -2569,6 +2787,124 @@ const GfxShader *gfx_shader_instance_c4(const GfxShader *s) {
 }
 
 int gfx_shader_is_variant(const GfxShader *s) { return s && s->variant_of; }
+int gfx_shader_res_stage(const GfxShader *s) { return s->res_stage ? s->res_stage - 1 : s->stage; }
+
+uint32_t gfx_shader_gs_input_locs(const GfxShader *s) {
+    return s && s->stage == GFX_STAGE_GS ? spirv_gs_input_locs(s->spirv, s->words) : ~0u;
+}
+
+// The copies behind vk_exec_draw.c gs_fallback (spirv_gs_fallback.h): of a vertex stage, the one that also stores its
+// position and the outputs at locs to the host buffer; of a geometry stage, its compute form reading them back. Each
+// declares the host buffer one binding past the stage's own as a storage buffer flagged GFX_RES_SSBO_HOST. The compute
+// copy is a GFX_STAGE_CS shader for its layout whose other bindings still resolve the geometry stage's guest
+// resources (gfx_shader_res_stage). One copy for each locs: a vertex stage that feeds geometry stages reading
+// different Locations needs a capture copy for each, since the record stride and fields follow locs.
+enum { GSFB_COPIES_MAX = 16 };
+static const GfxShader *gsfb_find(const GfxShader *s, uint32_t locs, int *n) {
+    int k = 0;
+    for (const GfxShader *c = __atomic_load_n(&s->gsfb, __ATOMIC_ACQUIRE); c;
+         c = __atomic_load_n(&c->gsfb_alt, __ATOMIC_ACQUIRE), k++)
+        if (c->gsfb_locs == locs) return c;
+    if (n) *n = k;
+    return NULL;
+}
+const GfxShader *gfx_shader_gs_fallback(const GfxShader *s, uint32_t locs) {
+    if (!s || s->variant_of || (s->stage != GFX_STAGE_VS && s->stage != GFX_STAGE_GS)) return NULL;
+    const GfxShader *c = gsfb_find(s, locs, NULL);
+    if (c) return c->spirv ? c : NULL;
+    GfxShader *m = (GfxShader *)s;
+    const char *kind = s->stage == GFX_STAGE_VS ? "vertex" : "geometry";
+    plat_mutex_lock(&variant_lock);
+    int have = 0;
+    c = gsfb_find(s, locs, &have);
+    if (!c && have >= GSFB_COPIES_MAX) {
+        rt_log("gfx_shader: the %s stage %016llx asks for a geometry fallback copy past %d: drawn without it",
+               kind, (unsigned long long)s->origin, GSFB_COPIES_MAX);
+        plat_mutex_unlock(&variant_lock);
+        return NULL;
+    }
+    if (!c) {
+        uint32_t binding = 1;
+        for (int k = 0; k < GFX_RES_KINDS; k++)
+            for (int i = 0; i < s->nres[k]; i++) {
+                const GfxShaderRes *r = &s->res[k][i];
+                uint32_t end = r->binding + (r->count ? r->count : 1u);
+                if (end > binding) binding = end;
+            }
+        uint64_t words = 0;
+        int emits = 0;
+        uint32_t *w = s->stage == GFX_STAGE_VS ? spirv_gs_capture_vs(s->spirv, s->words, binding, locs, &words)
+                                               : spirv_gs_compute(s->spirv, s->words, binding, locs, &words, &emits);
+        GfxShader *v = calloc(1, sizeof *v);
+        GfxShaderRes *res = w && v ? malloc(sizeof *res * (size_t)(s->nres[GFX_RES_SSBO] + 1)) : NULL;
+        if (res) {
+            *v = *s;
+            v->next = NULL, v->spirv = w, v->words = words, v->spirv_fnv = 0;
+            v->inst_c4 = NULL, v->inst_c4_state = 2, v->gsfb = NULL, v->variant_of = s;
+            v->gsfb_state = s->stage == GFX_STAGE_VS ? 0 : 2;   // the capture copy's depth stage: not made yet
+            v->gsfb_emits = emits, v->gsfb_copy = 1;
+            if (s->nres[GFX_RES_SSBO]) memcpy(res, s->res[GFX_RES_SSBO], sizeof *res * (size_t)s->nres[GFX_RES_SSBO]);
+            res[s->nres[GFX_RES_SSBO]] = (GfxShaderRes){.set = 0, .binding = (uint16_t)binding, .slot = -1,
+                                                        .flags = 1 | GFX_RES_SSBO_HOST, .cbuf_slot = -1, .count = 1};
+            v->res[GFX_RES_SSBO] = res, v->nres[GFX_RES_SSBO]++;
+            if (s->stage == GFX_STAGE_GS) {
+                v->stage = GFX_STAGE_CS, v->res_stage = 1 + GFX_STAGE_GS, v->has_c0 = 0;
+                v->in_mask = v->out_mask = 0;
+                v->local[0] = GSFB_LOCAL_SIZE, v->local[1] = v->local[2] = 1;
+            }
+        } else if (v) {
+            free(w);   // a refused set: a copy with no spirv, so the refusal is not retried
+            memset(v, 0, sizeof *v);
+            v->variant_of = s, v->gsfb_copy = 1;
+            rt_log("gfx_shader: the %s stage %016llx cannot be rewritten for the geometry fallback (Locations %08x)",
+                   kind, (unsigned long long)s->origin, locs);
+        }
+        if (v) {
+            v->gsfb_locs = locs, v->gsfb_alt = NULL;
+            if (have && v->spirv)
+                rt_log("gfx_shader: the %s stage %016llx gets geometry fallback copy %d, for Locations %08x",
+                       kind, (unsigned long long)s->origin, have + 1, locs);
+            GfxShader **tail = &m->gsfb;
+            while (*tail) tail = &(*tail)->gsfb_alt;
+            __atomic_store_n(tail, v, __ATOMIC_RELEASE);
+        }
+        c = v;
+    }
+    plat_mutex_unlock(&variant_lock);
+    return c && c->spirv ? c : NULL;
+}
+// The depth pass's vertex stage (spirv_gs_depth_vs) for the vertex-capture copy cap and the compute copy cs, made on
+// first use. A copy of cap that keeps its resource list, so the pass binds what the capture pass binds (the host buffer
+// among them), with no outputs. NULL when cs does not store its emits.
+const GfxShader *gfx_shader_gs_fallback_depth(const GfxShader *cap, const GfxShader *cs) {
+    if (!cap || !cs || !cap->gsfb_copy || cap->stage != GFX_STAGE_VS || !cs->gsfb_emits) return NULL;
+    int st = __atomic_load_n(&cap->gsfb_state, __ATOMIC_ACQUIRE);
+    if (st) return st == 1 ? cap->gsfb : NULL;
+    GfxShader *m = (GfxShader *)cap;
+    plat_mutex_lock(&variant_lock);
+    if (!m->gsfb_state) {
+        int binding = -1;
+        for (int i = 0; i < cap->nres[GFX_RES_SSBO]; i++)
+            if (cap->res[GFX_RES_SSBO][i].flags & GFX_RES_SSBO_HOST) binding = cap->res[GFX_RES_SSBO][i].binding;
+        uint64_t words = 0;
+        uint32_t *w = binding >= 0 ? spirv_gs_depth_vs((uint32_t)binding, &words) : NULL;
+        GfxShader *v = w ? malloc(sizeof *v) : NULL;
+        if (v) {
+            *v = *cap;
+            v->next = NULL, v->spirv = w, v->words = words, v->spirv_fnv = 0;
+            v->gsfb = NULL, v->gsfb_state = 2, v->out_mask = 0;
+            m->gsfb = v;
+        } else {
+            free(w);
+        }
+        __atomic_store_n(&m->gsfb_state, v ? 1 : 2, __ATOMIC_RELEASE);
+        if (!v) rt_log("gfx_shader: the depth pass of the geometry fallback has no vertex stage");
+    }
+    plat_mutex_unlock(&variant_lock);
+    return cap->gsfb_state == 1 ? cap->gsfb : NULL;
+}
+int gfx_shader_is_gs_fallback(const GfxShader *s) { return s && s->gsfb_copy; }
+
 const GfxShaderGeometry *gfx_shader_geometry(const GfxShader *s) { return s->stage == GFX_STAGE_GS ? &s->geometry : NULL; }
 
 int gfx_shader_resources(const GfxShader *s, int kind, const GfxShaderRes **res) {
@@ -2858,21 +3194,24 @@ static PlatMutex rec_io = PLAT_MUTEX_INIT;   // the record files: appends in ord
 void gfx_shader_record_flush(int force) {
     static volatile int64_t last;
     int64_t now = (int64_t)plat_now_ms();
-    if (!RC.on || (!force && now - last < 2000)) return;
+    if (!force && now - last < 2000) return;
     last = now;
-    // The files are written outside RC.lock, which the render thread takes to record a new answer.
-    plat_mutex_lock(&rec_io);
-    plat_mutex_lock(&RC.lock);
-    Bytes ans = RC.ans, prg = RC.prg;
-    RC.ans = (Bytes){0}, RC.prg = (Bytes){0};
-    uint64_t total = RC.pairs.n, added = RC.pairs_new;
-    plat_mutex_unlock(&RC.lock);
-    if (prg.n && !rec_append(RC.prg_path, "TOTKSPRG", PRG_VERSION, 0, &prg)) rt_log("gfx_shader: cannot write %s", RC.prg_path);
-    if (ans.n && !rec_append(RC.ans_path, "TOTKSANS", ANS_VERSION, ANS_REC, &ans)) rt_log("gfx_shader: cannot write %s", RC.ans_path);
-    plat_mutex_unlock(&rec_io);
-    if (ans.n) rt_log("gfx_shader: answers: %zu new records appended (%llu new this run, %llu recorded)", ans.n / ANS_REC,
-                      (unsigned long long)added, (unsigned long long)total);
-    free(ans.p), free(prg.p);
+    if (RC.on) {
+        // The files are written outside RC.lock, which the render thread takes to record a new answer.
+        plat_mutex_lock(&rec_io);
+        plat_mutex_lock(&RC.lock);
+        Bytes ans = RC.ans, prg = RC.prg;
+        RC.ans = (Bytes){0}, RC.prg = (Bytes){0};
+        uint64_t total = RC.pairs.n, added = RC.pairs_new;
+        plat_mutex_unlock(&RC.lock);
+        if (prg.n && !rec_append(RC.prg_path, "TOTKSPRG", PRG_VERSION, 0, &prg)) rt_log("gfx_shader: cannot write %s", RC.prg_path);
+        if (ans.n && !rec_append(RC.ans_path, "TOTKSANS", ANS_VERSION, ANS_REC, &ans)) rt_log("gfx_shader: cannot write %s", RC.ans_path);
+        plat_mutex_unlock(&rec_io);
+        if (ans.n) rt_log("gfx_shader: answers: %zu new records appended (%llu new this run, %llu recorded)", ans.n / ANS_REC,
+                          (unsigned long long)added, (unsigned long long)total);
+        free(ans.p), free(prg.p);
+    }
+    origin_flush();
 }
 
 // ---- preparation from record files: the answers met in play (DKB_TEST_PREPARE_SHADERS=1) or the seed that
@@ -3181,6 +3520,7 @@ static int prepare_nvn2(const char *path, const char *dir, int threads, int proc
     rt_log("%s", msg);
     printf("%s\n", msg);
     free(p.rec), free(buf);
+    origin_flush();
     return 0;
 }
 

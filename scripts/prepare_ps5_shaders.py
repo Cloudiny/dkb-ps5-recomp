@@ -580,9 +580,6 @@ void perf_end(int kind, uint64_t t0) { (void)kind; (void)t0; }
 void boot_progress_step(const char *label, uint64_t total) { (void)label; (void)total; }
 void boot_progress_add(uint64_t delta) { (void)delta; }
 void boot_progress_work(const char *what) { (void)what; }
-uint32_t *spirv_instance_c4(const uint32_t *words, uint64_t n, uint64_t *out_n) {
-    (void)words; (void)n; if (out_n) *out_n = 0; return NULL;
-}
 int SDL_SetClipboardText(const char *text) { (void)text; return 0; }
 
 typedef struct {
@@ -849,6 +846,8 @@ def build_ps5_shader_prep_tool(
     c_srcs = [
         stub_c,
         up_runtime / "gfx_shader.c",
+        up_runtime / "spirv_gs_fallback.c",
+        up_runtime / "spirv_instance_c4.c",
         up_runtime / "sha256.c",
         up_runtime / "cfg.c",
         up_runtime / "platform" / "linux.c",

@@ -32,7 +32,9 @@
 #include "temporal_idle.h"
 #include "vk.h"
 #include "vk_exec.h"
+#include "vk_objmv.h"
 #include "vk_spec.h"
+#include "vk_dlssg.h"
 
 #include "dlss_mv_spv.h"
 
@@ -46,7 +48,7 @@ typedef uint32_t NgxResult;
 #define NGX_FAILED(r) (((r) & 0xFFF00000u) == 0xBAD00000u)
 enum { NGX_VERSION_API = 0x15, NGX_FEATURE_SUPER_SAMPLING = 1 };
 enum { Q_MAX_PERF, Q_BALANCED, Q_MAX_QUALITY, Q_ULTRA_PERF, Q_ULTRA_QUALITY, Q_DLAA };
-enum { F_MV_LOW_RES = 1 << 1, F_AUTO_EXPOSURE = 1 << 6 };
+enum { F_IS_HDR = 1 << 0, F_MV_LOW_RES = 1 << 1, F_AUTO_EXPOSURE = 1 << 6 };
 enum { PRESET_K = 11, PRESET_L = 12, PRESET_M = 13 };   // NGX render preset hints
 typedef struct NgxParam NgxParam;
 typedef struct {   // NVSDK_NGX_Resource_VK holding an image view (the larger member of its union)
@@ -66,7 +68,11 @@ typedef NgxResult (*PfnParams)(NgxParam **);
 typedef NgxResult (*PfnCreate)(VkDevice, VkCommandBuffer, uint32_t, NgxParam *, NgxHandle **);
 typedef NgxResult (*PfnEvaluate)(VkCommandBuffer, const NgxHandle *, const NgxParam *, void *);
 typedef NgxResult (*PfnRelease)(NgxHandle *);
-typedef NgxResult (*PfnShutdown)(VkDevice);
+// _nvngx.dll's Shutdown1 takes a second argument that NVIDIA's header leaves out (its static library passes it): an
+// out pointer through which the DLL stores how many NGX instances are left, unconditionally. Called with the
+// device alone it writes through whatever the second argument register holds (dkb.exe crashed in the D3D12 one
+// writing address 0), so every call passes the address of a scratch value.
+typedef NgxResult (*PfnShutdown)(VkDevice, unsigned *left);
 typedef NgxResult (*PfnDestroy)(NgxParam *);
 
 static HMODULE dll;
@@ -98,6 +104,7 @@ static struct {
     VmaAllocation mv_a, depth_a;
     VkImageView mv_v, depth_v;
     uint32_t iw, ih;   // the size of mv and depth
+    int hdr;     // NVSDK_NGX_DLSS_Feature_Flags_IsHDR (pre-tonemap linear HDR)
     int fresh;   // created since the last evaluation: no history
 } F;
 
@@ -172,11 +179,14 @@ int vk_dlss_wanted(void) {
     return w && state >= 0;
 }
 
-// Before the instance: finds _nvngx.dll and asks it for its extensions.
-static int load(void) {
-    static int tried;
-    if (tried) return dll != NULL;
-    tried = 1;
+// The driver's _nvngx.dll, found through the registry keys NVIDIA's header-only loader reads. Shared with the D3D12
+// side (vk_dlssg.cpp), so it is loaded once and never freed. Today its callers run one at a time (load at instance
+// creation on the boot thread, vk_dlssg.cpp start_on later on the present thread); the one-time init keeps it right for any caller.
+static HMODULE ngx_core;
+static const char *ngx_core_missing;
+
+static BOOL CALLBACK find_ngx_core(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once, (void)param, (void)ctx;
     wchar_t path[MAX_PATH + 16];
     static const wchar_t *const keys[][2] = {
         {L"System\\CurrentControlSet\\Services\\nvlddmkm\\Parameters\\NGXCore", L"NGXPath"},
@@ -188,18 +198,38 @@ static int load(void) {
         DWORD size = MAX_PATH * sizeof(wchar_t);
         found = RegGetValueW(HKEY_LOCAL_MACHINE, keys[i][0], keys[i][1], RRF_RT_REG_SZ, NULL, path, &size) == ERROR_SUCCESS;
     }
-    if (!found) return fail("no NVIDIA NGX core in the registry (no NVIDIA driver?)");
-    wcscat(path, L"\\_nvngx.dll");
-    dll = LoadLibraryExW(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
-    if (!dll) return fail("the driver's _nvngx.dll does not load");
+    if (!found) {
+        ngx_core_missing = "no NVIDIA NGX core in the registry (no NVIDIA driver?)";
+    } else {
+        wcscat(path, L"\\_nvngx.dll");
+        ngx_core = LoadLibraryExW(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+        if (!ngx_core) ngx_core_missing = "the driver's _nvngx.dll does not load";
+    }
+    return TRUE;   // a missing core is an answer too: it is not looked for again
+}
+
+void *vk_ngx_core(const char **why) {
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce(&once, find_ngx_core, NULL, NULL);
+    if (!ngx_core && why) *why = ngx_core_missing;
+    return ngx_core;
+}
+
+// Before the instance: finds _nvngx.dll and asks it for its extensions.
+static int load(void) {
+    static int tried;
+    if (tried) return dll != NULL;
+    tried = 1;
+    const char *why = NULL;
+    dll = vk_ngx_core(&why);
+    if (!dll) return fail(why);
 #define GET(v, name) (v = (__typeof__(v))(void *)GetProcAddress(dll, name)) != NULL
     PfnRequired required;
     if (!(GET(required, "NVSDK_NGX_VULKAN_RequiredExtensions") && GET(ngx_init, "NVSDK_NGX_VULKAN_Init_Ext2") &&
           GET(ngx_caps, "NVSDK_NGX_VULKAN_GetCapabilityParameters") && GET(ngx_alloc, "NVSDK_NGX_VULKAN_AllocateParameters") &&
           GET(ngx_create, "NVSDK_NGX_VULKAN_CreateFeature1") && GET(ngx_eval, "NVSDK_NGX_VULKAN_EvaluateFeature") &&
           GET(ngx_release, "NVSDK_NGX_VULKAN_ReleaseFeature"))) {
-        FreeLibrary(dll);
-        dll = NULL;
+        dll = NULL;   // the core stays loaded for vk_dlssg.cpp
         return fail("_nvngx.dll lacks an export DLSS needs");
     }
     GET(ngx_shutdown, "NVSDK_NGX_VULKAN_Shutdown1");
@@ -268,7 +298,8 @@ static int init(void) {
     if (why[0]) {
         if (params && ngx_destroy) ngx_destroy(params);
         params = NULL;
-        if (ngx_shutdown) ngx_shutdown(c->device);
+        unsigned left;
+        if (ngx_shutdown) ngx_shutdown(c->device, &left);
         return fail(why);
     }
     state = 1;
@@ -300,7 +331,7 @@ static VkImageView view(VkImage img, VkFormat fmt, VkImageUsageFlags usage) {
 }
 
 // A w x h image of fmt in GENERAL, cleared to zero by commands recorded into cb (through the recorder, before it
-// drains). extra: usage besides sampling and the clear (storage for the motion vectors).
+// drains). extra: usage besides sampling and the clear (storage and copies for the motion vectors).
 static int zero_image(VkCommandBuffer cb, VkFormat fmt, uint32_t w, uint32_t h, VkImageUsageFlags extra, VkImage *img,
                       VmaAllocation *a, VkImageView *v) {
     VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = fmt,
@@ -342,7 +373,11 @@ static void full_barrier(VkCommandBuffer cb) {
 static int inputs_images(VkCommandBuffer cb, uint32_t ow, uint32_t oh) {
     if (F.mv && F.depth && F.iw == ow && F.ih == oh) return 1;
     drop_inputs();
-    if (!zero_image(cb, VK_FORMAT_R16G16_SFLOAT, ow, oh, VK_IMAGE_USAGE_STORAGE_BIT, &F.mv, &F.mv_a, &F.mv_v) ||
+    // the motion vectors are also copied out, into the image DLSS Frame Generation shares with D3D12 (vk_dlssg.cpp),
+    // and with DKB_OBJMV=2 and up drawn into as well (vk_objmv_pass.c)
+    VkImageUsageFlags mv_usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    if (vk_objmv_mode >= VK_OBJMV_MODE_VECTORS) mv_usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (!zero_image(cb, VK_FORMAT_R16G16_SFLOAT, ow, oh, mv_usage, &F.mv, &F.mv_a, &F.mv_v) ||
         !zero_image(cb, VK_FORMAT_R32_SFLOAT, ow, oh, 0, &F.depth, &F.depth_a, &F.depth_v)) {
         drop_inputs();
         return 0;
@@ -617,7 +652,7 @@ static int preset_for(int q) {
 }
 
 // The creation parameters of a feature for inputs up to w x h -> ow x oh in mode q.
-static void create_params(uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, int q) {
+static void create_params(uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, int q, int hdr) {
     int p = preset_for(Q_MAX_QUALITY);   // every mode's hint but Ultra Performance's; NGX takes the one of mode q
     set_u(params, "CreationNodeMask", 1);
     set_u(params, "VisibilityNodeMask", 1);
@@ -626,7 +661,7 @@ static void create_params(uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, int 
     set_u(params, "OutWidth", ow);
     set_u(params, "OutHeight", oh);
     set_i(params, "PerfQualityValue", q);
-    set_i(params, "DLSS.Feature.Create.Flags", F_MV_LOW_RES | F_AUTO_EXPOSURE);
+    set_i(params, "DLSS.Feature.Create.Flags", F_MV_LOW_RES | F_AUTO_EXPOSURE | (hdr ? F_IS_HDR : 0));
     set_i(params, "DLSS.Enable.Output.Subrects", 0);
     set_u(params, "DLSS.Hint.Render.Preset.DLAA", (uint32_t)p);
     set_u(params, "DLSS.Hint.Render.Preset.Quality", (uint32_t)p);
@@ -644,9 +679,9 @@ static void create_params(uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, int 
 // crosses into or out of Ultra Performance makes a new feature too, as does a change of dlss_preset; between the other
 // modes only the mode's name in the log differs.
 // 1 ready; 0 nothing recorded by NGX; -1 NGX failed after it may have recorded into cb.
-static int feature(VkCommandBuffer cb, uint64_t fence, uint32_t w, uint32_t h, uint32_t ow, uint32_t oh) {
+static int feature(VkCommandBuffer cb, uint64_t fence, uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, int hdr) {
     int q = quality(w, ow), preset = preset_for(q);
-    if (F.h && F.ow == ow && F.oh == oh && F.preset == preset) return 1;
+    if (F.h && F.ow == ow && F.oh == oh && F.preset == preset && F.hdr == hdr) return 1;
     reap();
     if (F.h) {
         int i = 0;
@@ -656,7 +691,7 @@ static int feature(VkCommandBuffer cb, uint64_t fence, uint32_t w, uint32_t h, u
         F.h = NULL;
         drop_inputs();
     }
-    create_params(ow, oh, ow, oh, q);
+    create_params(ow, oh, ow, oh, q, hdr);
     if (!inputs_images(cb, ow, oh)) return fail("its zero motion-vector and depth images could not be made");
     rec_drain();   // NGX records into cb on this thread: everything queued for the recorder first
     uint64_t ph = perf_ph_begin_cpu();   // DKB_TRACE=perf: a part of the replay (perf.c ph_frame)
@@ -670,10 +705,10 @@ static int feature(VkCommandBuffer cb, uint64_t fence, uint32_t w, uint32_t h, u
         fail(why);
         return -1;
     }
-    F.w = ow, F.h_ = oh, F.ow = ow, F.oh = oh, F.q = q, F.preset = preset, F.fresh = 1;
+    F.w = ow, F.h_ = oh, F.ow = ow, F.oh = oh, F.q = q, F.preset = preset, F.hdr = hdr, F.fresh = 1;
     static const char *const names[] = {"Performance", "Balanced", "Quality", "Ultra Performance", "Ultra Quality", "DLAA"};
-    rt_log("dlss: %s %ux%u -> %ux%u, preset %c (made for inputs up to %ux%u)", names[q], w, h, ow, oh,
-           'A' + preset - 1, ow, oh);
+    rt_log("dlss: %s%s %ux%u -> %ux%u, preset %c (made for inputs up to %ux%u)", hdr ? "HDR " : "", names[q], w, h, ow,
+           oh, 'A' + preset - 1, ow, oh);
     return 1;
 }
 
@@ -707,8 +742,9 @@ int vk_dlss_warm(VkCommandBuffer cb, uint64_t fence) {
         if (rt_game_version) res_wanted(out);
         else dkb_wide_upscale_output(out);   // Bananza: the display, or 2/3 of it with 3.2.0's own image scale
     }
+    const int pre_hdr = vk_pre_tonemap_active();
     if (out[0] >= 32 && out[1] >= 32) {
-        int made = feature(cb, fence, out[0] * 2 / 3, out[1] * 2 / 3, out[0], out[1]);   // a Quality input: preset K
+        int made = feature(cb, fence, out[0] * 2 / 3, out[1] * 2 / 3, out[0], out[1], pre_hdr);   // a Quality input: preset K
         // The motion pass's pipeline too, which the first temporal frame made otherwise: 11 to 12 ms of "temporal
         // inputs" in the Hilltop Layer's first frame (DKB_TRACE=perf), once per process.
         if (made > 0) mv_init();
@@ -725,7 +761,7 @@ int vk_dlss_warm(VkCommandBuffer cb, uint64_t fence) {
     int slot = 0;
     while (slot < GRAVE && grave[slot].h) slot++;
     if (slot == GRAVE) return 0;   // nowhere to release it from; the game's first upscale makes the first feature
-    create_params(1280, 720, 1920, 1080, Q_MAX_QUALITY);
+    create_params(1280, 720, 1920, 1080, Q_MAX_QUALITY, pre_hdr);
     rec_drain();   // NGX records into cb on this thread
     NgxHandle *h = NULL;
     NgxResult r = ngx_create(vk_ctx()->device, cb, NGX_FEATURE_SUPER_SAMPLING, params, &h);
@@ -767,6 +803,7 @@ int vk_temporal_inputs(VkCommandBuffer cb, uint32_t w, uint32_t h, uint32_t ow, 
     t->temporal = temporal;
     if (temporal) {
         for (int i = 0; i < 16; i++) t->vp[i] = S.cam[12 + i], t->proj[i] = S.cam[28 + i];
+        memcpy(t->view, S.cam, sizeof t->view);
         double ci[16], m[16];
         if (prev && !fresh && !camera_cut(S.cam, J.prev_view) && inv4(t->vp, ci)) {
             for (int r = 0; r < 4; r++)
@@ -776,6 +813,11 @@ int vk_temporal_inputs(VkCommandBuffer cb, uint32_t w, uint32_t h, uint32_t ow, 
                     m[r * 4 + k] = v;
                 }
             mv_pass(cb, zv, m, w, h, t->jx, t->jy);
+            // DKB_OBJMV: the rigid, terrain and skinned draws that moved by themselves get their own motion over the
+            // camera's, when the last camera is the frame just before (the store pairs a draw with that frame only)
+            if (vk_objmv_on && frames_now() - J.frame == 1)
+                vk_objmv_pass(cb, t, J.prev_vp, zv, &S.z, S.zlevel, S.zlayer, w, h, frames_now() + 1);
+            memcpy(t->to_prev, m, sizeof t->to_prev);
             t->reset = 0;
         } else {
             mv_zero(cb);
@@ -805,8 +847,16 @@ void vk_temporal_done(const VkTemporalIn *t, uint32_t w, uint32_t h, uint32_t ow
     vk_fsr3fi_note(t, w, h);   // AMD's frame interpolation takes the same depth and motion at this frame's present
 }
 
+void vk_dlss_reset_history(void) {
+    S.have = 0;
+    J.used = 0;
+    J.prev_ok = 0;
+    jdepth_set(VK_NULL_HANDLE);
+}
+
 #ifdef _WIN32
-int vk_dlss_record(VkCommandBuffer cb, uint64_t fence, const VkTexImage *in, const VkTexImage *out) {
+static int dlss_eval_impl(VkCommandBuffer cb, uint64_t fence, const VkTexImage *in, const VkTexImage *out, int hdr,
+                          int note_hudless) {
     // The setting is live: fsr or bilinear chosen while the game runs turns DLSS off here (the extensions stay).
     if (!vk_dlss_wanted() || strcmp(cfg_value("DKB_UPSCALER"), "dlss") || !init()) return 0;
     uint32_t w = in->width, h = in->height, ow = out->width, oh = out->height;
@@ -822,7 +872,7 @@ int vk_dlss_record(VkCommandBuffer cb, uint64_t fence, const VkTexImage *in, con
         vk_defer_view(iv), vk_defer_view(ov);
         return fail("no sampled view of the input or storage view of the output");
     }
-    int made = feature(cb, fence, w, h, ow, oh);
+    int made = feature(cb, fence, w, h, ow, oh, hdr);
     if (made <= 0) {
         vk_defer_view(iv), vk_defer_view(ov);
         return made;
@@ -865,6 +915,7 @@ int vk_dlss_record(VkCommandBuffer cb, uint64_t fence, const VkTexImage *in, con
     ph = perf_ph_begin_cpu();
     NgxResult r = ngx_eval(cb, F.h, params, NULL);
     perf_ph_end(PERF_PH_DLSS_EVAL, ph);
+    if (vk_objmv_on && !NGX_FAILED(r)) vk_objmv_view(cb, &t, w, h, ov, ow, oh);   // DKB_OBJMV=3: the vectors shown
     vk_defer_view(iv), vk_defer_view(ov);
     if (NGX_FAILED(r)) {
         char why[64];
@@ -875,18 +926,49 @@ int vk_dlss_record(VkCommandBuffer cb, uint64_t fence, const VkTexImage *in, con
     }
     F.fresh = 0;
     vk_temporal_done(&t, w, h, ow);
-    vk_fsr3fi_note_picture(cb, out);   // the picture before the game's HUD, for AMD's frame interpolation
+    if (note_hudless) vk_fsr3fi_note_picture(cb, out);   // the picture before the game's HUD, for AMD's frame interpolation
     // A summary at the first evaluation and then every 1800 (half a minute of DLSS at 60 fps; the game skips its
     // upscaler, and DLSS with it, while it renders at the output size). The projection's z column shows an off-centre
     // or jittered frustum of the game's own.
     uint64_t n = J.temporal + J.spatial;
     if (n == 1 || n % 1800 == 0) {
-        rt_log("dlss: %llu frames upscaled by present %llu, %llu with depth and camera motion, %llu spatial (no scene "
-               "depth at the input size), %llu history resets; jitter %.3f %.3f, projection z column %.5f %.5f",
-               (unsigned long long)(J.temporal + J.spatial), (unsigned long long)J.frame, (unsigned long long)J.temporal,
-               (unsigned long long)J.spatial, (unsigned long long)J.resets, jx, jy, S.cam[30], S.cam[34]);
+        rt_log("dlss: %s(%ux%u -> %ux%u) %llu frames upscaled by present %llu, %llu with depth and camera motion, "
+               "%llu spatial (no scene depth at the input size), %llu history resets; jitter %.3f %.3f, projection z column %.5f %.5f",
+               hdr ? "HDR " : "", w, h, ow, oh, (unsigned long long)(J.temporal + J.spatial),
+               (unsigned long long)J.frame, (unsigned long long)J.temporal, (unsigned long long)J.spatial,
+               (unsigned long long)J.resets, jx, jy, S.cam[30], S.cam[34]);
     }
     return 1;
+}
+
+int vk_dlss_record(VkCommandBuffer cb, uint64_t fence, const VkTexImage *in, const VkTexImage *out) {
+    if (vk_pre_tonemap_active()) return 0;
+    return dlss_eval_impl(cb, fence, in, out, 0, 1);
+}
+
+int vk_dlss_record_pre_tonemap(VkCommandBuffer cb, uint64_t fence, const VkTexImage *in, const VkTexImage *out) {
+    if (!cb || !in || !out || !in->image || !out->image) return 0;
+    vk_sidecar_ensure_general(cb, out->image);
+    vk_sidecar_barrier(cb, in->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                           VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
+                           VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+    vk_sidecar_barrier(cb, out->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                       VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                       VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                       VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+    int r = dlss_eval_impl(cb, fence, in, out, 1, 0);
+    if (r > 0) {
+        vk_sidecar_barrier(cb, out->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                               VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                           VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
+    }
+    return r;
 }
 
 #endif   // _WIN32
@@ -935,6 +1017,7 @@ static void dlss_idle_release(uint64_t fence) { (void)fence; }
 static void inputs_idle_release(void) {
     vk_fsr3fi_note(NULL, 0, 0);
     drop_inputs();
+    vk_reactive_idle_release("no upscaler chosen");   // the mask images go only here when FSR 3.1 holds none
     rt_log("temporal: no upscaler chosen for %u frames: the motion-vector and depth images let go; the next upscale "
            "makes them again", TEMPORAL_IDLE_FRAMES);
 }
@@ -971,9 +1054,11 @@ void vk_dlss_release(void) {   // device idle
         if (F.mv) vmaDestroyImage(c->vma, F.mv, F.mv_a);
         if (F.depth) vmaDestroyImage(c->vma, F.depth, F.depth_a);
         mv_release(c->device);
+        vk_reactive_release();   // the reactive mask is made from these inputs
 #ifdef _WIN32
         if (params && ngx_destroy) ngx_destroy(params);
-        if (params && ngx_shutdown) ngx_shutdown(c->device);
+        unsigned left;
+        if (params && ngx_shutdown) ngx_shutdown(c->device, &left);
 #endif
     }
     memset(&F, 0, sizeof F);
@@ -991,9 +1076,14 @@ void vk_dlss_release(void) {   // device idle
 #ifndef _WIN32   // NGX is Windows-only here
 
 int vk_dlss_wanted(void) { return 0; }
+void *vk_ngx_core(const char **why) { if (why) *why = "NGX is Windows only"; return NULL; }
 int vk_dlss_instance_exts(const char **out, int max) { (void)out, (void)max; return 0; }
 int vk_dlss_device_exts(const char **out, int max) { (void)out, (void)max; return 0; }
 int vk_dlss_record(VkCommandBuffer cb, uint64_t fence, const VkTexImage *in, const VkTexImage *out) {
+    (void)cb, (void)fence, (void)in, (void)out;
+    return 0;
+}
+int vk_dlss_record_pre_tonemap(VkCommandBuffer cb, uint64_t fence, const VkTexImage *in, const VkTexImage *out) {
     (void)cb, (void)fence, (void)in, (void)out;
     return 0;
 }

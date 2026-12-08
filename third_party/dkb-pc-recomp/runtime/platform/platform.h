@@ -222,8 +222,11 @@ int plat_mem_protect(uint64_t addr, uint64_t n, int prot); // committed pages on
 // gets the end of the run of pages in the same state, at most limit.
 int plat_mem_state(uint64_t addr, uint64_t limit, uint64_t *end);
 // The pages of a watched reservation written since the last reset, up to max page addresses into pages, in address
-// order; reset: those reported start over as unwritten. UINT64_MAX when writes to the range are not tracked.
-uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int reset);
+// order. UINT64_MAX when writes to the range are not tracked. how: PLAT_WW_RESET makes the pages reported start over
+// as unwritten; PLAT_WW_FAST added asks for the cheaper query that may report pages never written (Linux only,
+// linux.c; the others ignore it).
+enum { PLAT_WW_RESET = 1, PLAT_WW_FAST = 2 };
+uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int how);
 // Before the host itself writes many pages of a watched reservation: marks [addr, addr+n) written at once, so the
 // writes that follow take no fault each (Linux: one ioctl instead of a write-protection fault per page). The pages
 // report as written at the next plat_mem_written, as they would after the writes. A no-op where a watched write
@@ -420,6 +423,9 @@ static inline char *plat_last_sep(const char *path) {
 }
 // Environment variable as UTF-8 into out; its length, or 0 when unset, empty or too long for cap.
 size_t plat_getenv(const char *name, char *out, size_t cap);
+// The firmware's identity strings as UTF-8 (each cap 64): system vendor, product name, board vendor, board name. An
+// unknown one is "". Linux reads /sys/class/dmi/id, Windows the BIOS registry key, macOS gives none.
+void plat_firmware_ids(char sys_vendor[64], char product[64], char board_vendor[64], char board[64]);
 // The user's UI language as a BCP-47 tag ("ru-RU", "en-US"); "" when the system gives none. Valid for the process.
 const char *plat_ui_language(void);
 // The user's regional format (locale) as a BCP-47 tag; "" when the system gives none. Valid for the process.
