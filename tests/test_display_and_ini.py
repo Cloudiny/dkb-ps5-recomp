@@ -395,3 +395,29 @@ def test_ps5_default_ini_is_1440p_no_splash_and_menu_has_no_pc_controls() -> Non
     # Clean PS5 Shell exit via sceSystemServiceLoadExec("exit", NULL) avoids CE-108255-1
     plat_c = (PROJECT_ROOT / "ps5" / "dkb_platform_ps5.c").read_text(encoding="utf-8")
     assert 'sceSystemServiceLoadExec("exit", NULL)' in plat_c
+
+    # Rule 14 attribution + v0.6.0 PS5 menu controls & safe defaults
+    assert "github.com/Cloudiny" in menu_cpp
+    assert "PS5 PORT // GITHUB.COM/CLOUDINY" in menu_cpp
+    for token in (
+        '"DKB_OBJMV"',
+        '"DKB_REACTIVE_MASK"',
+        '"DKB_FSR3_SHARPNESS"',
+        '"DKB_LOD_BIAS"',
+        '"DKB_REPLAY_THREADS"',
+        '"DKB_FOV"',
+        '"DKB_AMIIBO"',
+        '"pt-BR"',
+        '"pl"',
+        'rt_patch_set("dkbtall")',
+        'ov_nfp_folders',
+        'ov_nfp_tags',
+        'cfg_set("DKB_OBJMV", "2")',
+        'cfg_set("DKB_REACTIVE_MASK", "on")',
+        'cfg_set("DKB_FSR3_SHARPNESS", "0")',
+        'cfg_set("DKB_FSR3_SHADING_CHANGE", "100")',
+        'cfg_set("DKB_LOD_BIAS", "amd")',
+        'cfg_set("DKB_MUTEX_SPIN", "0")',
+        'cfg_set("DKB_REPLAY_THREADS", "0")',
+    ):
+        assert token in menu_cpp, f"Missing expected v0.6.0 menu token in dkb_menu_ps5.cpp: {token}"

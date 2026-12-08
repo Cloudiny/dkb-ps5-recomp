@@ -20,6 +20,7 @@ static const char *const kPs5TextEn[UI_TEXT_COUNT] = {
     [UI_MENU_TAB_GAME] = "Game",
     [UI_MENU_TAB_SOUND] = "Sound",
     [UI_MENU_TAB_CONTROLS] = "Controls",
+    [UI_MENU_TAB_AMIIBO] = "Amiibo",
     [UI_MENU_CONTINUE] = "Resume",
     [UI_MENU_QUIT] = "Quit Game",
     [UI_MENU_ON] = "On",
@@ -115,6 +116,13 @@ static const char *const kPs5TextEn[UI_TEXT_COUNT] = {
     [UI_MENU_SHARPNESS] = "Sharpness",
     [UI_MENU_SHARPNESS_DESC] = "Adjusts RCAS sharpening strength after upscaling.",
     [UI_MENU_SHARPNESS_NO_EFFECT] = "No sharpening at current scale",
+    [UI_MENU_LOD_BIAS] = "Texture detail (Mip LOD bias)",
+    [UI_MENU_LOD_BIAS_AMD] = "AMD FSR 3.1 rule",
+    [UI_MENU_LOD_BIAS_DESC] =
+        "Adjusts texture mipmap detail when AMD FSR 3.1 renders the 3D scene below output resolution.\n\n"
+        "Off: keeps the game's original texture detail.\n"
+        "Auto: sharpens mip selection to match the upscaled output.\n"
+        "AMD FSR 3.1 rule: one step sharper per AMD FSR guidelines (recommended on PS5).",
     [UI_MENU_SMAA] = "Anti-aliasing (SMAA)",
     [UI_MENU_SMAA_DESC] = "Post-process edge smoothing.",
     [UI_MENU_SMAA_LOW] = "Low",
@@ -208,6 +216,25 @@ static const char *const kPs5TextEn[UI_TEXT_COUNT] = {
     [UI_MENU_MENU_LANG] = "Menu language",
     [UI_MENU_MENU_LANG_DESC] = "Language used for this PlayStation 5 settings menu.",
     [UI_MENU_MENU_LANG_AUTO] = "Auto (PS5 System)",
+    [UI_MENU_REPLAY_THREADS] = "RADV replay threads (experimental)",
+    [UI_MENU_REPLAY_THREADS_DESC] =
+        "Worker threads recording large Vulkan render passes on PS5 RADV.\n\n"
+        "0 (Safe Default): single-worker replay, verified safe on PS5.\n"
+        "2 / 4: experimental multi-threaded replay for heavy scenes (may affect stability).",
+    [UI_MENU_AMIIBO_OPEN] = "Amiibo folder path",
+    [UI_MENU_AMIIBO_OPEN_DESC] =
+        "PS5 storage directory scanned for amiibo tag dumps (.bin or Flipper .nfc).\n\n"
+        "Copy your dumps into this folder (or subfolders) via FTP; they appear automatically within seconds.",
+    [UI_MENU_AMIIBO_EMPTY] =
+        "No amiibo files found yet. Copy .bin or Flipper .nfc tag dumps into the dkb-ps5/amiibo/ folder on your PS5 storage, then wait a few seconds.",
+    [UI_MENU_AMIIBO_FOLDER] = "Amiibo subfolder",
+    [UI_MENU_AMIIBO_FOLDER_DESC] = "Selects which subfolder inside dkb-ps5/amiibo/ is listed below.",
+    [UI_MENU_AMIIBO_TOP] = "Root folder",
+    [UI_MENU_AMIIBO] = "Active amiibo tag",
+    [UI_MENU_AMIIBO_DESC] =
+        "Selects the virtual amiibo tag presented to the game's NFC reader.\n\n"
+        "Pick a tag here, then trigger amiibo scanning in-game. None disables the virtual NFC reader.",
+    [UI_MENU_AMIIBO_NONE] = "None",
     [UI_MENU_RESET] = "Restore recommended PS5 defaults",
     [UI_MENU_RESET_DESC] =
         "Resets display, graphics, sound, and control settings to the verified PlayStation 5 defaults "
@@ -238,6 +265,7 @@ static const char *const kPs5TextEs[UI_TEXT_COUNT] = {
     [UI_MENU_TAB_GAME] = "Juego",
     [UI_MENU_TAB_SOUND] = "Sonido",
     [UI_MENU_TAB_CONTROLS] = "Controles",
+    [UI_MENU_TAB_AMIIBO] = "Amiibo",
     [UI_MENU_CONTINUE] = "Continuar",
     [UI_MENU_QUIT] = "Salir del juego",
     [UI_MENU_ON] = "Activado",
@@ -333,6 +361,13 @@ static const char *const kPs5TextEs[UI_TEXT_COUNT] = {
     [UI_MENU_SHARPNESS] = "Nitidez",
     [UI_MENU_SHARPNESS_DESC] = "Ajusta la intensidad de nitidez RCAS tras el escalado.",
     [UI_MENU_SHARPNESS_NO_EFFECT] = "Sin efecto en la escala actual",
+    [UI_MENU_LOD_BIAS] = "Detalle de texturas (Mip LOD bias)",
+    [UI_MENU_LOD_BIAS_AMD] = "Regla AMD FSR 3.1",
+    [UI_MENU_LOD_BIAS_DESC] =
+        "Ajusta el nivel de detalle de texturas cuando AMD FSR 3.1 renderiza el 3D por debajo de la salida.\n\n"
+        "Desactivado: mantiene el detalle original del juego.\n"
+        "Automático: ajusta los mipmaps a la resolución escalada.\n"
+        "Regla AMD FSR 3.1: un paso más nítido según la guía oficial de AMD (recomendado en PS5).",
     [UI_MENU_SMAA] = "Suavizado (SMAA)",
     [UI_MENU_SMAA_DESC] = "Suavizado de bordes en post-procesado.",
     [UI_MENU_SMAA_LOW] = "Bajo",
@@ -426,6 +461,25 @@ static const char *const kPs5TextEs[UI_TEXT_COUNT] = {
     [UI_MENU_MENU_LANG] = "Idioma del menú",
     [UI_MENU_MENU_LANG_DESC] = "Idioma usado en este menú de ajustes de PlayStation 5.",
     [UI_MENU_MENU_LANG_AUTO] = "Automático (Sistema PS5)",
+    [UI_MENU_REPLAY_THREADS] = "Hilos de grabación RADV (experimental)",
+    [UI_MENU_REPLAY_THREADS_DESC] =
+        "Hilos que graban pases de renderizado grandes en Vulkan RADV de PS5.\n\n"
+        "0 (Predeterminado seguro): grabación en un hilo, verificada y estable en PS5.\n"
+        "2 / 4: grabación multihilo experimental para escenas exigentes (puede afectar estabilidad).",
+    [UI_MENU_AMIIBO_OPEN] = "Ruta de carpeta amiibo",
+    [UI_MENU_AMIIBO_OPEN_DESC] =
+        "Directorio de almacenamiento en PS5 donde se buscan volcados amiibo (.bin o Flipper .nfc).\n\n"
+        "Copia tus archivos a esta carpeta (o subcarpetas) por FTP; aparecerán automáticamente en unos segundos.",
+    [UI_MENU_AMIIBO_EMPTY] =
+        "Aún no hay archivos amiibo. Copia tus volcados .bin o Flipper .nfc en la carpeta dkb-ps5/amiibo/ de tu PS5 y espera unos segundos.",
+    [UI_MENU_AMIIBO_FOLDER] = "Subcarpeta de amiibo",
+    [UI_MENU_AMIIBO_FOLDER_DESC] = "Elige qué subcarpeta dentro de dkb-ps5/amiibo/ se muestra abajo.",
+    [UI_MENU_AMIIBO_TOP] = "Carpeta raíz",
+    [UI_MENU_AMIIBO] = "Amiibo en el lector",
+    [UI_MENU_AMIIBO_DESC] =
+        "Selecciona el amiibo virtual que el juego leerá al pedir un escaneo NFC.\n\n"
+        "Elige uno aquí y activa la lectura amiibo en el juego. Ninguno desactiva el lector virtual.",
+    [UI_MENU_AMIIBO_NONE] = "Ninguno",
     [UI_MENU_RESET] = "Restaurar ajustes recomendados de PS5",
     [UI_MENU_RESET_DESC] =
         "Devuelve pantalla, gráficos, sonido y controles a los valores verificados para PlayStation 5 "
@@ -487,6 +541,52 @@ static const char *const kPs5TextEs[UI_TEXT_COUNT] = {
     [UI_MENU_OV_SCALE_NONE] = "1:1",
 };
 
+enum {
+    PS5_UI_OBJMV = UI_TEXT_COUNT,
+    PS5_UI_OBJMV_DESC,
+    PS5_UI_REACTIVE_MASK,
+    PS5_UI_REACTIVE_MASK_DESC,
+    PS5_UI_FSR3_SHARPNESS,
+    PS5_UI_FSR3_SHARPNESS_DESC,
+    PS5_UI_REPLAY_SAFE_DEFAULT,
+    PS5_UI_TEXT_END,
+    PS5_UI_EXTRA_COUNT = PS5_UI_TEXT_END - UI_TEXT_COUNT,
+};
+
+static const char *const kPs5ExtraEn[PS5_UI_EXTRA_COUNT] = {
+    [PS5_UI_OBJMV - UI_TEXT_COUNT] = "Object motion vectors",
+    [PS5_UI_OBJMV_DESC - UI_TEXT_COUNT] =
+        "Exports per-object motion vectors for rigid meshes, terrain, and characters to AMD FSR 3.1.\n\n"
+        "On (recommended): eliminates ghosting on moving objects and characters.\n"
+        "Off: camera-only motion vectors.",
+    [PS5_UI_REACTIVE_MASK - UI_TEXT_COUNT] = "FSR 3.1 reactive mask",
+    [PS5_UI_REACTIVE_MASK_DESC - UI_TEXT_COUNT] =
+        "Generates a per-frame reactive mask before AMD FSR 3.1 upscaling to prevent smearing on faces, effects, and fast motion.\n\n"
+        "On is recommended on PS5.",
+    [PS5_UI_FSR3_SHARPNESS - UI_TEXT_COUNT] = "FSR 3.1 sharpness (RCAS)",
+    [PS5_UI_FSR3_SHARPNESS_DESC - UI_TEXT_COUNT] =
+        "Applies AMD FidelityFX RCAS sharpening inside the FSR 3.1 pass before HUD composition (0% = off).\n\n"
+        "Unlike Window Sharpness, this sharpens only the 3D scene.",
+    [PS5_UI_REPLAY_SAFE_DEFAULT - UI_TEXT_COUNT] = "0 (Safe Default)",
+};
+
+static const char *const kPs5ExtraEs[PS5_UI_EXTRA_COUNT] = {
+    [PS5_UI_OBJMV - UI_TEXT_COUNT] = "Vectores de movimiento de objetos",
+    [PS5_UI_OBJMV_DESC - UI_TEXT_COUNT] =
+        "Exporta vectores de movimiento por objeto para mallas, terreno y personajes hacia AMD FSR 3.1.\n\n"
+        "Activado (recomendado): reduce estelas y ghosting en objetos y personajes en movimiento.\n"
+        "Desactivado: solo vectores de cámara.",
+    [PS5_UI_REACTIVE_MASK - UI_TEXT_COUNT] = "Máscara reactiva FSR 3.1",
+    [PS5_UI_REACTIVE_MASK_DESC - UI_TEXT_COUNT] =
+        "Genera una máscara reactiva por cuadro antes de AMD FSR 3.1 para evitar borrosidad en rostros, efectos y movimiento rápido.\n\n"
+        "Se recomienda Activado en PS5.",
+    [PS5_UI_FSR3_SHARPNESS - UI_TEXT_COUNT] = "Nitidez FSR 3.1 (RCAS)",
+    [PS5_UI_FSR3_SHARPNESS_DESC - UI_TEXT_COUNT] =
+        "Aplica nitidez AMD FidelityFX RCAS dentro del pase FSR 3.1 antes del HUD (0% = desactivado).\n\n"
+        "A diferencia de la nitidez de salida, solo afecta a la escena 3D.",
+    [PS5_UI_REPLAY_SAFE_DEFAULT - UI_TEXT_COUNT] = "0 (Predeterminado seguro)",
+};
+
 static int dkb_ps5_is_spanish_code(const char *s) {
     return s && (s[0] == 'e' || s[0] == 'E') && (s[1] == 's' || s[1] == 'S') &&
            (s[2] == '\0' || s[2] == '-' || s[2] == '_');
@@ -517,7 +617,15 @@ int dkb_ps5_menu_lang_is_es(void) {
 }
 
 const char *dkb_ps5_menu_text(UiTextId id) {
-    if ((unsigned)id >= UI_TEXT_COUNT) return "";
+    unsigned idx = (unsigned)id;
+    if (idx >= UI_TEXT_COUNT) {
+        unsigned e = idx - UI_TEXT_COUNT;
+        if (e >= PS5_UI_EXTRA_COUNT) return "";
+        if (dkb_ps5_menu_lang_is_es() && kPs5ExtraEs[e] && kPs5ExtraEs[e][0]) {
+            return kPs5ExtraEs[e];
+        }
+        return (kPs5ExtraEn[e] && kPs5ExtraEn[e][0]) ? kPs5ExtraEn[e] : "";
+    }
     if (dkb_ps5_menu_lang_is_es()) {
         if (kPs5TextEs[id] && kPs5TextEs[id][0]) return kPs5TextEs[id];
     }

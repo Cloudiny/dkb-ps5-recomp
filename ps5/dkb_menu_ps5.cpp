@@ -39,6 +39,7 @@ extern "C" {
 #include "cfg.h"
 #include "input.h"
 #include "input_map.h"
+#include "ov.h"
 #include "perfmon.h"
 #include "platform/platform.h"
 #include "ui/menu.h"
@@ -367,6 +368,17 @@ extern "C" void menu_vk_release(void) {
     if (g_ctx_ok) vk_down();
 }
 
+/* PS5-local menu text IDs mapped in ps5/dkb_ui_text_ps5.c beyond UI_TEXT_COUNT. */
+enum {
+    PS5_UI_OBJMV = UI_TEXT_COUNT,
+    PS5_UI_OBJMV_DESC,
+    PS5_UI_REACTIVE_MASK,
+    PS5_UI_REACTIVE_MASK_DESC,
+    PS5_UI_FSR3_SHARPNESS,
+    PS5_UI_FSR3_SHARPNESS_DESC,
+    PS5_UI_REPLAY_SAFE_DEFAULT,
+};
+
 /* ---- 5 PlayStation 5 Tabs ---- */
 enum {
     TAB_DISPLAY,
@@ -457,6 +469,16 @@ static void tab_display(float scale) {
     if (settings_section(UI_MENU_FRAME_RATE_GROUP, "frame_rate")) {
         row_ps5_fps_limit();
         opt_toggle("DKB_REALTIME", UI_MENU_DKB_REALTIME, UI_MENU_DKB_REALTIME_DESC);
+        static const char *const replay_vals[] = {"0", "2", "4"};
+        const char *replay_names[] = {
+            menu_text((UiTextId)PS5_UI_REPLAY_SAFE_DEFAULT),
+            "2 (Experimental)",
+            "4 (Experimental)",
+        };
+        const char *rv = cfg_value("DKB_REPLAY_THREADS");
+        int r_cur = !strcmp(rv, "2") ? 1 : !strcmp(rv, "4") ? 2 : 0;
+        opt_choice_list("DKB_REPLAY_THREADS", UI_MENU_REPLAY_THREADS, replay_vals, replay_names, 3,
+                        UI_MENU_REPLAY_THREADS_DESC, r_cur);
     }
     if (settings_section(UI_MENU_DISPLAY_OUTPUT, "display_output")) {
         /* Note: PS5 wsi_common_videoout only exposes VK_PRESENT_MODE_FIFO_KHR (hardware VSync);
@@ -501,6 +523,24 @@ static void rows_ps5_render(const MenuTarget &target) {
         opt_choice("DKB_DLSS_MODE", UI_MENU_DLSS_MODE, modes, 6, UI_MENU_DLSS_MODE_DESC);
     }
 
+    static const char *const objmv_vals[] = {"0", "2"};
+    const char *objmv_names[] = {menu_text(UI_MENU_OFF), menu_text(UI_MENU_ON)};
+    opt_choice_list("DKB_OBJMV", (UiTextId)PS5_UI_OBJMV, objmv_vals, objmv_names, 2,
+                    (UiTextId)PS5_UI_OBJMV_DESC);
+
+    static const char *const rmask_vals[] = {"off", "on"};
+    const char *rmask_names[] = {menu_text(UI_MENU_OFF), menu_text(UI_MENU_ON)};
+    opt_choice_list("DKB_REACTIVE_MASK", (UiTextId)PS5_UI_REACTIVE_MASK, rmask_vals, rmask_names, 2,
+                    (UiTextId)PS5_UI_REACTIVE_MASK_DESC);
+
+    opt_slider("DKB_FSR3_SHARPNESS", (UiTextId)PS5_UI_FSR3_SHARPNESS, 0, 100,
+               (UiTextId)PS5_UI_FSR3_SHARPNESS_DESC, 5, "%.0f %%");
+
+    if (!rt_game_version) {
+        static const UiTextId bias[] = {UI_MENU_OFF, UI_MENU_AUTO, UI_MENU_LOD_BIAS_AMD};
+        opt_choice("DKB_LOD_BIAS", UI_MENU_LOD_BIAS, bias, 3, UI_MENU_LOD_BIAS_DESC);
+    }
+
     int fitted[4];
     gfx_fit_rect(target.image_w, target.image_h, target.width, target.height, fitted);
     const bool sized = target.image_w > 0 && target.image_h > 0;
@@ -513,7 +553,7 @@ static void rows_ps5_render(const MenuTarget &target) {
     static const UiTextId smaa[] = {UI_MENU_OFF, UI_MENU_SMAA_LOW, UI_MENU_SMAA_MEDIUM, UI_MENU_SMAA_HIGH};
     opt_choice("DKB_SMAA", UI_MENU_SMAA, smaa, 4, UI_MENU_SMAA_DESC);
 
-    if (rt_patch_set("fov") >= 0) {
+    if (rt_patch_set("fov") >= 0 || (!rt_game_version && rt_patch_set("dkbtall") >= 0)) {
         opt_slider("DKB_FOV", UI_MENU_FOV, 70, 140, UI_MENU_FOV_DESC, 5, "%.0f %%");
     }
 }
@@ -609,28 +649,84 @@ static void tab_controls(float scale) {
     binds_after_page();
 }
 
-/* ---- Game Tab (Language, Mode, Menu Language, Safe PS5 Defaults Reset) ---- */
+/* ---- Game Tab (Language, Mode, Menu Language, Amiibo, Safe PS5 Defaults Reset) ---- */
 static void row_game_lang(void) {
-    static const struct { const char *code; UiTextId name; } langs[] = {
-        {"es", UI_MENU_LANGNAME_ES}, {"en-US", UI_MENU_LANGNAME_EN},
-        {"fr", UI_MENU_LANGNAME_FR}, {"de", UI_MENU_LANGNAME_DE},
-        {"it", UI_MENU_LANGNAME_IT}, {"nl", UI_MENU_LANGNAME_NL},
-        {"ru", UI_MENU_LANGNAME_RU}, {"ja", UI_MENU_LANGNAME_JA},
-        {"ko", UI_MENU_LANGNAME_KO}, {"zh-Hans", UI_MENU_LANGNAME_ZH_HANS},
-        {"zh-Hant", UI_MENU_LANGNAME_ZH_HANT},
+    static const struct { const char *code; UiTextId name; int update_only; } langs[] = {
+        {"es", UI_MENU_LANGNAME_ES, 0}, {"en-US", UI_MENU_LANGNAME_EN, 0},
+        {"fr", UI_MENU_LANGNAME_FR, 0}, {"de", UI_MENU_LANGNAME_DE, 0},
+        {"it", UI_MENU_LANGNAME_IT, 0}, {"nl", UI_MENU_LANGNAME_NL, 0},
+        {"ru", UI_MENU_LANGNAME_RU, 0}, {"ja", UI_MENU_LANGNAME_JA, 0},
+        {"ko", UI_MENU_LANGNAME_KO, 0}, {"zh-Hans", UI_MENU_LANGNAME_ZH_HANS, 0},
+        {"zh-Hant", UI_MENU_LANGNAME_ZH_HANT, 0}, {"pt-BR", UI_MENU_LANGNAME_PT_BR, 0},
+        {"pl", UI_MENU_LANGNAME_PL, 1},
     };
-    enum { N = (int)(sizeof langs / sizeof *langs) + 1 };
-    const char *vals[N], *names[N];
+    enum { MAXN = (int)(sizeof langs / sizeof *langs) + 1 };
+    const int has_update = !strcmp(rt_game_target, "dkb458752");
+    const char *vals[MAXN], *names[MAXN];
     vals[0] = "";
     names[0] = menu_text(UI_MENU_GAME_LANG_AUTO);
     const char *now = cfg_value("DKB_LANG");
     int cur = *now ? -1 : 0;
-    for (int i = 1; i < N; i++) {
-        vals[i] = langs[i - 1].code;
-        names[i] = menu_text(langs[i - 1].name);
-        if (*now && !strcmp(ui_text_lang(now), ui_text_lang(vals[i]))) cur = i;
+    int n = 1;
+    for (size_t k = 0; k < sizeof langs / sizeof *langs; k++) {
+        if (langs[k].update_only && !has_update) continue;
+        vals[n] = langs[k].code;
+        names[n] = menu_text(langs[k].name);
+        if (*now && !strcmp(ui_text_lang(now), ui_text_lang(vals[n]))) cur = n;
+        n++;
     }
-    opt_choice_list("DKB_LANG", UI_MENU_GAME_LANG, vals, names, N, UI_MENU_GAME_LANG_DESC, cur);
+    opt_choice_list("DKB_LANG", UI_MENU_GAME_LANG, vals, names, n, UI_MENU_GAME_LANG_DESC, cur);
+}
+
+static void rows_ps5_amiibo(void) {
+    enum { MAXF = 512, MAXT = 1024 };
+    static const char *folders[MAXF + 1], *fnames[MAXF + 1], *paths[MAXT + 2], *names[MAXT + 2];
+    static bool dir_ensured = false;
+    const char *dir = ov_nfp_dir();
+    if (!dir_ensured) {
+        plat_file_mkdir_p(dir);
+        dir_ensured = true;
+    }
+    int nf = ov_nfp_folders(folders, MAXF);
+    opt_button("##amiibo_dir", UI_MENU_AMIIBO_OPEN, UI_MENU_AMIIBO_OPEN_DESC, dir);
+    if (!nf) {
+        opt_text(UI_MENU_AMIIBO_EMPTY);
+        return;
+    }
+    char folder_buf[1024];
+    snprintf(folder_buf, sizeof folder_buf, "%s", cfg_value("DKB_AMIIBO_FOLDER"));
+    const char *folder = folder_buf;
+    int cur = -1;
+    for (int i = 0; i < nf; i++) {
+        fnames[i] = *folders[i] ? folders[i] : menu_text(UI_MENU_AMIIBO_TOP);
+        if (!strcmp(folders[i], folder)) cur = i;
+    }
+    if (cur < 0) {
+        cur = 0;
+        snprintf(folder_buf, sizeof folder_buf, "%s", folders[0]);
+    }
+    if (nf > 1) {
+        opt_choice_list("DKB_AMIIBO_FOLDER", UI_MENU_AMIIBO_FOLDER, folders, fnames, nf,
+                        UI_MENU_AMIIBO_FOLDER_DESC, cur);
+    }
+    paths[0] = "";
+    names[0] = menu_text(UI_MENU_AMIIBO_NONE);
+    int nt = ov_nfp_tags(folder, paths + 1, names + 1, MAXT) + 1;
+    const char *now = cfg_value("DKB_AMIIBO");
+    int at = *now ? -1 : 0;
+    for (int i = 1; i < nt && at < 0; i++) {
+        if (!strcmp(paths[i], now)) at = i;
+    }
+    if (at < 0) {
+        const char *base = now;
+        for (const char *p = now; *p; p++) {
+            if (*p == '/' || *p == '\\') base = p + 1;
+        }
+        paths[nt] = now;
+        names[nt] = base;
+        at = nt++;
+    }
+    opt_choice_list("DKB_AMIIBO", UI_MENU_AMIIBO, paths, names, nt, UI_MENU_AMIIBO_DESC, at);
 }
 
 static void reset_ps5_recommended_defaults(void) {
@@ -643,6 +739,11 @@ static void reset_ps5_recommended_defaults(void) {
     cfg_set("DKB_SCENE_RES", "auto");
     cfg_set("DKB_UPSCALER", "fsr3");
     cfg_set("DKB_DLSS_MODE", "quality");
+    cfg_set("DKB_OBJMV", "2");
+    cfg_set("DKB_REACTIVE_MASK", "on");
+    cfg_set("DKB_FSR3_SHARPNESS", "0");
+    cfg_set("DKB_FSR3_SHADING_CHANGE", "100");
+    cfg_set("DKB_LOD_BIAS", "amd");
     cfg_set("DKB_WINDOW_FILTER", "fsr1");
     cfg_set("DKB_SHARPNESS", "80");
     cfg_set("DKB_SMAA", "off");
@@ -674,6 +775,7 @@ static void reset_ps5_recommended_defaults(void) {
     cfg_set("DKB_SPLASH", "0");
     cfg_set("DKB_ASYNC_PREEMPT", "0");
     cfg_set("DKB_REPLAY_THREADS", "0");
+    cfg_set("DKB_MUTEX_SPIN", "0");
     cfg_set("DKB_GPL", "0");
     cfg_set("DKB_PIPE_SYNC", "1");
     cfg_set("DKB_MEMORY", "import");
@@ -684,21 +786,27 @@ static void reset_ps5_recommended_defaults(void) {
 
 static void tab_game(float scale) {
     opt_begin("##ps5_game", scale);
-    row_game_lang();
+    if (settings_section(UI_MENU_TAB_GAME, "game_opts", true)) {
+        row_game_lang();
 
-    static const UiTextId mode[] = {UI_MENU_MODE_DOCKED, UI_MENU_MODE_HANDHELD};
-    opt_choice("DKB_OPERATION_MODE", UI_MENU_OPERATION_MODE, mode, 2, UI_MENU_OPERATION_MODE_DESC);
+        static const UiTextId mode[] = {UI_MENU_MODE_DOCKED, UI_MENU_MODE_HANDHELD};
+        opt_choice("DKB_OPERATION_MODE", UI_MENU_OPERATION_MODE, mode, 2, UI_MENU_OPERATION_MODE_DESC);
 
-    static const char *const menu_lang_vals[] = {"", "es", "en"};
-    const char *menu_lang_names[] = {
-        menu_text(UI_MENU_MENU_LANG_AUTO),
-        "Espa\xC3\xB1ol",
-        "English",
-    };
-    const char *ml = cfg_value("DKB_MENU_LANG");
-    int ml_cur = !strcmp(ml, "es") ? 1 : !strcmp(ml, "en") ? 2 : 0;
-    opt_choice_list("DKB_MENU_LANG", UI_MENU_MENU_LANG, menu_lang_vals, menu_lang_names, 3,
-                    UI_MENU_MENU_LANG_DESC, ml_cur);
+        static const char *const menu_lang_vals[] = {"", "es", "en"};
+        const char *menu_lang_names[] = {
+            menu_text(UI_MENU_MENU_LANG_AUTO),
+            "Espa\xC3\xB1ol",
+            "English",
+        };
+        const char *ml = cfg_value("DKB_MENU_LANG");
+        int ml_cur = !strcmp(ml, "es") ? 1 : !strcmp(ml, "en") ? 2 : 0;
+        opt_choice_list("DKB_MENU_LANG", UI_MENU_MENU_LANG, menu_lang_vals, menu_lang_names, 3,
+                        UI_MENU_MENU_LANG_DESC, ml_cur);
+    }
+
+    if (settings_section(UI_MENU_TAB_AMIIBO, "amiibo")) {
+        rows_ps5_amiibo();
+    }
 
     ImGui::Dummy(ImVec2(0, 10 * scale));
     bool ask = opt_button("##ps5_reset", UI_MENU_RESET, UI_MENU_RESET_DESC);

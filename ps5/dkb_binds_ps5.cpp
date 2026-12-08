@@ -22,6 +22,7 @@ extern const int rt_game_version;
 }
 
 static_assert(UI_BIND_RSTICK_DOWN - UI_BIND_A == ACTION_COUNT - 1, "UI_BIND_* follow the actions");
+static_assert(UI_BIND_DESC_MINUS - UI_BIND_DESC_A == B_MINUS, "UI_BIND_DESC_* follow the actions");
 static_assert(UI_DKB_BIND_DOWN - UI_DKB_BIND_A == B_DOWN, "UI_DKB_BIND_* follow the actions");
 static_assert(UI_PAD_TOUCHPAD - UI_PAD_SOUTH == PAD_TOUCHPAD - PAD_SOUTH && PAD_TOUCHPAD == PAD_COUNT - 1,
               "UI_PAD_* follow the pad ids");
