@@ -988,6 +988,15 @@ def _build_qt_classes() -> tuple[type[Any], type[Any]]:
             sc_lay.addWidget(self.btn_connect_sb)
             sb_lay.addWidget(status_card)
 
+            self.lbl_github_link = QLabel(
+                '<a href="https://github.com/Cloudiny/dkb-ps5-recomp" '
+                'style="color:#ffc815; text-decoration:none; font-size:11px; font-weight:600;">'
+                "github.com/Cloudiny/dkb-ps5-recomp</a>"
+            )
+            self.lbl_github_link.setOpenExternalLinks(True)
+            self.lbl_github_link.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            sb_lay.addWidget(self.lbl_github_link)
+
             root_lay.addWidget(sidebar)
 
             # ---- Right Workspace (3 Pages + Progress + Log + Action Bar) ----
