@@ -1084,15 +1084,6 @@ extern "C" void menu_perf_cycle(void) {
     g_perf_save.store(1);
 }
 
-static double fg_made_rate(uint64_t now) {
-    static uint64_t t0, n0;
-    static double rate;
-    uint64_t n = vk_fg_made_total();
-    if (!t0 || now - t0 > 2000000000ull) t0 = now, n0 = n, rate = 0;
-    else if (now - t0 >= 500000000ull) rate = (double)(n - n0) * 1e9 / (double)(now - t0), t0 = now, n0 = n;
-    return rate >= 1.0 ? rate : 0.0;
-}
-
 static void perf_tick(uint64_t now) {
     static bool default_checked = false;
     if (!default_checked) {
@@ -1125,9 +1116,10 @@ static void perf_tick(uint64_t now) {
         g_perf_frames++;
         if (d > g_perf_max_ns) g_perf_max_ns = d;
         if (g_perf_win_ns >= 500000000ull) {
-            double base_fps = g_perf_frames * 1e9 / g_perf_win_ns;
-            double made = fg_made_rate(now);
-            g_perf_shown_fps = base_fps + made;
+            /* menu_overlay_frame() runs on every present_image() call (both real and FG-made
+             * frames via vk_framegen.c:vk_present_image + vk_present_blit), so g_perf_frames
+             * already measures the true displayed FPS on screen — never add fg_made_rate() again. */
+            g_perf_shown_fps = g_perf_frames * 1e9 / g_perf_win_ns;
             g_perf_shown_ms = (g_perf_shown_fps > 0.1) ? (1000.0 / g_perf_shown_fps) : 0.0;
             if (g_perf_mode == 1) {
                 snprintf(g_perf_text, sizeof g_perf_text, "%.0f FPS", g_perf_shown_fps);
