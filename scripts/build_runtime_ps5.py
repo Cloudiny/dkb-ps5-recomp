@@ -56,6 +56,7 @@ FOREIGN_FILES = frozenset(
         "switch2_bluez.c",
         "switch2_win.c",
         "renhdrum_recomp_bridge.c",
+        "vk_dlssg.cpp",
     }
 )
 
@@ -260,18 +261,23 @@ def stage_ps5_branded_source(src: Path, rel: str, stage_dir: Path) -> Path:
         )
         text = text.replace(old_count, new_count, 1)
 
-        old_live = '    res_fov_live();\n    const char *e = cfg_value("DKB_VK_PRESENT");'
+        old_live = (
+            "static void present_setting_live(int first) {\n"
+            "    static char present[16];   // the DKB_VK_PRESENT the swapchain was made with\n"
+            '    const char *e = cfg_value("DKB_VK_PRESENT");'
+        )
         if text.count(old_live) != 1:
             raise RuntimeError(
-                f"Expected DKB_VK_PRESENT watch block once in {src}, found {text.count(old_live)}"
+                f"Expected present_setting_live block once in {src}, found {text.count(old_live)}"
             )
         new_live = (
-            "    res_fov_live();\n"
+            "static void present_setting_live(int first) {\n"
             "    static int fg_was_on = -1;\n"
             '    const char *fg_live = cfg_value("DKB_FRAME_GEN");\n'
             '    int fg_now_on = fg_live && *fg_live && strcmp(fg_live, "off") ? 1 : 0;\n'
-            "    if (started && fg_was_on != -1 && fg_now_on != fg_was_on) gfx_window_mark_dirty();\n"
+            "    if (!first && fg_was_on != -1 && fg_now_on != fg_was_on) gfx_window_mark_dirty();\n"
             "    fg_was_on = fg_now_on;\n"
+            "    static char present[16];   // the DKB_VK_PRESENT the swapchain was made with\n"
             '    const char *e = cfg_value("DKB_VK_PRESENT");'
         )
         text = text.replace(old_live, new_live, 1)
@@ -622,6 +628,11 @@ const RtFileHash rt_exefs_sha256[] = {
     {"main", "0000000000000000000000000000000000000000000000000000000000000000"},
 };
 const int rt_exefs_sha256_count = 1;
+
+const RtModPatch rt_mod_patches[] = {
+    {0, 0, 0, 0},
+};
+const int rt_mod_patch_count = 0;
 
 const char rt_default_exefs[] = "/data/dkb-ps5/exefs";
 const char rt_default_romfs[] = "/data/dkb-ps5/romfs";

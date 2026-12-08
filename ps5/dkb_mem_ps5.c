@@ -978,10 +978,10 @@ int plat_mem_state(uint64_t addr, uint64_t limit, uint64_t *end) {
 }
 
 /* Untracked write-watch mode (safe for 16 KiB PS5 hardware page granularity). */
-uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int reset) {
+uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int how) {
     (void)addr;
     (void)pages;
-    (void)reset;
+    (void)how;
     if (!max || !n) {
         return 0;
     }

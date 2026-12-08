@@ -93,6 +93,18 @@ def test_build_runtime_ps5_vulkan_compiles_and_link_checks_cleanly() -> None:
         "vk_present.c",
         "vk_texture.c",
         "vk_astc_bc1.c",
+        "vk_objmv.c",
+        "vk_objmv_pass.c",
+        "vk_reactive.c",
+        "vk_sidecar.c",
+        "mods.c",
+        "ov_nfp.c",
+        "report.c",
+        "scenario_save.c",
+        "spirv_gs_fallback.c",
+        "spirv_precise_fma.c",
+        "spirv_ssbo_len.c",
+        "dkb_map.c",
         "vk_vma.cpp",
         "gfx_window.c",
         "dkb_menu_ps5.cpp",
@@ -123,6 +135,7 @@ def test_build_runtime_ps5_vulkan_compiles_and_link_checks_cleanly() -> None:
         "linux.c",
         "win32.c",
         "vk_exec_probe.c",
+        "vk_dlssg.cpp",
     ):
         assert forbidden not in compiled_names, f"Forbidden Vulkan TU compiled: {forbidden}"
 

@@ -146,7 +146,7 @@ static void set_note(int action, UiTextId fmt, const char *a, const char *b) {
 
 static void change_pad(int action, int id) {
     InputMap m;
-    input_map_snapshot(&m);
+    input_map_snapshot(&m, 0);
     int other = input_map_set_pad(&m, action, shown_layout(), id);
     if (other >= 0) set_note(action, UI_BINDS_SWAPPED, action_label(action), action_label(other));
     write_lines(&m);
@@ -230,7 +230,7 @@ bool binds_modal(void) {
 void binds_rows(float scale, bool controller) {
     (void)controller;
     InputMap m;
-    input_map_snapshot(&m);
+    input_map_snapshot(&m, 0);
     int layout = shown_layout();
     ps5_shortcut_rows(m, layout);
     opt_group(UI_BINDS_GROUP_BUTTONS);

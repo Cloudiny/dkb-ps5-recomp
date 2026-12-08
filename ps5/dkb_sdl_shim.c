@@ -198,6 +198,19 @@ const char * SDLCALL SDL_GetHint(const char *name) {
     return found;
 }
 
+bool SDLCALL SDL_GetHintBoolean(const char *name, bool default_value) {
+    const char *v = SDL_GetHint(name);
+    if (v == NULL || *v == '\0') {
+        return default_value;
+    }
+    if (*v == '0' || strcmp(v, "false") == 0 || strcmp(v, "FALSE") == 0 ||
+        strcmp(v, "no") == 0 || strcmp(v, "NO") == 0 ||
+        strcmp(v, "off") == 0 || strcmp(v, "OFF") == 0) {
+        return false;
+    }
+    return true;
+}
+
 bool SDLCALL SDL_GetBooleanProperty(SDL_PropertiesID props, const char *name, bool default_value) {
     if (props != 0u && name != NULL && strcmp(name, SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN) == 0) {
         return true;
@@ -231,6 +244,13 @@ void SDLCALL SDL_GUIDToString(SDL_GUID guid, char *pszGUID, int cbGUID) {
         pszGUID[pos++] = hex[guid.data[i] & 0xFu];
     }
     pszGUID[pos] = '\0';
+}
+
+void SDLCALL SDL_GetJoystickGUIDInfo(SDL_GUID guid, Uint16 *vendor, Uint16 *product, Uint16 *version, Uint16 *crc16) {
+    if (crc16)   *crc16   = (Uint16)guid.data[2]  | ((Uint16)guid.data[3] << 8);
+    if (vendor)  *vendor  = (Uint16)guid.data[4]  | ((Uint16)guid.data[5] << 8);
+    if (product) *product = (Uint16)guid.data[8]  | ((Uint16)guid.data[9] << 8);
+    if (version) *version = (Uint16)guid.data[12] | ((Uint16)guid.data[13] << 8);
 }
 
 int SDLCALL SDL_GetVersion(void) {
@@ -655,6 +675,10 @@ SDL_JoystickID SDLCALL SDL_AttachVirtualJoystick(const SDL_VirtualJoystickDesc *
     return 0u;
 }
 bool SDLCALL SDL_DetachVirtualJoystick(SDL_JoystickID instance_id) {
+    (void)instance_id;
+    return false;
+}
+bool SDLCALL SDL_IsJoystickVirtual(SDL_JoystickID instance_id) {
     (void)instance_id;
     return false;
 }

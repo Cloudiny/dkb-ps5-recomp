@@ -104,7 +104,9 @@ def collect_needed_vk_symbols(
     scan_files: list[Path] = []
     if runtime_dir.is_dir():
         scan_files.extend(sorted(runtime_dir.glob("vk_*.c")))
-        scan_files.extend(sorted(runtime_dir.glob("vk_*.cpp")))
+        scan_files.extend(
+            p for p in sorted(runtime_dir.glob("vk_*.cpp")) if p.name != "vk_dlssg.cpp"
+        )
         ui_dir = runtime_dir / "ui"
         if ui_dir.is_dir():
             scan_files.extend(sorted(ui_dir.glob("*.cpp")))

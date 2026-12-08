@@ -25,6 +25,9 @@
 #include "platform/platform.h"
 #include "swkbd.h"
 #include "ui/menu.h"
+#if defined(DKB_PS5_VULKAN)
+#include "vk_dlssg.h"
+#endif
 
 #define WEAK __attribute__((weak))
 
@@ -32,6 +35,12 @@
 WEAK void _longjmp(jmp_buf env, int val) {
     longjmp(env, val);
 }
+
+/* ---- Weak fallback for v0.6.0 mod code-patch table (overridden by generated modules.c) ---- */
+WEAK const RtModPatch rt_mod_patches[] = {
+    {0, 0, 0, 0},
+};
+WEAK const int rt_mod_patch_count = 0;
 
 #if !defined(DKB_PS5_VULKAN)
 /* ---- Null graphics backend fallback for Vulkan references in main.c / sysinfo.c ---- */
@@ -145,6 +154,7 @@ WEAK bool SDLCALL SDL_SetHintWithPriority(const char *name, const char *value, S
     return true;
 }
 WEAK const char * SDLCALL SDL_GetHint(const char *name) { (void)name; return NULL; }
+WEAK bool SDLCALL SDL_GetHintBoolean(const char *name, bool default_value) { (void)name; return default_value; }
 WEAK bool SDLCALL SDL_GetBooleanProperty(SDL_PropertiesID props, const char *name, bool default_value) {
     (void)props; (void)name;
     return default_value;
@@ -154,6 +164,13 @@ WEAK Uint32 SDLCALL SDL_rand_bits(void) { return 0; }
 WEAK void SDLCALL SDL_GUIDToString(SDL_GUID guid, char *pszGUID, int cbGUID) {
     (void)guid;
     if (pszGUID && cbGUID > 0) pszGUID[0] = '\0';
+}
+WEAK void SDLCALL SDL_GetJoystickGUIDInfo(SDL_GUID guid, Uint16 *vendor, Uint16 *product, Uint16 *version, Uint16 *crc16) {
+    (void)guid;
+    if (vendor) *vendor = 0;
+    if (product) *product = 0;
+    if (version) *version = 0;
+    if (crc16) *crc16 = 0;
 }
 
 /* SDL3 audio */
@@ -280,6 +297,7 @@ WEAK bool SDLCALL SDL_SendGamepadEffect(SDL_Gamepad *gamepad, const void *data, 
 
 WEAK SDL_JoystickID SDLCALL SDL_AttachVirtualJoystick(const SDL_VirtualJoystickDesc *desc) { (void)desc; return 0; }
 WEAK bool SDLCALL SDL_DetachVirtualJoystick(SDL_JoystickID instance_id) { (void)instance_id; return false; }
+WEAK bool SDLCALL SDL_IsJoystickVirtual(SDL_JoystickID instance_id) { (void)instance_id; return false; }
 WEAK SDL_Joystick * SDLCALL SDL_OpenJoystick(SDL_JoystickID instance_id) { (void)instance_id; return NULL; }
 WEAK void SDLCALL SDL_CloseJoystick(SDL_Joystick *joystick) { (void)joystick; }
 WEAK bool SDLCALL SDL_SetJoystickVirtualAxis(SDL_Joystick *joystick, int axis, Sint16 value) {
@@ -384,4 +402,24 @@ WEAK const char *vpx_codec_err_to_string(vpx_codec_err_t err) {
 WEAK const char *vpx_codec_version_str(void) {
     return "ps5-headless-stub";
 }
+#else /* defined(DKB_PS5_VULKAN) */
+/* ---- NVIDIA DLSS Frame Generation (vk_dlssg.cpp is Windows/D3D12-only; excluded on PS5) ---- */
+WEAK void vk_dlssg_device_exts(const VkExtensionProperties *ext, uint32_t n_have, const char **names, uint32_t *n,
+                               uint32_t cap) {
+    (void)ext; (void)n_have; (void)names; (void)n; (void)cap;
+}
+WEAK void vk_dlssg_device(VkPhysicalDevice phys, VkDevice device, uint32_t family, const uint8_t luid[8], int luid_valid,
+                          int interop) {
+    (void)phys; (void)device; (void)family; (void)luid; (void)luid_valid; (void)interop;
+}
+WEAK int vk_dlssg_wanted(void) { return 0; }
+WEAK int vk_dlssg_record(VkCommandBuffer cb, const VkDlssgSet *set) {
+    (void)cb; (void)set;
+    return 0;
+}
+WEAK VkResult vk_dlssg_submit(VkQueue queue, const VkSubmitInfo2 *si, VkFence fence, int *made) {
+    if (made) *made = 0;
+    return vkQueueSubmit2(queue, 1, si, fence);
+}
+WEAK void vk_dlssg_release(void) {}
 #endif /* !defined(DKB_PS5_VULKAN) */

@@ -32,6 +32,8 @@ extern "C" {
 #define SDL_HINT_APP_ID                    "SDL_APP_ID"
 #define SDL_HINT_VIDEO_ALLOW_SCREENSAVER   "SDL_VIDEO_ALLOW_SCREENSAVER"
 #define SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES "SDL_AUDIO_DEVICE_SAMPLE_FRAMES"
+#define SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES "SDL_GAMECONTROLLER_IGNORE_DEVICES"
+#define SDL_HINT_HIDAPI_LIBUSB             "SDL_HIDAPI_LIBUSB"
 
 typedef enum SDL_HintPriority {
     SDL_HINT_DEFAULT = 0,
@@ -56,10 +58,12 @@ void SDLCALL SDL_free(void *mem);
 bool SDLCALL SDL_SetHint(const char *name, const char *value);
 bool SDLCALL SDL_SetHintWithPriority(const char *name, const char *value, SDL_HintPriority priority);
 const char * SDLCALL SDL_GetHint(const char *name);
+bool SDLCALL SDL_GetHintBoolean(const char *name, bool default_value);
 bool SDLCALL SDL_GetBooleanProperty(SDL_PropertiesID props, const char *name, bool default_value);
 Uint64 SDLCALL SDL_GetTicksNS(void);
 Uint32 SDLCALL SDL_rand_bits(void);
 void SDLCALL SDL_GUIDToString(SDL_GUID guid, char *pszGUID, int cbGUID);
+void SDLCALL SDL_GetJoystickGUIDInfo(SDL_GUID guid, Uint16 *vendor, Uint16 *product, Uint16 *version, Uint16 *crc16);
 
 /* ---- Audio ---- */
 
@@ -145,6 +149,7 @@ typedef struct SDL_VirtualJoystickDesc {
 
 SDL_JoystickID SDLCALL SDL_AttachVirtualJoystick(const SDL_VirtualJoystickDesc *desc);
 bool SDLCALL SDL_DetachVirtualJoystick(SDL_JoystickID instance_id);
+bool SDLCALL SDL_IsJoystickVirtual(SDL_JoystickID instance_id);
 SDL_Joystick * SDLCALL SDL_OpenJoystick(SDL_JoystickID instance_id);
 void SDLCALL SDL_CloseJoystick(SDL_Joystick *joystick);
 bool SDLCALL SDL_SetJoystickVirtualAxis(SDL_Joystick *joystick, int axis, Sint16 value);

@@ -2371,6 +2371,13 @@ size_t plat_getenv(const char *name, char *out, size_t cap) {
     return n;
 }
 
+void plat_firmware_ids(char sys_vendor[64], char product[64], char board_vendor[64], char board[64]) {
+    if (sys_vendor)   snprintf(sys_vendor, 64, "Sony Interactive Entertainment");
+    if (product)      snprintf(product, 64, "PlayStation 5");
+    if (board_vendor) board_vendor[0] = '\0';
+    if (board)        board[0] = '\0';
+}
+
 static const char *ps5_system_lang_bcp47(void) {
     static const char *const kLangTable[] = {
         "ja-JP",   /*  0 */
