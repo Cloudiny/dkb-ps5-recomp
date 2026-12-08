@@ -475,6 +475,7 @@ def run_build_pipeline(
     jobs: int | None = None,
     artwork_options: ArtworkOptions | None = None,
     keys_path: Path | None = None,
+    mods_dir: Path | None = None,
     log_cb=None,
 ) -> Path:
     """Invoke build_dkb_ps5.py --mode vulkan, offline PS5 shader prep, gen_ps5_dkb_ini.py, artwork, and prompts.
@@ -539,6 +540,8 @@ def run_build_pipeline(
     ]
     if jobs:
         build_cmd.extend(["--jobs", str(jobs)])
+    if mods_dir is not None:
+        build_cmd.extend(["--mods-dir", str(mods_dir)])
     _run_logged(build_cmd, cwd=sub_cwd, env=env, log_cb=log_cb)
 
     xlate_id_hex: str | None = None
@@ -727,6 +730,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Target PS5 storage root: /data (Internal SSD), /mnt/ext1 (M.2 NVMe SSD), /mnt/ext0, or /mnt/usb0.",
     )
     parser.add_argument("--jobs", type=int, default=None, help="Parallel compile jobs for --build.")
+    parser.add_argument(
+        "--mods-dir",
+        type=Path,
+        default=None,
+        help="Optional mods directory containing exefs/ (.ips, .ips32, .pchtxt) code patches.",
+    )
     parser.add_argument("--cover-image", type=Path, default=None, help="Optional user-supplied cover image (PNG/JPG/WEBP).")
     parser.add_argument("--logo-image", type=Path, default=None, help="Optional user-supplied transparent logo image (PNG/WEBP).")
     parser.add_argument("--artwork-fit", choices=("cover", "contain"), default="cover", help="Cover fit mode (cover|contain).")
@@ -824,6 +833,7 @@ def main(argv: list[str] | None = None) -> int:
             jobs=args.jobs,
             artwork_options=artwork_opts,
             keys_path=args.keys,
+            mods_dir=args.mods_dir,
             log_cb=print,
         )
         print(f"{t['build_done']} {eboot}")

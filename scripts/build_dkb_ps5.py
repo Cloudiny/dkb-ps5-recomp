@@ -51,13 +51,14 @@ TOOLS_DIR = SDK_DIR / "tools" / "bin"
 STAGED_HEADERS_DIR = PROJECT_ROOT / "build" / "ps5-headers"
 
 SCRIPTS_DIR = PROJECT_ROOT / "scripts"
-for _p in (SCRIPTS_DIR, UPSTREAM_TOOLS):
+for _p in (PROJECT_ROOT, SCRIPTS_DIR, UPSTREAM_TOOLS):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
 import build_runtime_ps5  # noqa: E402
 import gen_ps5_dkb_ini  # noqa: E402
 import romfs_index  # noqa: E402
+from builder.game_source import validate_romfs_file_count  # noqa: E402
 
 if os.environ.get("DKB_UPSTREAM_SRC", "").strip():
     build_runtime_ps5.UPSTREAM_RUNTIME = UPSTREAM_RUNTIME
@@ -179,7 +180,7 @@ def cmd_arg(s: str) -> str:
 
 def port_version() -> str:
     ver_file = PROJECT_ROOT / "VERSION"
-    ver = ver_file.read_text(encoding="utf-8").strip() if ver_file.is_file() else "0.3.1-ps5"
+    ver = ver_file.read_text(encoding="utf-8").strip() if ver_file.is_file() else "0.4.0-ps5"
     if "+" not in ver and (PROJECT_ROOT / ".git").exists():
         res = subprocess.run(
             ["git", "-C", str(PROJECT_ROOT), "rev-parse", "--short=7", "HEAD"],
@@ -191,6 +192,341 @@ def port_version() -> str:
         if commit:
             ver = f"{ver}+{commit}"
     return ver
+
+
+NSO_HEADER_SIZE = 0x100
+MAX_EXEFS_PATCH_BYTES = 16 << 20
+_PCHTXT_ESCAPES = {"a": 7, "b": 8, "e": 27, "f": 12, "n": 10, "r": 13, "t": 9, "v": 11}
+
+
+class ExefsPatchError(ValueError):
+    pass
+
+
+def parse_ips(data: bytes) -> list[tuple[int, bytes]]:
+    """Parse IPS ('PATCH', 3-byte offsets) or IPS32 ('IPS32', 4-byte offsets) into [(offset, bytes)]."""
+    if data[:5] == b"PATCH":
+        width, eof = 3, b"EOF"
+    elif data[:5] == b"IPS32":
+        width, eof = 4, b"EEOF"
+    else:
+        raise ExefsPatchError("not an IPS/IPS32 file")
+    pos = 5
+    out: list[tuple[int, bytes]] = []
+    while True:
+        head = data[pos : pos + width]
+        if len(head) < width:
+            raise ExefsPatchError("missing EOF marker")
+        pos += width
+        if head == eof:
+            return out
+        offset = int.from_bytes(head, "big")
+        if pos + 2 > len(data):
+            raise ExefsPatchError("truncated IPS record")
+        size = int.from_bytes(data[pos : pos + 2], "big")
+        pos += 2
+        if size == 0:
+            if pos + 3 > len(data):
+                raise ExefsPatchError("truncated IPS RLE record")
+            rle_len = int.from_bytes(data[pos : pos + 2], "big")
+            out.append((offset, data[pos + 2 : pos + 3] * rle_len))
+            pos += 3
+        else:
+            if pos + size > len(data):
+                raise ExefsPatchError("truncated IPS payload")
+            out.append((offset, data[pos : pos + size]))
+            pos += size
+
+
+def _pchtxt_line(raw: str) -> str:
+    line = raw.lstrip()
+    quote = ""
+    i = 0
+    while i < len(line):
+        c = line[i]
+        if c == "\\" and i + 1 < len(line):
+            i += 2
+            continue
+        if c in "\"'":
+            quote = "" if c == quote else (quote or c)
+        elif not quote and c in "/#":
+            break
+        i += 1
+    return line[:i].rstrip()
+
+
+def parse_pchtxt(text: str) -> tuple[str, list[tuple[int, bytes]]]:
+    """Parse an IPSwitch .pchtxt into (build_id_64_upper, [(offset, bytes)])."""
+    bid = ""
+    shift = 0
+    blocks: list[tuple[bool, dict[int, bytes]]] = []
+    for raw in re.split(r"[\r\n]+", text):
+        line = _pchtxt_line(raw)
+        if not line:
+            continue
+        if line[0] == "@" and len(line) > 2:
+            kind = line[1].lower()
+            if kind == "n":
+                bid = line[8:].strip().upper()[:64].ljust(64, "0")
+            elif kind == "s":
+                break
+            elif kind in ("e", "d"):
+                blocks.append((kind == "e", {}))
+            elif line.startswith("@flag offset_shift"):
+                try:
+                    shift = int(line[18:].split()[0], 0)
+                except (ValueError, IndexError):
+                    raise ExefsPatchError(f"bad offset_shift: {line}") from None
+            continue
+        m = re.match(r"(?:0[xX])?([0-9a-fA-F]+)", line)
+        if not blocks or not m:
+            continue
+        offset = int(m.group(1), 16) + shift
+        quote = re.search(r"[\"']", line)
+        if quote:
+            body = bytearray()
+            i = quote.end()
+            while i < len(line) and line[i] != quote.group():
+                if line[i] == "\\" and i + 1 < len(line):
+                    body.append(_PCHTXT_ESCAPES.get(line[i + 1], ord(line[i + 1]) & 255))
+                    i += 2
+                else:
+                    body.append(ord(line[i]) & 255)
+                    i += 1
+            blocks[-1][1][offset] = bytes(body)
+        elif " " in line or "\t" in line:
+            digits = re.split(r"\s", line)[-1]
+            try:
+                blocks[-1][1][offset] = bytes.fromhex(digits[len(digits) % 2 :])
+            except ValueError:
+                raise ExefsPatchError(f"bad hex value: {line}") from None
+    return bid, [w for enabled, records in blocks if enabled for w in records.items()]
+
+
+class NsoImage:
+    """Minimal NSO0 parser/serializer for applying ExeFS mod code patches."""
+
+    def __init__(self, raw: bytes) -> None:
+        if len(raw) < NSO_HEADER_SIZE or raw[:4] != b"NSO0":
+            raise ExefsPatchError("not an NSO0 module")
+        self.header = bytearray(raw[:NSO_HEADER_SIZE])
+        flags = struct.unpack_from("<I", raw, 0xC)[0]
+        self.build_id = raw[0x40:0x60].hex().upper()
+        self.segs: list[tuple[int, bytearray]] = []
+        lz4_block = None
+        for i in range(3):
+            file_off, mem_off, size = struct.unpack_from("<III", raw, 0x10 + i * 0x10)
+            csize = struct.unpack_from("<I", raw, 0x60 + i * 4)[0]
+            compressed = bool((flags >> i) & 1)
+            data = raw[file_off : file_off + (csize if compressed else size)]
+            if compressed:
+                if lz4_block is None:
+                    import lz4.block as lz4_block  # type: ignore[import-not-found]
+                data = lz4_block.decompress(data, uncompressed_size=size)
+            if len(data) != size:
+                raise ExefsPatchError("NSO segment lies outside file")
+            self.segs.append((mem_off, bytearray(data)))
+
+    def locate(self, start: int, size: int) -> tuple[int, int] | None:
+        for i, (mem_off, data) in enumerate(self.segs):
+            if mem_off <= start and start + size <= mem_off + len(data):
+                return i, start - mem_off
+        return None
+
+    def to_bytes(self) -> bytes:
+        header = bytearray(self.header)
+        struct.pack_into("<I", header, 0xC, struct.unpack_from("<I", header, 0xC)[0] & ~7)
+        body = bytearray()
+        at = NSO_HEADER_SIZE
+        for i, (mem_off, data) in enumerate(self.segs):
+            struct.pack_into("<III", header, 0x10 + i * 0x10, at, mem_off, len(data))
+            struct.pack_into("<I", header, 0x60 + i * 4, len(data))
+            header[0xA0 + i * 0x20 : 0xC0 + i * 0x20] = hashlib.sha256(data).digest()
+            body.extend(data)
+            at += len(data)
+        return bytes(header) + bytes(body)
+
+
+def _table_sites(path: Path | None) -> dict[str, list[int]]:
+    if path is None or not path.is_file():
+        return {}
+    out: dict[str, list[int]] = {}
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        f = raw.split("#", 1)[0].split()
+        try:
+            if f[0] in ("site", "guard"):
+                out.setdefault(f[2], []).append(int(f[3], 16))
+            elif f[0] == "spin":
+                out.setdefault(f[1], []).extend(int(x, 16) for x in f[2:])
+        except (IndexError, ValueError):
+            continue
+    return out
+
+
+def _check_patch_writes(nso: NsoImage, writes: list[tuple[int, bytes]], sites: list[int]) -> str | None:
+    text_off, text = nso.segs[0]
+    max_end = max(m + len(d) for m, d in nso.segs)
+    for offset, data in writes:
+        start = offset - NSO_HEADER_SIZE
+        if start < 0 or not data or start + len(data) > max_end:
+            return f"write at {offset:#x} ({len(data)} bytes) is outside the module image (code starts at 0x100)"
+        if nso.locate(start, len(data)) is None:
+            return f"write at {offset:#x} ({len(data)} bytes) is not inside one segment of the module"
+        for site in sites:
+            at = site - text_off
+            if start < site + 4 and site < start + len(data) and 0 <= at <= len(text) - 4:
+                new = bytearray(text[at : at + 4])
+                for k in range(4):
+                    if start <= site + k < start + len(data):
+                        new[k] = data[site + k - start]
+                if new != text[at : at + 4]:
+                    return f"write at {offset:#x} modifies protected recomp patch site {site:#x}"
+    return None
+
+
+def _child_dir_ci(path: Path, name: str) -> Path | None:
+    try:
+        return next((p for p in path.iterdir() if p.is_dir() and p.name.lower() == name), None)
+    except OSError:
+        return None
+
+
+def _mod_patch_folders(mod_root: Path) -> list[Path]:
+    out: list[Path] = []
+    if d := _child_dir_ci(mod_root, "exefs"):
+        out.append(d)
+    atmo = _child_dir_ci(mod_root, "atmosphere")
+    for base in (_child_dir_ci(atmo, "contents") if atmo else None, _child_dir_ci(mod_root, "contents")):
+        if base:
+            for t in sorted(base.iterdir()):
+                if t.is_dir() and (e := _child_dir_ci(t, "exefs")):
+                    out.append(e)
+    if atmo and (d := _child_dir_ci(atmo, "exefs_patches")):
+        out.extend(sorted(p for p in d.iterdir() if p.is_dir()))
+    return out
+
+
+def discover_exefs_patch_files(mods_dir: Path | None) -> list[tuple[str, str, Path]]:
+    """Return [(mod_name, rel_posix, path)] for .ips/.ips32/.pchtxt ExeFS patches under *mods_dir*."""
+    if mods_dir is None or not mods_dir.is_dir():
+        return []
+    found: list[tuple[str, str, Path]] = []
+    # Support both a mods/ container (<mods_dir>/<mod>/exefs/*.ips) and a direct single-mod dir.
+    direct_folders = _mod_patch_folders(mods_dir)
+    if direct_folders:
+        mod_entries = [(mods_dir.name, mods_dir, direct_folders)]
+    else:
+        mod_entries = []
+        for p in sorted((d for d in mods_dir.iterdir() if d.is_dir() and not d.name.startswith(".")), key=lambda d: d.name.lower()):
+            folders = _mod_patch_folders(p)
+            if folders:
+                mod_entries.append((p.name, p, folders))
+
+    for mod_name, mod_root, folders in mod_entries:
+        files: list[Path] = []
+        for d in folders:
+            for f in d.iterdir():
+                if not f.is_file():
+                    continue
+                if f.suffix.lower() in (".ips", ".ips32", ".pchtxt"):
+                    if f.stat().st_size > MAX_EXEFS_PATCH_BYTES:
+                        print(f"[mods] WARNING: skipping oversized patch {mod_name}/{f.name} (>16 MiB)")
+                    else:
+                        files.append(f)
+        for f in sorted(files, key=lambda p: p.as_posix().lower()):
+            found.append((mod_name, f.relative_to(mod_root).as_posix(), f))
+
+    if not found:
+        flat_files = sorted(
+            (f for f in mods_dir.iterdir() if f.is_file() and f.suffix.lower() in (".ips", ".ips32", ".pchtxt")),
+            key=lambda p: p.name.lower(),
+        )
+        for f in flat_files:
+            if f.stat().st_size <= MAX_EXEFS_PATCH_BYTES:
+                found.append((mods_dir.name, f.name, f))
+    return found
+
+
+def exefs_patch_key(mods_dir: Path | None) -> str:
+    files = discover_exefs_patch_files(mods_dir)
+    if not files:
+        return "none"
+    payload = [(mod, rel, file_sha256(path)) for mod, rel, path in files]
+    return hashlib.sha256(json.dumps(payload).encode("utf-8")).hexdigest()
+
+
+def apply_exefs_mod_patches(
+    exefs_dir: Path,
+    staged_exefs_dir: Path,
+    mods_dir: Path | None,
+    *,
+    patches_txt: Path | None = DEFAULT_PATCHES_TXT,
+    modules: tuple[str, ...] = DEFAULT_MODULES,
+) -> list[tuple[str, int, bytes]]:
+    """Apply matching .ips/.ips32/.pchtxt patches into *staged_exefs_dir*. No-op when none match."""
+    files = discover_exefs_patch_files(mods_dir)
+    if not files:
+        return []
+
+    nso_mods: dict[str, NsoImage] = {}
+    for f in sorted(exefs_dir.iterdir()):
+        if f.is_file():
+            raw = f.read_bytes()
+            if raw[:4] == b"NSO0":
+                nso_mods[f.name] = NsoImage(raw)
+
+    sites = _table_sites(patches_txt)
+    changed: set[str] = set()
+    applied: list[tuple[str, int, bytes]] = []
+    for mod_name, rel, patch_file in files:
+        try:
+            suffix = patch_file.suffix.lower()
+            if suffix in (".ips", ".ips32"):
+                bid = patch_file.name.split(".")[0].upper()[:64].ljust(64, "0")
+                writes = parse_ips(patch_file.read_bytes())
+            else:
+                bid, writes = parse_pchtxt(patch_file.read_text(encoding="latin-1"))
+        except ExefsPatchError as exc:
+            print(f"[mods] WARNING: skipped {mod_name}/{rel}: {exc}")
+            continue
+
+        target_mod = next((name for name, nso in nso_mods.items() if nso.build_id == bid), None) if bid else None
+        if target_mod is None:
+            print(f"[mods] WARNING: skipped {mod_name}/{rel}: build id matches no ExeFS module")
+            continue
+        if target_mod not in modules:
+            print(f"[mods] WARNING: skipped {mod_name}/{rel}: targets {target_mod}, not in {modules}")
+            continue
+        err = _check_patch_writes(nso_mods[target_mod], writes, sites.get(target_mod, []))
+        if err:
+            print(f"[mods] WARNING: skipped {mod_name}/{rel}: {err}")
+            continue
+
+        for offset, data in writes:
+            start = offset - NSO_HEADER_SIZE
+            seg_idx, seg_off = nso_mods[target_mod].locate(start, len(data))  # type: ignore[misc]
+            nso_mods[target_mod].segs[seg_idx][1][seg_off : seg_off + len(data)] = data
+            applied.append((target_mod, start, bytes(data)))
+        changed.add(target_mod)
+        print(
+            f"[mods] Applied {mod_name}/{rel} -> {target_mod} "
+            f"({len(writes)} writes, {sum(len(d) for _, d in writes)} bytes)"
+        )
+
+    if not changed:
+        return []
+
+    if staged_exefs_dir.exists():
+        shutil.rmtree(staged_exefs_dir)
+    staged_exefs_dir.mkdir(parents=True, exist_ok=True)
+    for f in exefs_dir.iterdir():
+        if f.is_file():
+            dst = staged_exefs_dir / f.name
+            if f.name in changed:
+                dst.write_bytes(nso_mods[f.name].to_bytes())
+            else:
+                shutil.copy2(f, dst)
+    return applied
 
 
 def validate_exefs(exefs_dir: Path, expected_path: Path | None = None) -> tuple[dict, dict[str, str]]:
@@ -422,6 +758,7 @@ def stage_packed_game_files(
     build_dir: Path,
     *,
     include_dlc: bool = False,
+    expected_data: dict | None = None,
 ) -> dict[str, object]:
     """Stage ExeFS + packed merged base+update romfs.bin (+ optional DLC aoc-0/romfs.bin) into *out_dir*."""
     exefs_src = game_dir / "updates" / "458752" / "exefs"
@@ -450,6 +787,12 @@ def stage_packed_game_files(
         merged.update(_scan_loose_tree_paths(flat_romfs))
     if not merged:
         raise SystemExit(f"Missing RomFS files to pack under {game_dir}")
+
+    if expected_data:
+        try:
+            validate_romfs_file_count(len(merged), expected_data, path_label=str(game_dir), warn_cb=print)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
 
     romfs_out_dir = out_dir / "game" / "romfs"
     romfs_bin = romfs_out_dir / "romfs.bin"
@@ -544,7 +887,12 @@ def _build_loose_index_from_map(file_map: dict[str, int]) -> tuple[bytes, int, s
     return idx_bytes, off, inv_hash.hexdigest(), len(entries)
 
 
-def build_merged_romfs_index(game_dir: Path, build_dir: Path) -> dict[str, object]:
+def build_merged_romfs_index(
+    game_dir: Path,
+    build_dir: Path,
+    *,
+    expected_data: dict | None = None,
+) -> dict[str, object]:
     """Merge base/romfs + updates/458752/romfs (or flat romfs/) and optional dlc/040074a01bf13001 into build_dir."""
     base_romfs = game_dir / "base" / "romfs"
     upd_romfs = game_dir / "updates" / "458752" / "romfs"
@@ -568,6 +916,12 @@ def build_merged_romfs_index(game_dir: Path, build_dir: Path) -> dict[str, objec
         flat_map = _scan_loose_tree(flat_romfs)
         base_count = len(flat_map)
         merged.update(flat_map)
+
+    if expected_data:
+        try:
+            validate_romfs_file_count(len(merged), expected_data, path_label=str(game_dir), warn_cb=print)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
 
     idx_bytes, virtual_size, inv_sha, file_count = _build_loose_index_from_map(merged)
     idx_sha = hashlib.sha256(idx_bytes).hexdigest()
@@ -628,6 +982,7 @@ def generate_modules_c(
     target: str = TARGET_NAME,
     expected: dict | None = None,
     port_ver: str | None = None,
+    mod_patches: list[tuple[str, int, bytes]] | tuple[tuple[str, int, bytes], ...] = (),
 ) -> str:
     """Emit modules.c binding layout, linked module tables, ExeFS hashes, and PS5 runtime paths."""
     resolved_paths = {k: str(v) for k, v in (paths or DEFAULT_PS5_PATHS).items()}
@@ -671,6 +1026,13 @@ def generate_modules_c(
     for fname, digest in sorted(hashes.items()):
         lines.append(f"    {{{c_string(fname)}, {c_string(digest)}}},")
     lines += ["};", f"const int rt_exefs_sha256_count = {len(hashes)};", ""]
+
+    for i, (mod_name, offset, data) in enumerate(mod_patches):
+        lines.append(f"static const uint8_t rt_mod_patch_{i}[] = {{{','.join(str(b) for b in data)}}};")
+    lines += ["const RtModPatch rt_mod_patches[] = {"]
+    for i, (mod_name, offset, data) in enumerate(mod_patches):
+        lines.append(f"    {{{c_string(mod_name)}, {offset:#x}, {len(data)}, rt_mod_patch_{i}}},")
+    lines += ["    {0, 0, 0, 0}   // keeps the array non-empty", "};", f"const int rt_mod_patch_count = {len(mod_patches)};", ""]
 
     for key in ("exefs", "romfs", "profile"):
         lines.append(f"const char rt_default_{key}[] = {c_string(resolved_paths[key])};")
@@ -1039,6 +1401,7 @@ def build_dkb(
     pack_romfs: bool | None = None,
     include_dlc: bool = False,
     storage_root: str = "/data",
+    mods_dir: Path | None = None,
 ) -> Path:
     t0 = time.monotonic()
     if mode not in ("headless", "vulkan"):
@@ -1075,12 +1438,36 @@ def build_dkb(
         else work_root / "out" / (f"{TITLE_ID}-headless" if mode == "headless" else TITLE_ID)
     )
 
-    # 1. Validate ExeFS hashes
+    # 1. Validate ExeFS hashes (against original unpatched ExeFS)
     expected_data, exefs_hashes = validate_exefs(exefs_dir, DEFAULT_EXPECTED_JSON)
     print(f"[exefs] Validated {len(exefs_hashes)} files in {exefs_dir}")
 
+    # 1b. Apply optional ExeFS .ips/.ips32/.pchtxt mod patches into a staged copy before lifting
+    effective_mods_dir = mods_dir
+    if effective_mods_dir is None:
+        for cand in (resolved_out / "mods", resolved_game / "mods"):
+            if cand.is_dir():
+                effective_mods_dir = cand
+                break
+    patch_key = exefs_patch_key(effective_mods_dir)
+    patch_key_file = gen_dir / ".exefs_patch_key"
+    prev_patch_key = patch_key_file.read_text(encoding="utf-8").strip() if patch_key_file.is_file() else "none"
+    patched_exefs_dir = build_dir / "exefs-patched"
+    mod_patches = apply_exefs_mod_patches(exefs_dir, patched_exefs_dir, effective_mods_dir)
+    lift_exefs_dir = patched_exefs_dir if mod_patches else exefs_dir
+    need_relift = force_lift or (patch_key != prev_patch_key)
+
     # 2. Lift ExeFS into build/dkb458752/gen/
-    run_lift(exefs_dir, gen_dir, DEFAULT_MODULES, jobs=job_count, force=force_lift)
+    run_lift(lift_exefs_dir, gen_dir, DEFAULT_MODULES, jobs=job_count, force=need_relift)
+    write_if_changed(patch_key_file, patch_key + "\n")
+    patches_json = gen_dir / "exefs_patches.json"
+    if mod_patches:
+        write_if_changed(
+            patches_json,
+            json.dumps([{"module": m, "offset": o, "hex": d.hex()} for m, o, d in mod_patches]),
+        )
+    else:
+        patches_json.unlink(missing_ok=True)
 
     # 3. RomFS + DLC index
     idx_bin = build_dir / "romfs-index.bin"
@@ -1101,13 +1488,29 @@ def build_dkb(
             except (OSError, ValueError):
                 cached_ok = False
         if cached_ok:
+            if isinstance(prev.get("merged_file_count"), int):
+                try:
+                    validate_romfs_file_count(
+                        prev["merged_file_count"],
+                        expected_data,
+                        path_label=str(resolved_game),
+                        warn_cb=print,
+                    )
+                except ValueError as exc:
+                    raise SystemExit(str(exc)) from None
             print(f"[romfs] Reusing cached {idx_bin} ({prev.get('merged_file_count')} entries)")
         else:
-            build_merged_romfs_index(resolved_game, build_dir)
+            build_merged_romfs_index(resolved_game, build_dir, expected_data=expected_data)
 
     should_pack_romfs = (mode == "vulkan") if pack_romfs is None else bool(pack_romfs)
     if should_pack_romfs and not skip_romfs_index:
-        stage_packed_game_files(resolved_game, resolved_out, build_dir, include_dlc=include_dlc)
+        stage_packed_game_files(
+            resolved_game,
+            resolved_out,
+            build_dir,
+            include_dlc=include_dlc,
+            expected_data=expected_data,
+        )
 
     # 4. Emit modules.c
     layout = read_layout(gen_dir)
@@ -1123,6 +1526,7 @@ def build_dkb(
             paths=ps5_paths,
             target=TARGET_NAME,
             expected=expected_data,
+            mod_patches=mod_patches,
         ),
     )
 
@@ -1228,6 +1632,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="/data",
         help="Target PS5 storage root (/data, /mnt/ext1, /mnt/ext0, /mnt/usb0). Default: /data.",
     )
+    parser.add_argument(
+        "--mods-dir",
+        type=Path,
+        default=None,
+        help="Optional mods directory containing exefs/ (.ips, .ips32, .pchtxt) code patches.",
+    )
     return parser.parse_args(argv)
 
 
@@ -1246,6 +1656,7 @@ def main(argv: list[str] | None = None) -> int:
         pack_romfs=args.pack_romfs,
         include_dlc=args.include_dlc,
         storage_root=args.storage,
+        mods_dir=args.mods_dir,
     )
     return 0
 

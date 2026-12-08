@@ -148,6 +148,7 @@ API_GROUP_PREFIXES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "plat_user_locale",
             "plat_font_path",
             "plat_os_version",
+            "plat_firmware_ids",
             "plat_stderr_path",
             "plat_clipboard_set",
             "plat_open_folder",

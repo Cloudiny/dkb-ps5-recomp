@@ -159,6 +159,19 @@ def test_build_merged_romfs_index_and_dlc_presence(tmp_path: Path) -> None:
     assert meta["dlc_present"] is True
     assert meta["dlc_file_count"] == 1
 
+    # 1% RomFS tolerance in build_merged_romfs_index / stage_packed_game_files
+    build_dkb_ps5.build_merged_romfs_index(
+        game_dir,
+        out_dir / "tol_ok",
+        expected_data={"display_version": "3.2.0", "romfs_file_count": 3, "romfs_file_count_update_only": 3},
+    )
+    with pytest.raises(SystemExit, match="Incomplete RomFS"):
+        build_dkb_ps5.build_merged_romfs_index(
+            game_dir,
+            out_dir / "tol_fail",
+            expected_data={"display_version": "3.2.0", "romfs_file_count": 100, "romfs_file_count_update_only": 100},
+        )
+
 
 def test_validate_exefs_hashes_detects_mismatch(tmp_path: Path) -> None:
     exefs = tmp_path / "exefs"
@@ -259,3 +272,111 @@ def test_headless_fself_and_package_when_built() -> None:
     magic, file_count, _ = struct.unpack_from("<8sQQ", idx_bin.read_bytes(), 0)
     assert magic == b"TOTKRFS1"
     assert file_count > 1000
+
+
+def _make_test_nso(build_id_byte: int, text_size: int = 0x100) -> bytes:
+    header = bytearray(0x100)
+    header[0:4] = b"NSO0"
+    text = bytearray(b"\x1f\x20\x03\xd5" * (text_size // 4))
+    rodata = bytearray(b"\x00" * 0x40)
+    data = bytearray(b"\x00" * 0x40)
+    header[0x40:0x60] = bytes([build_id_byte]) * 0x20
+    segs = [(0x0, text), (0x1000, rodata), (0x2000, data)]
+    off = 0x100
+    body = bytearray()
+    for idx, (mem_off, seg_bytes) in enumerate(segs):
+        struct.pack_into("<III", header, 0x10 + idx * 0x10, off, mem_off, len(seg_bytes))
+        struct.pack_into("<I", header, 0x60 + idx * 4, len(seg_bytes))
+        header[0xA0 + idx * 0x20 : 0xC0 + idx * 0x20] = hashlib.sha256(seg_bytes).digest()
+        body.extend(seg_bytes)
+        off += len(seg_bytes)
+    return bytes(header) + bytes(body)
+
+
+def test_generate_modules_c_emits_rt_mod_patches_empty_and_populated() -> None:
+    layout = [("main", 0x7000000000, 0x10000)]
+    hashes = {"main": "a" * 64}
+
+    empty_c = build_dkb_ps5.generate_modules_c(layout=layout, linked=["main"], hashes=hashes)
+    assert "const RtModPatch rt_mod_patches[] = {" in empty_c
+    assert "{0, 0, 0, 0}" in empty_c
+    assert "const int rt_mod_patch_count = 0;" in empty_c
+
+    pop_c = build_dkb_ps5.generate_modules_c(
+        layout=layout,
+        linked=["main"],
+        hashes=hashes,
+        mod_patches=[("main", 0x4, b"\x00\x00\x80\xd2")],
+    )
+    assert "static const uint8_t rt_mod_patch_0[] = {0,0,128,210};" in pop_c
+    assert '{"main", 0x4, 4, rt_mod_patch_0},' in pop_c
+    assert "const int rt_mod_patch_count = 1;" in pop_c
+
+
+def test_apply_exefs_mod_patches_ips_ips32_pchtxt_and_noop(tmp_path: Path) -> None:
+    exefs_dir = tmp_path / "exefs"
+    exefs_dir.mkdir()
+    main_bid_byte = 0xAB
+    main_bid_hex = (f"{main_bid_byte:02X}" * 32)
+    orig_main = _make_test_nso(main_bid_byte, text_size=0x80)
+    (exefs_dir / "main").write_bytes(orig_main)
+    (exefs_dir / "sdk").write_bytes(_make_test_nso(0xCD, text_size=0x40))
+    (exefs_dir / "rtld").write_bytes(b"RTLD")
+    (exefs_dir / "main.npdm").write_bytes(b"NPDM")
+
+    staged_dir = tmp_path / "exefs-patched"
+    # No-op when mods_dir is None or empty
+    assert build_dkb_ps5.apply_exefs_mod_patches(exefs_dir, staged_dir, None) == []
+    assert not staged_dir.exists()
+
+    mods_dir = tmp_path / "mods"
+    mod_exefs = mods_dir / "01_test_mod" / "exefs"
+    mod_exefs.mkdir(parents=True)
+
+    # .ips patching NSO offset 0x104 (image offset 0x4)
+    ips_bytes = b"PATCH" + (0x104).to_bytes(3, "big") + (4).to_bytes(2, "big") + b"\x01\x02\x03\x04" + b"EOF"
+    (mod_exefs / f"{main_bid_hex}.ips").write_bytes(ips_bytes)
+
+    # .ips32 patching NSO offset 0x108 (image offset 0x8)
+    ips32_bytes = b"IPS32" + (0x108).to_bytes(4, "big") + (4).to_bytes(2, "big") + b"\xaa\xbb\xcc\xdd" + b"EEOF"
+    (mod_exefs / f"{main_bid_hex}.ips32").write_bytes(ips32_bytes)
+
+    # .pchtxt patching image offset 0xC via @flag offset_shift 0x100
+    (mod_exefs / "custom.pchtxt").write_text(
+        f"@nsobid-{main_bid_hex}\n"
+        "@flag offset_shift 0x100\n"
+        "@enabled\n"
+        "000C 11223344\n"
+        "@disabled\n"
+        "0010 99999999\n",
+        encoding="utf-8",
+    )
+
+    # Protected site table blocks a patch touching image offset 0x20
+    patches_txt = tmp_path / "patches.txt"
+    patches_txt.write_text("site x main 0x20\n", encoding="utf-8")
+    (mod_exefs / "blocked.pchtxt").write_text(
+        f"@nsobid-{main_bid_hex}\n@enabled\n0120 DEADBEEF\n",
+        encoding="utf-8",
+    )
+
+    applied = build_dkb_ps5.apply_exefs_mod_patches(
+        exefs_dir,
+        staged_dir,
+        mods_dir,
+        patches_txt=patches_txt,
+    )
+    assert applied == [
+        ("main", 0x4, b"\x01\x02\x03\x04"),
+        ("main", 0x8, b"\xaa\xbb\xcc\xdd"),
+        ("main", 0xC, b"\x11\x22\x33\x44"),
+    ]
+    assert (exefs_dir / "main").read_bytes() == orig_main  # original ExeFS untouched
+    patched_main = (staged_dir / "main").read_bytes()
+    assert patched_main[0x104:0x108] == b"\x01\x02\x03\x04"
+    assert patched_main[0x108:0x10C] == b"\xaa\xbb\xcc\xdd"
+    assert patched_main[0x10C:0x110] == b"\x11\x22\x33\x44"
+    assert patched_main[0x110:0x114] == b"\x1f\x20\x03\xd5"  # @disabled not applied
+    assert patched_main[0x120:0x124] == b"\x1f\x20\x03\xd5"  # blocked site not applied
+    assert (staged_dir / "rtld").read_bytes() == b"RTLD"
+    assert (staged_dir / "main.npdm").read_bytes() == b"NPDM"

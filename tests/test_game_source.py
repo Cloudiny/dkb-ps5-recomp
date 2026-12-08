@@ -14,9 +14,11 @@ import pytest
 
 from builder.game_source import (
     EXEFS_REQUIRED,
+    ROMFS_SHORT_OK,
     is_supported_game_file,
     locate_extracted_dump,
     resolve_game_source,
+    validate_romfs_file_count,
 )
 
 
@@ -155,3 +157,58 @@ def test_gui_obsidian_gold_and_folder_file_controls(monkeypatch: pytest.MonkeyPa
     assert win.btn_lang_es.property("active") == "true"
     win.close()
     app.processEvents()
+
+
+def test_romfs_one_percent_tolerance_accepts_update_only_warns_small_gap_and_rejects_large_gap(
+    tmp_path: Path,
+) -> None:
+    import hashlib
+    import json
+
+    assert ROMFS_SHORT_OK == pytest.approx(0.01)
+    expected = {
+        "display_version": "3.2.0",
+        "romfs_file_count": 77383,
+        "romfs_file_count_update_only": 77342,
+    }
+
+    warnings: list[str] = []
+    assert validate_romfs_file_count(77383, expected, warn_cb=warnings.append) == "ok"
+    assert validate_romfs_file_count(77342, expected, warn_cb=warnings.append) == "ok"
+    assert warnings == []
+
+    # 132 files short (~0.17%, within 1% tolerance): warn only, do not fail.
+    assert validate_romfs_file_count(77210, expected, path_label="dump", warn_cb=warnings.append) == "warn_short"
+    assert len(warnings) == 1
+    assert "1%" in warnings[0]
+
+    # Extra files (mods/leftovers): warn only, do not fail.
+    assert validate_romfs_file_count(77500, expected, path_label="dump", warn_cb=warnings.append) == "warn_extra"
+    assert len(warnings) == 2
+
+    # >1% missing (77342 * 0.99 = 76568.58 -> 76568 fails).
+    with pytest.raises(ValueError, match="Incomplete RomFS"):
+        validate_romfs_file_count(76568, expected, path_label="dump", warn_cb=warnings.append)
+
+    # End-to-end check inside resolve_game_source when upstream expected-*.json matches exefs/main.
+    dump = _create_fake_dump(tmp_path / "real_like_dump")
+    main_bytes = b"DKB_320_MAIN_FOR_TEST"
+    (dump / "exefs" / "main").write_bytes(main_bytes)
+    (dump / "romfs" / "only_one.bin").write_bytes(b"1")
+
+    fake_upstream = tmp_path / "upstream"
+    (fake_upstream / "tools" / "data").mkdir(parents=True)
+    (fake_upstream / "tools" / "data" / "expected-dkb458752.json").write_text(
+        json.dumps(
+            {
+                "display_version": "3.2.0",
+                "romfs_file_count": 1000,
+                "romfs_file_count_update_only": 1000,
+                "exefs_sha256": {"main": hashlib.sha256(main_bytes).hexdigest()},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="Incomplete RomFS"):
+        resolve_game_source(dump, work_dir=tmp_path / "work", upstream_root=fake_upstream)

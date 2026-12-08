@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -15,6 +16,7 @@ import tempfile
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 NUP_SUFFIXES: tuple[str, ...] = (".nup", ".nx")
 ENCRYPTED_SWITCH_SUFFIXES: tuple[str, ...] = (".xci", ".nsp")
@@ -35,6 +37,133 @@ SUPPORTED_FILE_SUFFIXES: tuple[str, ...] = (
 
 EXEFS_REQUIRED: tuple[str, ...] = ("main", "sdk", "rtld", "main.npdm")
 EXTRACT_STAMP = ".extract_stamp.json"
+ROMFS_SHORT_OK: float = 0.01
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(1 << 20):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def load_expected_for_exefs(exefs_dir: Path, upstream_root: Path | None) -> dict[str, Any] | None:
+    """Return parsed ``tools/data/expected-*.json`` matching ``exefs/main`` SHA-256, or None."""
+    if upstream_root is None:
+        return None
+    main_path = exefs_dir / "main"
+    data_dir = upstream_root / "tools" / "data"
+    if not main_path.is_file() or not data_dir.is_dir():
+        return None
+    main_sha = _sha256_file(main_path).lower()
+    for cand in sorted(data_dir.glob("expected-*.json")):
+        try:
+            data = json.loads(cand.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        want = str((data.get("exefs_sha256") or {}).get("main", "")).lower()
+        if want and want == main_sha:
+            return data
+    return None
+
+
+def validate_romfs_file_count(
+    count: int,
+    expected_data: dict[str, Any] | None,
+    *,
+    path_label: str = "",
+    warn_cb: Callable[[str], None] | None = None,
+) -> str:
+    """Apply upstream v0.5.7's 1% RomFS file-count tolerance check.
+
+    Accepts counts between ``romfs_file_count_update_only`` (e.g. 3.2.0 update-only dumps)
+    and ``romfs_file_count`` without warning; warns when missing <=1% or when extra files are
+    present; raises ``ValueError`` when >1% of expected files are missing.
+    """
+    if not expected_data:
+        return "ok"
+    most = expected_data.get("romfs_file_count")
+    least = expected_data.get("romfs_file_count_update_only", most)
+    if most is None or least is None:
+        return "ok"
+
+    version = str(expected_data.get("display_version") or "unknown")
+    loc = f" in {path_label}" if path_label else ""
+    if least <= count <= most:
+        return "ok"
+    if count < least:
+        min_ok = least * (1.0 - ROMFS_SHORT_OK)
+        if count < min_ok:
+            raise ValueError(
+                f"Incomplete RomFS{loc}: found {count:,} files, expected at least {least:,} "
+                f"for {version} (>1% missing; minimum tolerated {int(min_ok):,})."
+            )
+        if warn_cb is not None:
+            warn_cb(
+                f"[romfs] WARNING: RomFS{loc} has {count:,} files, slightly below expected "
+                f"{least:,} for {version} (within 1% tolerance)."
+            )
+        return "warn_short"
+
+    if warn_cb is not None:
+        warn_cb(
+            f"[romfs] WARNING: RomFS{loc} has {count:,} files (expected {most:,} for {version}; "
+            "extra files or mods present)."
+        )
+    return "warn_extra"
+
+
+def _scan_rel_files(root: Path, out: set[str]) -> None:
+    stack = [str(root)]
+    root_str = str(root)
+    while stack:
+        cur = stack.pop()
+        with os.scandir(cur) as it:
+            for entry in it:
+                if entry.name.startswith("."):
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(entry.path)
+                elif entry.is_file(follow_symlinks=False):
+                    out.add(os.path.relpath(entry.path, root_str).replace(os.sep, "/"))
+
+
+def _count_romfs_files_for_dump(dump_root: Path) -> int | None:
+    """Count merged loose RomFS files for *dump_root* (supporting base+update or flat romfs)."""
+    merged: set[str] = set()
+    base_romfs = dump_root / "base" / "romfs"
+    upd_romfs = dump_root / "updates" / "458752" / "romfs"
+    if base_romfs.is_dir() or upd_romfs.is_dir():
+        if base_romfs.is_dir():
+            _scan_rel_files(base_romfs, merged)
+        if upd_romfs.is_dir():
+            _scan_rel_files(upd_romfs, merged)
+        return len(merged)
+    if dump_root.parent.name == "updates" and (dump_root.parent.parent / "base" / "romfs").is_dir():
+        _scan_rel_files(dump_root.parent.parent / "base" / "romfs", merged)
+        if (dump_root / "romfs").is_dir():
+            _scan_rel_files(dump_root / "romfs", merged)
+        return len(merged)
+    flat_romfs = dump_root / "romfs"
+    if flat_romfs.is_dir():
+        _scan_rel_files(flat_romfs, merged)
+        return len(merged)
+    return None
+
+
+def _validate_dump_romfs_if_known(
+    dump_root: Path,
+    upstream_root: Path | None,
+    warn_cb: Callable[[str], None] | None,
+) -> None:
+    expected = load_expected_for_exefs(dump_root / "exefs", upstream_root)
+    if expected is None:
+        return
+    count = _count_romfs_files_for_dump(dump_root)
+    if count is None:
+        return
+    validate_romfs_file_count(count, expected, path_label=str(dump_root), warn_cb=warn_cb)
 
 
 def _normalized_suffix(path: Path) -> str:
@@ -254,6 +383,7 @@ def resolve_game_source(
     if src.is_dir():
         found = locate_extracted_dump(src)
         if found is not None:
+            _validate_dump_romfs_if_known(found, upstream_root, _log)
             return found
         # Fallback: folder containing a single container file (e.g. a folder with game.nup)
         containers = sorted(
@@ -308,6 +438,7 @@ def resolve_game_source(
                         and cached.relative_to(extract_root).as_posix() == saved.get("dump")
                     ):
                         _validate_extracted_symlinks(extract_root, cached)
+                        _validate_dump_romfs_if_known(cached, upstream_root, _log)
                         _log(f"Reusing already-extracted dump in {cached}")
                         return cached
         except (OSError, ValueError):
@@ -395,6 +526,7 @@ def resolve_game_source(
             )
 
     _validate_extracted_symlinks(extract_root, extracted)
+    _validate_dump_romfs_if_known(extracted, upstream_root, _log)
     stamp = {
         "archive": want_stamp,
         "dump": extracted.relative_to(extract_root).as_posix(),
