@@ -1145,7 +1145,7 @@ def _build_qt_classes() -> tuple[type[Any], type[Any]]:
             c1_lay.addLayout(row_out)
             lay.addWidget(c1)
 
-            # Card 2: DKB PS5 Presets (1080p/1440p, 60/120Hz, FSR 3.1 FrameGen, Prompts, Shaders, .ffpkg)
+            # Card 2: DKB PS5 Presets (1080p/1440p/4K Experimental, 60/120Hz, FSR 3.1 FrameGen, Prompts, Shaders, .ffpkg)
             c2 = QFrame()
             c2.setObjectName("Card")
             c2_lay = QVBoxLayout(c2)
@@ -1162,8 +1162,10 @@ def _build_qt_classes() -> tuple[type[Any], type[Any]]:
             self.lbl_res = QLabel()
             self.lbl_res.setObjectName("FieldLabel")
             self.res_combo = QComboBox()
-            for r in ("1920x1080", "2560x1440"):
-                self.res_combo.addItem(r, r)
+            self.res_combo.addItem("1920x1080 (Full HD)", "1920x1080")
+            self.res_combo.addItem("2560x1440 (QHD Default)", "2560x1440")
+            self.res_combo.addItem("3840x2160 (4K Experimental)", "3840x2160")
+            self.res_combo.setCurrentIndex(1)
 
             self.lbl_fps = QLabel()
             self.lbl_fps.setObjectName("FieldLabel")
@@ -2005,7 +2007,7 @@ def _build_qt_classes() -> tuple[type[Any], type[Any]]:
             is_win32 = sys.platform == "win32"
             game_source = Path(self.game_edit.text().strip()).expanduser()
             title_dir = self._resolve_title_dir(is_win32=is_win32)
-            res = str(self.res_combo.currentData() or "1920x1080")
+            res = str(self.res_combo.currentData() or "2560x1440")
             hz = int(self.fps_combo.currentData() or 60)
             fg = str(self.fg_combo.currentData() or "off")
             layout = str(self.layout_combo.currentData() or "western")

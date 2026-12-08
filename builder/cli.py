@@ -720,7 +720,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Prepared PS5 shader cache directory (default: build/shader-cache under repo or cwd in AppImage mode).",
     )
-    parser.add_argument("--res", choices=("1920x1080", "2560x1440"), default="2560x1440")
+    parser.add_argument("--res", choices=("1920x1080", "2560x1440", "3840x2160"), default="2560x1440")
     parser.add_argument("--hz", type=int, choices=(60, 120), default=60)
     parser.add_argument("--frame-gen", choices=("off", "fsr3"), default="off")
     parser.add_argument(

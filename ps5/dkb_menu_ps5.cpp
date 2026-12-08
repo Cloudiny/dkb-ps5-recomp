@@ -1,22 +1,21 @@
-/* dkb-ps5-recomp — PlayStation 5 Custom Donkey Kong Bananza In-Game Menu.
+/* dkb-ps5-recomp — PlayStation 5 Custom Donkey Kong Bananza In-Game Menu & FPS HUD.
  * Replaces upstream ui/menu.cpp on PS5 without modifying dkb-pc-recomp:
- *   - Keeps the iconic Donkey Kong bananas crest (draw_bananas) with an enhanced
- *     Bananza subterranean-gold & jungle-bark PS5 visual design.
- *   - DualSense-native vector footer hints (L1/R1, Cross, Circle) and 5 clean
- *     PlayStation 5 tabs (Display, Graphics, Sound, Controls, Game).
- *   - Strips all PC-only controls (window modes, ultrawide, GPU picker,
- *     desktop upscalers/filters, mouse & keyboard, handheld presets, and PC
- *     diagnostics tab).
- *   - Safe "Restore recommended PS5 defaults" preserves PS5 Vulkan stability keys.
+ *   - Modernized Bananza key-art obsidian/gold/red/cyan/magenta theme across menu & HUD.
+ *   - 100% English minimalist 4-tab layout (Display, Graphics, Controls, Game).
+ *   - Selectable FPS HUD position (Top Center default) persisted to ps5_hud_pos.txt.
+ *   - Supports 1080p, 1440p (Default), and 4K Experimental (3840x2160).
+ *   - Preserves Rule 14 attribution (github.com/Cloudiny + boot toast).
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #include <atomic>
+#include <ctype.h>
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -33,32 +32,27 @@ static int g_font_bad;
 
 #include "ui/binds_page.h"
 #include "ui/option_rows.h"
-#include "ui/perf_counter.h"
 
 extern "C" {
 #include "cfg.h"
 #include "input.h"
 #include "input_map.h"
-#include "ov.h"
 #include "perfmon.h"
 #include "platform/platform.h"
 #include "ui/menu.h"
 #include "ui_text.h"
-#include "window_filter.h"
 void rt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void vk_queue_lock(void);
 void vk_queue_unlock(void);
 int vk_splash_up(void);
-void gfx_fit_rect(int cw, int ch, int dw, int dh, int out[4]);
 int res_sizes(unsigned out[2], unsigned scene[2]);
 double frame_step_limit_hz(void);
 int frame_step_realtime(void);
 int rt_patch_set(const char *name);
-int hdr_native_on(void);
-int gfx_window_hdr10(void);
 int romfs_xbox_prompts_ready(void);
 int romfs_xbox_prompts_active(void);
-int dkb_ps5_menu_lang_is_es(void);
+uint64_t vk_fg_made_total(void);
+const char *dkb_ps5_data_root(void) __attribute__((weak));
 extern const int rt_game_version;
 extern const char rt_game_target[];
 extern const char rt_port_version[];
@@ -72,6 +66,10 @@ static_assert(sizeof(roboto_ttf) > 100000, "Roboto-Medium.ttf must be embedded")
 extern "C" const unsigned char *menu_font_ttf(size_t *size) {
     *size = sizeof roboto_ttf;
     return roboto_ttf;
+}
+
+static const char *ps5_menu_data_root(void) {
+    return dkb_ps5_data_root ? dkb_ps5_data_root() : "/data/dkb-ps5";
 }
 
 /* ---- Menu open state (thread-safe) ---- */
@@ -207,58 +205,59 @@ static ImVec4 rgb(int r, int g, int b, float a = 1.0f) {
     return ImVec4(r / 255.0f, g / 255.0f, b / 255.0f, a);
 }
 
-/* Custom Donkey Kong Bananza PS5 theme: rich subterranean bark, golden banana accents, DK red tie highlights. */
+/* Modernized Donkey Kong Bananza Key-Art Theme:
+ * Obsidian panel (#0D0C12), cards (#16141E), rows (#1D1A28), selected (#2A2438),
+ * Banana Gold (#FFC815), DK Tie Red (#E61E2A), Neon Cyan (#00E5FF), Neon Magenta (#FF2A85). */
 static void style_dk_ps5(ImGuiStyle &s) {
     ImGui::StyleColorsDark(&s);
     s.WindowRounding = 14;
-    s.PopupRounding = 12;
+    s.PopupRounding = 10;
     s.FrameRounding = 7;
     s.GrabRounding = 7;
     s.TabRounding = 7;
     s.ChildRounding = 10;
     s.ScrollbarRounding = 8;
-    s.WindowPadding = ImVec2(28, 22);
+    s.WindowPadding = ImVec2(26, 20);
     s.FramePadding = ImVec2(14, 8);
-    s.ItemSpacing = ImVec2(14, 11);
-    s.WindowBorderSize = 2.5f;
-    s.PopupBorderSize = 2.0f;
+    s.ItemSpacing = ImVec2(14, 10);
+    s.WindowBorderSize = 1.5f;
+    s.PopupBorderSize = 1.5f;
     s.FrameBorderSize = 1.0f;
-    s.ScrollbarSize = 16;
+    s.ScrollbarSize = 14;
 
     ImVec4 *c = s.Colors;
-    ImVec4 banana = rgb(252, 206, 48);
-    ImVec4 gold_border = rgb(168, 120, 46);
-    ImVec4 bark_bg = rgb(36, 22, 11, 0.96f);
+    ImVec4 gold = rgb(255, 200, 21);        /* #FFC815 */
+    ImVec4 cyan = rgb(0, 229, 255);         /* #00E5FF */
 
-    c[ImGuiCol_WindowBg] = bark_bg;
-    c[ImGuiCol_PopupBg] = rgb(32, 19, 9, 0.98f);
-    c[ImGuiCol_ChildBg] = ImVec4(0, 0, 0, 0);
-    c[ImGuiCol_Border] = gold_border;
-    c[ImGuiCol_Text] = rgb(248, 240, 220);
-    c[ImGuiCol_TextDisabled] = rgb(196, 174, 140);
-    c[ImGuiCol_FrameBg] = rgb(58, 36, 18);
-    c[ImGuiCol_FrameBgHovered] = rgb(86, 54, 24);
-    c[ImGuiCol_FrameBgActive] = rgb(108, 68, 28);
-    c[ImGuiCol_Button] = rgb(82, 50, 22);
-    c[ImGuiCol_ButtonHovered] = rgb(128, 78, 26);
-    c[ImGuiCol_ButtonActive] = rgb(156, 94, 28);
-    c[ImGuiCol_Header] = rgb(72, 44, 20);
-    c[ImGuiCol_HeaderHovered] = rgb(112, 68, 26);
-    c[ImGuiCol_HeaderActive] = rgb(138, 84, 28);
-    c[ImGuiCol_Tab] = rgb(52, 32, 16);
-    c[ImGuiCol_TabHovered] = rgb(122, 74, 26);
-    c[ImGuiCol_TabSelected] = rgb(96, 58, 22);
+    c[ImGuiCol_WindowBg] = rgb(13, 12, 18, 0.96f);     /* #0D0C12 */
+    c[ImGuiCol_PopupBg] = rgb(22, 20, 30, 0.98f);      /* #16141E */
+    c[ImGuiCol_ChildBg] = rgb(22, 20, 30, 0.92f);      /* #16141E */
+    c[ImGuiCol_Border] = rgb(42, 36, 56, 0.95f);       /* #2A2438 */
+    c[ImGuiCol_Text] = rgb(244, 242, 248);             /* #F4F2F8 */
+    c[ImGuiCol_TextDisabled] = rgb(156, 150, 174);
+    c[ImGuiCol_FrameBg] = rgb(29, 26, 40);             /* #1D1A28 */
+    c[ImGuiCol_FrameBgHovered] = rgb(42, 36, 56);      /* #2A2438 */
+    c[ImGuiCol_FrameBgActive] = rgb(54, 46, 72);
+    c[ImGuiCol_Button] = rgb(29, 26, 40);              /* #1D1A28 */
+    c[ImGuiCol_ButtonHovered] = rgb(42, 36, 56);       /* #2A2438 */
+    c[ImGuiCol_ButtonActive] = rgb(58, 48, 78);
+    c[ImGuiCol_Header] = rgb(29, 26, 40);              /* #1D1A28 */
+    c[ImGuiCol_HeaderHovered] = rgb(42, 36, 56);       /* #2A2438 */
+    c[ImGuiCol_HeaderActive] = rgb(58, 48, 78);
+    c[ImGuiCol_Tab] = rgb(22, 20, 30);                 /* #16141E */
+    c[ImGuiCol_TabHovered] = rgb(42, 36, 56);          /* #2A2438 */
+    c[ImGuiCol_TabSelected] = rgb(29, 26, 40);         /* #1D1A28 */
     c[ImGuiCol_TabDimmed] = c[ImGuiCol_Tab];
     c[ImGuiCol_TabDimmedSelected] = c[ImGuiCol_TabSelected];
     c[ImGuiCol_TabSelectedOverline] = ImVec4(0, 0, 0, 0);
     c[ImGuiCol_TabDimmedSelectedOverline] = ImVec4(0, 0, 0, 0);
-    c[ImGuiCol_NavCursor] = banana;
-    c[ImGuiCol_Separator] = rgb(126, 86, 40);
-    c[ImGuiCol_ScrollbarBg] = rgb(0, 0, 0, 0.25f);
-    c[ImGuiCol_ScrollbarGrab] = rgb(152, 108, 52);
-    c[ImGuiCol_ScrollbarGrabHovered] = rgb(210, 156, 62);
-    c[ImGuiCol_ScrollbarGrabActive] = banana;
-    c[ImGuiCol_ModalWindowDimBg] = rgb(0, 0, 0, 0.62f);
+    c[ImGuiCol_NavCursor] = gold;
+    c[ImGuiCol_Separator] = rgb(42, 36, 56);
+    c[ImGuiCol_ScrollbarBg] = rgb(13, 12, 18, 0.45f);
+    c[ImGuiCol_ScrollbarGrab] = rgb(42, 36, 56);
+    c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(cyan.x, cyan.y, cyan.z, 0.65f);
+    c[ImGuiCol_ScrollbarGrabActive] = gold;
+    c[ImGuiCol_ModalWindowDimBg] = rgb(5, 4, 10, 0.72f);
 }
 
 static void make_context(void) {
@@ -269,7 +268,7 @@ static void make_context(void) {
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
     io.BackendPlatformName = "dkb_ps5_menu";
     style_dk_ps5(g_base_style);
-    opt_theme(true);
+    opt_theme(false);
     ImGui::GetStyle() = g_base_style;
     g_ctx_ok = 1;
 }
@@ -377,13 +376,80 @@ enum {
     PS5_UI_FSR3_SHARPNESS,
     PS5_UI_FSR3_SHARPNESS_DESC,
     PS5_UI_REPLAY_SAFE_DEFAULT,
+    PS5_UI_HUD_POS,
+    PS5_UI_HUD_POS_DESC,
+    PS5_UI_HUD_POS_TOP_CENTER,
+    PS5_UI_HUD_POS_TOP_LEFT,
+    PS5_UI_HUD_POS_TOP_RIGHT,
+    PS5_UI_HUD_POS_BOTTOM_LEFT,
+    PS5_UI_HUD_POS_BOTTOM_RIGHT,
 };
 
-/* ---- 5 PlayStation 5 Tabs ---- */
+/* ---- FPS HUD Position persistence (<dkb_ps5_data_root()>/ps5_hud_pos.txt) ---- */
+enum HudPos {
+    HUD_POS_TOP_CENTER = 0,
+    HUD_POS_TOP_LEFT,
+    HUD_POS_TOP_RIGHT,
+    HUD_POS_BOTTOM_LEFT,
+    HUD_POS_BOTTOM_RIGHT,
+    HUD_POS_COUNT
+};
+
+static const char *const kHudPosKeys[HUD_POS_COUNT] = {
+    "top_center",
+    "top_left",
+    "top_right",
+    "bottom_left",
+    "bottom_right",
+};
+
+static int g_hud_pos = HUD_POS_TOP_CENTER;
+static bool g_hud_pos_loaded = false;
+
+static void hud_pos_path(char *out, size_t cap) {
+    snprintf(out, cap, "%s/ps5_hud_pos.txt", ps5_menu_data_root());
+}
+
+static void hud_pos_load_once(void) {
+    if (g_hud_pos_loaded) return;
+    g_hud_pos_loaded = true;
+    char path[512];
+    hud_pos_path(path, sizeof path);
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char buf[64] = {};
+    if (fgets(buf, (int)sizeof buf, f)) {
+        size_t len = strlen(buf);
+        while (len > 0 && isspace((unsigned char)buf[len - 1])) buf[--len] = '\0';
+        char *p = buf;
+        while (*p && isspace((unsigned char)*p)) p++;
+        for (int i = 0; i < HUD_POS_COUNT; i++) {
+            if (!strcasecmp(p, kHudPosKeys[i])) {
+                g_hud_pos = i;
+                break;
+            }
+        }
+    }
+    fclose(f);
+}
+
+static void hud_pos_save(int pos) {
+    if (pos < 0 || pos >= HUD_POS_COUNT) pos = HUD_POS_TOP_CENTER;
+    g_hud_pos = pos;
+    g_hud_pos_loaded = true;
+    plat_file_mkdir_p(ps5_menu_data_root());
+    char path[512];
+    hud_pos_path(path, sizeof path);
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    fprintf(f, "%s\n", kHudPosKeys[pos]);
+    fclose(f);
+}
+
+/* ---- Minimalist 4 PlayStation 5 Tabs ---- */
 enum {
     TAB_DISPLAY,
     TAB_GRAPHICS,
-    TAB_SOUND,
     TAB_CONTROLS,
     TAB_GAME,
     TAB_COUNT
@@ -392,7 +458,6 @@ enum {
 static const UiTextId kTabNames[TAB_COUNT] = {
     UI_MENU_TAB_DISPLAY,
     UI_MENU_TAB_GRAPHICS,
-    UI_MENU_TAB_SOUND,
     UI_MENU_TAB_CONTROLS,
     UI_MENU_TAB_GAME,
 };
@@ -403,7 +468,7 @@ static int g_focus_page = -1;
 static bool g_modal = false;
 
 static bool settings_section(UiTextId title, const char *id, bool first = false) {
-    if (!first) ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 2 * ImGui::GetStyle().ItemSpacing.y);
+    if (!first) ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 1.5f * ImGui::GetStyle().ItemSpacing.y);
     char label[96];
     snprintf(label, sizeof label, "%s###%s", menu_text(title), id);
     bool open = ImGui::CollapsingHeader(label, ImGuiTreeNodeFlags_DefaultOpen);
@@ -411,11 +476,15 @@ static bool settings_section(UiTextId title, const char *id, bool first = false)
     return open;
 }
 
-/* ---- Display Tab (PS5-only: 1080p/1440p, FPS, Frame Gen, Sync, Perf Overlay) ---- */
+/* ---- Display Tab (1080p/1440p/4K Experimental, Frame Rate & Performance, FPS HUD) ---- */
 static void row_ps5_resolution(void) {
-    static const char *const vals[] = {"1920x1080", "2560x1440"};
-    static const char *const names[] = {"1920 \xC3\x97 1080 (Full HD)", "2560 \xC3\x97 1440 (QHD)"};
-    if (opt_choice_list("DKB_OUTPUT_RES", UI_MENU_OUTPUT_RES, vals, names, 2, UI_MENU_OUTPUT_RES_DESC)) {
+    static const char *const vals[] = {"1920x1080", "2560x1440", "3840x2160"};
+    static const char *const names[] = {
+        "1920x1080 (Full HD)",
+        "2560x1440 (QHD Default)",
+        "3840x2160 (4K Experimental)",
+    };
+    if (opt_choice_list("DKB_OUTPUT_RES", UI_MENU_OUTPUT_RES, vals, names, 3, UI_MENU_OUTPUT_RES_DESC)) {
         cfg_set("DKB_WINDOW_SIZE", cfg_value("DKB_OUTPUT_RES"));
         opt_save_soon();
     }
@@ -461,6 +530,40 @@ static void row_ps5_frame_gen(void) {
     }
 }
 
+static void row_ps5_hud_position(float scale) {
+    hud_pos_load_once();
+    UiTextId caption = (UiTextId)(PS5_UI_HUD_POS_TOP_CENTER + g_hud_pos);
+    bool open_popup = opt_action("##ps5_hud_pos", (UiTextId)PS5_UI_HUD_POS, (UiTextId)PS5_UI_HUD_POS_DESC, caption);
+    ImGuiID row_id = ImGui::GetItemID();
+    bool focused = ImGui::IsItemFocused() && ImGui::GetCurrentContext()->NavCursorVisible;
+    if (focused) {
+        if (ImGui::IsKeyPressed(ImGuiKey_GamepadDpadLeft, ImGuiInputFlags_None, row_id) ||
+            ImGui::IsKeyPressed(ImGuiKey_LeftArrow, ImGuiInputFlags_None, row_id)) {
+            hud_pos_save((g_hud_pos + HUD_POS_COUNT - 1) % HUD_POS_COUNT);
+        } else if (ImGui::IsKeyPressed(ImGuiKey_GamepadDpadRight, ImGuiInputFlags_None, row_id) ||
+                   ImGui::IsKeyPressed(ImGuiKey_RightArrow, ImGuiInputFlags_None, row_id)) {
+            hud_pos_save((g_hud_pos + 1) % HUD_POS_COUNT);
+        }
+    }
+    if (open_popup) {
+        ImVec2 rmax = ImGui::GetItemRectMax();
+        ImGui::SetNextWindowPos(ImVec2(rmax.x, rmax.y + 4.0f * scale), ImGuiCond_Appearing, ImVec2(1.0f, 0.0f));
+        ImGui::OpenPopup("##hud_pos_popup");
+    }
+    if (ImGui::BeginPopup("##hud_pos_popup")) {
+        for (int i = 0; i < HUD_POS_COUNT; i++) {
+            bool sel = (g_hud_pos == i);
+            if (ImGui::Selectable(menu_text((UiTextId)(PS5_UI_HUD_POS_TOP_CENTER + i)), sel)) {
+                hud_pos_save(i);
+                ImGui::CloseCurrentPopup();
+            }
+            if (sel && ImGui::IsWindowAppearing()) ImGui::SetItemDefaultFocus();
+        }
+        if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+}
+
 static void tab_display(float scale) {
     opt_begin("##ps5_display", scale);
     if (settings_section(UI_MENU_RESOLUTION_GROUP, "resolution", true)) {
@@ -469,6 +572,10 @@ static void tab_display(float scale) {
     if (settings_section(UI_MENU_FRAME_RATE_GROUP, "frame_rate")) {
         row_ps5_fps_limit();
         opt_toggle("DKB_REALTIME", UI_MENU_DKB_REALTIME, UI_MENU_DKB_REALTIME_DESC);
+        /* Note: PS5 wsi_common_videoout only exposes VK_PRESENT_MODE_FIFO_KHR (hardware VSync);
+         * 2x AMD FSR 3.1 Frame Generation runs directly over FIFO via staged runtime pacing
+         * (30->60 FPS @ 60 Hz or up to 60->120 FPS @ 120 Hz). */
+        row_ps5_frame_gen();
         static const char *const replay_vals[] = {"0", "2", "4"};
         const char *replay_names[] = {
             menu_text((UiTextId)PS5_UI_REPLAY_SAFE_DEFAULT),
@@ -481,10 +588,6 @@ static void tab_display(float scale) {
                         UI_MENU_REPLAY_THREADS_DESC, r_cur);
     }
     if (settings_section(UI_MENU_DISPLAY_OUTPUT, "display_output")) {
-        /* Note: PS5 wsi_common_videoout only exposes VK_PRESENT_MODE_FIFO_KHR (hardware VSync);
-         * 2x AMD FSR 3.1 Frame Generation runs directly over FIFO via staged runtime pacing
-         * (30->60 FPS @ 60 Hz or up to 60->120 FPS @ 120 Hz). */
-        row_ps5_frame_gen();
         static const char *const perf_vals[] = {"off", "fps", "counter", "full"};
         const char *perf_names[] = {
             menu_text(UI_MENU_PERF_OFF),
@@ -494,12 +597,13 @@ static void tab_display(float scale) {
         };
         opt_choice_list("DKB_PERF_OVERLAY", UI_MENU_PERF_OVERLAY, perf_vals, perf_names, 4,
                         UI_MENU_PERF_OVERLAY_DESC);
+        row_ps5_hud_position(scale);
     }
     opt_end();
 }
 
-/* ---- Graphics Tab (PS5-only: FSR 3.1, Quality, Scene Res, Sharpness, SMAA, FOV, Color, HDR) ---- */
-static void rows_ps5_render(const MenuTarget &target) {
+/* ---- Graphics Tab (Minimalist: Upscaler, Object MV, Reactive Mask, Sharpness, LOD Bias, Scene Res, FOV) ---- */
+static void rows_ps5_render(void) {
     if (rt_patch_set("dkbscene") >= 0) {
         static const UiTextId scene[] = {UI_MENU_SCENE_RES_AUTO, UI_MENU_SCENE_RES_FULL};
         opt_choice("DKB_SCENE_RES", UI_MENU_SCENE_RES, scene, 2, UI_MENU_SCENE_RES_DESC);
@@ -541,82 +645,18 @@ static void rows_ps5_render(const MenuTarget &target) {
         opt_choice("DKB_LOD_BIAS", UI_MENU_LOD_BIAS, bias, 3, UI_MENU_LOD_BIAS_DESC);
     }
 
-    int fitted[4];
-    gfx_fit_rect(target.image_w, target.image_h, target.width, target.height, fitted);
-    const bool sized = target.image_w > 0 && target.image_h > 0;
-    const bool native_hdr = hdr_native_on() && gfx_window_hdr10();
-    int filter = wf_resolve(cfg_value("DKB_WINDOW_FILTER"), cfg_is_set("DKB_WINDOW_FILTER"), cfg_value("DKB_UPSCALER"));
-    const bool no_sharpen = sized && !wf_sharpens(filter, native_hdr, target.image_w, target.image_h, fitted[2], fitted[3]);
-    opt_slider("DKB_SHARPNESS", UI_MENU_SHARPNESS, 0, 100, UI_MENU_SHARPNESS_DESC, 5, "%.0f %%",
-               no_sharpen ? menu_text(UI_MENU_SHARPNESS_NO_EFFECT) : nullptr);
-
-    static const UiTextId smaa[] = {UI_MENU_OFF, UI_MENU_SMAA_LOW, UI_MENU_SMAA_MEDIUM, UI_MENU_SMAA_HIGH};
-    opt_choice("DKB_SMAA", UI_MENU_SMAA, smaa, 4, UI_MENU_SMAA_DESC);
-
     if (rt_patch_set("fov") >= 0 || (!rt_game_version && rt_patch_set("dkbtall") >= 0)) {
         opt_slider("DKB_FOV", UI_MENU_FOV, 70, 140, UI_MENU_FOV_DESC, 5, "%.0f %%");
     }
 }
 
-static void rows_ps5_color(void) {
-    static const struct { const char *name, *b, *c, *s, *g; } presets[] = {
-        {"default", "0", "100", "100", "1"},
-        {"vivid", "0", "115", "135", "0.95"},
-        {"clarity", "2", "110", "115", "1"},
-    };
-    static const UiTextId names[] = {
-        UI_MENU_COLOR_DEFAULT, UI_MENU_COLOR_VIVID, UI_MENU_COLOR_CLARITY, UI_MENU_COLOR_CUSTOM
-    };
-    if (opt_choice("DKB_COLOR_PRESET", UI_MENU_COLOR_PRESET, names, 4, UI_MENU_COLOR_PRESET_DESC)) {
-        const char *p = cfg_value("DKB_COLOR_PRESET");
-        for (const auto &e : presets) {
-            if (!strcmp(p, e.name)) {
-                cfg_set("DKB_COLOR_BRIGHTNESS", e.b);
-                cfg_set("DKB_COLOR_CONTRAST", e.c);
-                cfg_set("DKB_COLOR_SATURATION", e.s);
-                cfg_set("DKB_COLOR_GAMMA", e.g);
-                cfg_save();
-            }
-        }
-    }
-    bool moved = opt_slider("DKB_COLOR_BRIGHTNESS", UI_MENU_COLOR_BRIGHTNESS, -30, 30, UI_MENU_COLOR_BRIGHTNESS_DESC, 1, "%+.0f %%");
-    moved |= opt_slider("DKB_COLOR_CONTRAST", UI_MENU_COLOR_CONTRAST, 70, 150, UI_MENU_COLOR_CONTRAST_DESC, 5, "%.0f %%");
-    moved |= opt_slider("DKB_COLOR_SATURATION", UI_MENU_COLOR_SATURATION, 50, 200, UI_MENU_COLOR_SATURATION_DESC, 5, "%.0f %%");
-    moved |= opt_slider("DKB_COLOR_GAMMA", UI_MENU_COLOR_GAMMA, 0.8f, 1.2f, UI_MENU_COLOR_GAMMA_DESC, 0.02f, "%.2f");
-    if (moved && strcmp(cfg_value("DKB_COLOR_PRESET"), "custom")) {
-        cfg_set("DKB_COLOR_PRESET", "custom");
-        cfg_save();
-    }
-}
-
-static void rows_ps5_hdr(void) {
-    opt_toggle("DKB_HDR", UI_MENU_HDR, UI_MENU_HDR_DESC);
-    if (!strcmp(rt_game_target, "dkb458752")) {
-        opt_toggle("DKB_HDR_NATIVE", UI_MENU_HDR_NATIVE, UI_MENU_HDR_NATIVE_DESC);
-    }
-    opt_slider("DKB_HDR_PEAK_NITS", UI_MENU_HDR_PEAK, 400, 10000, UI_MENU_HDR_PEAK_DESC, 50, "%.0f");
-    opt_slider("DKB_HDR_GAME_NITS", UI_MENU_HDR_GAME, 80, 500, UI_MENU_HDR_GAME_DESC, 5, "%.0f");
-    opt_slider("DKB_HDR_UI_NITS", UI_MENU_HDR_UI, 80, 500, UI_MENU_HDR_UI_DESC, 5, "%.0f");
-}
-
-static void tab_graphics(float scale, const MenuTarget &target) {
+static void tab_graphics(float scale) {
     opt_begin("##ps5_graphics", scale);
-    if (settings_section(UI_MENU_RENDER_OPTIONS, "picture", true)) rows_ps5_render(target);
-    if (settings_section(UI_MENU_COLOR, "color")) rows_ps5_color();
-    if (settings_section(UI_MENU_HDR_GROUP, "hdr")) rows_ps5_hdr();
+    if (settings_section(UI_MENU_RENDER_OPTIONS, "picture", true)) rows_ps5_render();
     opt_end();
 }
 
-/* ---- Sound Tab ---- */
-static void tab_sound(float scale) {
-    opt_begin("##ps5_sound", scale);
-    opt_slider("DKB_VOLUME", UI_MENU_VOLUME, 0, 100, UI_MENU_VOLUME_DESC, 5, "%.0f %%");
-    static const UiTextId channels[] = {UI_MENU_CHANNELS_AUTO, UI_MENU_CHANNELS_STEREO, UI_MENU_CHANNELS_51};
-    opt_choice("DKB_AUDIO_CHANNELS", UI_MENU_AUDIO_CHANNELS, channels, 3, UI_MENU_AUDIO_CHANNELS_DESC);
-    opt_end();
-}
-
-/* ---- Controls Tab (DualSense only — zero Mouse & Keyboard!) ---- */
+/* ---- Controls Tab (DualSense layout, co-op, gyro, rumble, shortcuts, binds) ---- */
 static const char *pad_layout_note(void) {
     bool want = !strcasecmp(cfg_value("DKB_PAD_LAYOUT"), "xbox_prompts");
     if (want && !romfs_xbox_prompts_ready()) return menu_text(UI_MENU_PAD_LAYOUT_PROMPTS_MISSING);
@@ -638,7 +678,27 @@ static void tab_controls(float scale) {
         UI_MENU_PAD_LAYOUT_XBOX_PROMPTS,
     };
     opt_choice("DKB_PAD_LAYOUT", UI_MENU_PAD_LAYOUT, layout, 4, UI_MENU_PAD_LAYOUT_DESC, pad_layout_note());
+    if (!rt_game_version) {
+        opt_toggle("DKB_COOP", UI_MENU_COOP, UI_MENU_COOP_DESC);
+    }
     opt_toggle("DKB_MOTION", UI_MENU_MOTION, UI_MENU_MOTION_DESC);
+    opt_toggle("DKB_GYRO_CALIBRATION", UI_MENU_GYRO_CALIBRATION, UI_MENU_GYRO_CALIBRATION_DESC);
+    if (input_gyro_calibration_enabled()) {
+        char pad[128] = "";
+        int st = input_motion_calib_state(pad, sizeof pad);
+        char status[192] = "";
+        if (st == MOTION_CALIB_COLLECTING)
+            snprintf(status, sizeof status, "%s", menu_text(UI_MENU_GYRO_CALIBRATE_WAIT));
+        else if (st == MOTION_CALIB_DONE)
+            snprintf(status, sizeof status, menu_text(UI_MENU_GYRO_CALIBRATED), pad);
+        else if (st == MOTION_CALIB_FAILED)
+            snprintf(status, sizeof status, "%s", menu_text(UI_MENU_GYRO_CALIBRATE_FAILED));
+        else if (st == MOTION_CALIB_MOVED)
+            snprintf(status, sizeof status, "%s", menu_text(UI_MENU_GYRO_CALIBRATE_MOVED));
+        if (opt_button("##gyro_calib", UI_MENU_GYRO_CALIBRATE, UI_MENU_GYRO_CALIBRATE_DESC, status))
+            input_motion_calibrate();
+    }
+    opt_toggle("DKB_GYRO_AUTO_BIAS", UI_MENU_GYRO_AUTO_BIAS, UI_MENU_GYRO_AUTO_BIAS_DESC);
     opt_slider("DKB_RUMBLE_STRENGTH", UI_MENU_RUMBLE_STRENGTH, 0, 300, UI_MENU_RUMBLE_STRENGTH_DESC, 10, "%.0f %%");
     opt_slider("DKB_RUMBLE_CURVE", UI_MENU_RUMBLE_CURVE, 0.2f, 1.5f, UI_MENU_RUMBLE_CURVE_DESC, 0.05f, "%.2f");
     opt_toggle("DKB_RUMBLE_TRIGGERS", UI_MENU_RUMBLE_TRIGGERS, UI_MENU_RUMBLE_TRIGGERS_DESC);
@@ -649,10 +709,10 @@ static void tab_controls(float scale) {
     binds_after_page();
 }
 
-/* ---- Game Tab (Language, Mode, Menu Language, Amiibo, Safe PS5 Defaults Reset) ---- */
+/* ---- Game Tab (Game Language, Console Mode, Reset to PS5 Recommended Defaults) ---- */
 static void row_game_lang(void) {
     static const struct { const char *code; UiTextId name; int update_only; } langs[] = {
-        {"es", UI_MENU_LANGNAME_ES, 0}, {"en-US", UI_MENU_LANGNAME_EN, 0},
+        {"en-US", UI_MENU_LANGNAME_EN, 0}, {"es", UI_MENU_LANGNAME_ES, 0},
         {"fr", UI_MENU_LANGNAME_FR, 0}, {"de", UI_MENU_LANGNAME_DE, 0},
         {"it", UI_MENU_LANGNAME_IT, 0}, {"nl", UI_MENU_LANGNAME_NL, 0},
         {"ru", UI_MENU_LANGNAME_RU, 0}, {"ja", UI_MENU_LANGNAME_JA, 0},
@@ -676,57 +736,6 @@ static void row_game_lang(void) {
         n++;
     }
     opt_choice_list("DKB_LANG", UI_MENU_GAME_LANG, vals, names, n, UI_MENU_GAME_LANG_DESC, cur);
-}
-
-static void rows_ps5_amiibo(void) {
-    enum { MAXF = 512, MAXT = 1024 };
-    static const char *folders[MAXF + 1], *fnames[MAXF + 1], *paths[MAXT + 2], *names[MAXT + 2];
-    static bool dir_ensured = false;
-    const char *dir = ov_nfp_dir();
-    if (!dir_ensured) {
-        plat_file_mkdir_p(dir);
-        dir_ensured = true;
-    }
-    int nf = ov_nfp_folders(folders, MAXF);
-    opt_button("##amiibo_dir", UI_MENU_AMIIBO_OPEN, UI_MENU_AMIIBO_OPEN_DESC, dir);
-    if (!nf) {
-        opt_text(UI_MENU_AMIIBO_EMPTY);
-        return;
-    }
-    char folder_buf[1024];
-    snprintf(folder_buf, sizeof folder_buf, "%s", cfg_value("DKB_AMIIBO_FOLDER"));
-    const char *folder = folder_buf;
-    int cur = -1;
-    for (int i = 0; i < nf; i++) {
-        fnames[i] = *folders[i] ? folders[i] : menu_text(UI_MENU_AMIIBO_TOP);
-        if (!strcmp(folders[i], folder)) cur = i;
-    }
-    if (cur < 0) {
-        cur = 0;
-        snprintf(folder_buf, sizeof folder_buf, "%s", folders[0]);
-    }
-    if (nf > 1) {
-        opt_choice_list("DKB_AMIIBO_FOLDER", UI_MENU_AMIIBO_FOLDER, folders, fnames, nf,
-                        UI_MENU_AMIIBO_FOLDER_DESC, cur);
-    }
-    paths[0] = "";
-    names[0] = menu_text(UI_MENU_AMIIBO_NONE);
-    int nt = ov_nfp_tags(folder, paths + 1, names + 1, MAXT) + 1;
-    const char *now = cfg_value("DKB_AMIIBO");
-    int at = *now ? -1 : 0;
-    for (int i = 1; i < nt && at < 0; i++) {
-        if (!strcmp(paths[i], now)) at = i;
-    }
-    if (at < 0) {
-        const char *base = now;
-        for (const char *p = now; *p; p++) {
-            if (*p == '/' || *p == '\\') base = p + 1;
-        }
-        paths[nt] = now;
-        names[nt] = base;
-        at = nt++;
-    }
-    opt_choice_list("DKB_AMIIBO", UI_MENU_AMIIBO, paths, names, nt, UI_MENU_AMIIBO_DESC, at);
 }
 
 static void reset_ps5_recommended_defaults(void) {
@@ -754,18 +763,14 @@ static void reset_ps5_recommended_defaults(void) {
     cfg_set("DKB_FPS_LIMIT", "60");
     cfg_set("DKB_REALTIME", "1");
     cfg_set("DKB_HIGHFPS_FIX", "1");
-    cfg_set("DKB_PERF_OVERLAY", "off");
-    cfg_set("DKB_COLOR_PRESET", "default");
-    cfg_set("DKB_COLOR_BRIGHTNESS", "0");
-    cfg_set("DKB_COLOR_CONTRAST", "100");
-    cfg_set("DKB_COLOR_SATURATION", "100");
-    cfg_set("DKB_COLOR_GAMMA", "1");
-    cfg_set("DKB_HDR", "0");
-    cfg_set("DKB_VOLUME", "100");
-    cfg_set("DKB_AUDIO_CHANNELS", "auto");
+    cfg_set("DKB_PERF_OVERLAY", "fps");
+    hud_pos_save(HUD_POS_TOP_CENTER);
     cfg_set("DKB_OPERATION_MODE", "docked");
     cfg_set("DKB_PAD_LAYOUT", "xbox_prompts");
+    cfg_set("DKB_COOP", "0");
     cfg_set("DKB_MOTION", "1");
+    cfg_set("DKB_GYRO_CALIBRATION", "1");
+    cfg_set("DKB_GYRO_AUTO_BIAS", "0");
     cfg_set("DKB_RUMBLE_STRENGTH", "100");
     cfg_set("DKB_RUMBLE_CURVE", "1");
     cfg_set("DKB_RUMBLE_TRIGGERS", "1");
@@ -791,21 +796,6 @@ static void tab_game(float scale) {
 
         static const UiTextId mode[] = {UI_MENU_MODE_DOCKED, UI_MENU_MODE_HANDHELD};
         opt_choice("DKB_OPERATION_MODE", UI_MENU_OPERATION_MODE, mode, 2, UI_MENU_OPERATION_MODE_DESC);
-
-        static const char *const menu_lang_vals[] = {"", "es", "en"};
-        const char *menu_lang_names[] = {
-            menu_text(UI_MENU_MENU_LANG_AUTO),
-            "Espa\xC3\xB1ol",
-            "English",
-        };
-        const char *ml = cfg_value("DKB_MENU_LANG");
-        int ml_cur = !strcmp(ml, "es") ? 1 : !strcmp(ml, "en") ? 2 : 0;
-        opt_choice_list("DKB_MENU_LANG", UI_MENU_MENU_LANG, menu_lang_vals, menu_lang_names, 3,
-                        UI_MENU_MENU_LANG_DESC, ml_cur);
-    }
-
-    if (settings_section(UI_MENU_TAB_AMIIBO, "amiibo")) {
-        rows_ps5_amiibo();
     }
 
     ImGui::Dummy(ImVec2(0, 10 * scale));
@@ -841,23 +831,23 @@ static void tab_game(float scale) {
     }
 }
 
-/* ---- Donkey Kong Bananza Golden Bananas Crest & Header ---- */
+/* ---- Modest 3-Banana Bunch Emblem + Modernized Bananza Header ---- */
 static void draw_bananas(ImDrawList *dl, ImVec2 stem, float s) {
     const int N = 14;
-    const float R = 0.95f * s, wmax = 0.34f * s, pi = 3.14159265f;
+    const float R = 0.92f * s, wmax = 0.32f * s, pi = 3.14159265f;
     const ImU32 cols[3] = {
-        IM_COL32(228, 170, 32, 255),
-        IM_COL32(255, 222, 86, 255),
-        IM_COL32(248, 200, 44, 255),
+        IM_COL32(232, 174, 20, 255),
+        IM_COL32(255, 224, 92, 255),
+        IM_COL32(255, 200, 21, 255),
     };
     const int order[3] = {0, 2, 1};
     for (int k = 0; k < 3; k++) {
         int b = order[k];
-        float rot = (b - 1) * 0.5f, cr = cosf(rot), sr = sinf(rot);
+        float rot = (b - 1) * 0.46f, cr = cosf(rot), sr = sinf(rot);
         ImVec2 outer[N + 1], inner[N + 1];
         for (int i = 0; i <= N; i++) {
-            float t = (float)i / N, a = pi - t * 1.45f;
-            float wd = wmax * (0.2f + 0.8f * sinf(pi * (0.1f + 0.8f * t)));
+            float t = (float)i / N, a = pi - t * 1.42f;
+            float wd = wmax * (0.22f + 0.78f * sinf(pi * (0.1f + 0.8f * t)));
             float dx = cosf(a), dy = sinf(a), px = R + R * dx, py = R * dy;
             float ox = px + dx * wd * 0.5f, oy = py + dy * wd * 0.5f;
             float ix = px - dx * wd * 0.5f, iy = py - dy * wd * 0.5f;
@@ -869,142 +859,135 @@ static void draw_bananas(ImDrawList *dl, ImVec2 stem, float s) {
             dl->AddConvexPolyFilled(q, 4, cols[b]);
         }
         ImVec2 tip((outer[N].x + inner[N].x) * 0.5f, (outer[N].y + inner[N].y) * 0.5f);
-        dl->AddCircleFilled(tip, wmax * 0.2f, IM_COL32(74, 47, 24, 255));
+        dl->AddCircleFilled(tip, wmax * 0.18f, IM_COL32(90, 62, 28, 255));
     }
-    dl->AddRectFilled(ImVec2(stem.x - 0.12f * s, stem.y - 0.2f * s),
-                      ImVec2(stem.x + 0.12f * s, stem.y + 0.06f * s),
-                      IM_COL32(92, 58, 26, 255), 0.05f * s);
+    dl->AddRectFilled(ImVec2(stem.x - 0.10f * s, stem.y - 0.18f * s),
+                      ImVec2(stem.x + 0.10f * s, stem.y + 0.06f * s),
+                      IM_COL32(124, 86, 36, 255), 0.04f * s);
 }
 
-static float draw_display(ImDrawList *dl, ImVec2 pos, float size, ImU32 col, const char *text, float space, float px) {
-    ImFont *font = ImGui::GetFont();
-    float x = pos.x;
-    for (const char *p = text; *p;) {
-        int n = ((unsigned char)*p & 0xE0) == 0xC0 ? 2 : 1;
-        char ch[3] = {p[0], n == 2 ? p[1] : '\0', 0};
-        dl->AddText(font, size, ImVec2(x + px * 2, pos.y + px * 2), IM_COL32(0, 0, 0, 165), ch);
-        dl->AddText(font, size, ImVec2(x, pos.y), col, ch);
-        dl->AddText(font, size, ImVec2(x + px, pos.y), col, ch);
-        x += font->CalcTextSizeA(size, FLT_MAX, 0, ch).x + space;
-        p += n;
-    }
-    return x - pos.x;
+static void draw_energy_bar(ImDrawList *dl, ImVec2 p0, ImVec2 p1) {
+    float w = p1.x - p0.x;
+    float x1 = p0.x + w * 0.33f;
+    float x2 = p0.x + w * 0.67f;
+    ImU32 c_gold = IM_COL32(255, 200, 21, 255);     /* #FFC815 */
+    ImU32 c_red = IM_COL32(230, 30, 42, 255);       /* #E61E2A */
+    ImU32 c_cyan = IM_COL32(0, 229, 255, 255);      /* #00E5FF */
+    ImU32 c_mag = IM_COL32(255, 42, 133, 255);      /* #FF2A85 */
+    dl->AddRectFilledMultiColor(p0, ImVec2(x1, p1.y), c_gold, c_red, c_red, c_gold);
+    dl->AddRectFilledMultiColor(ImVec2(x1, p0.y), ImVec2(x2, p1.y), c_red, c_cyan, c_cyan, c_red);
+    dl->AddRectFilledMultiColor(ImVec2(x2, p0.y), p1, c_cyan, c_mag, c_mag, c_cyan);
 }
 
-static void header_dk_ps5(float scale, const MenuTarget &target, const char *version) {
+static void header_dk_ps5(float scale, const MenuTarget &target) {
     ImDrawList *dl = ImGui::GetWindowDrawList();
     ImVec2 p = ImGui::GetCursorScreenPos();
     float w = ImGui::GetContentRegionAvail().x;
     float fs = ImGui::GetFontSize();
-    float hh = fs * 2.35f;
-    float tie = 5.0f * scale;
+    float hh = fs * 2.45f;
+    float bar_h = 3.5f * scale;
 
-    /* Base DK red tie ribbon + deep subterranean bark plate + subtle golden accent line */
-    dl->AddRectFilled(p, ImVec2(p.x + w, p.y + hh), IM_COL32(204, 38, 28, 255), 10 * scale);
-    dl->AddRectFilledMultiColor(
-        p, ImVec2(p.x + w, p.y + hh - tie),
-        IM_COL32(46, 26, 12, 255), IM_COL32(24, 14, 7, 255),
-        IM_COL32(22, 12, 6, 255), IM_COL32(38, 22, 10, 255));
-    dl->AddLine(ImVec2(p.x + 8 * scale, p.y + hh - tie - 1.5f * scale),
-                ImVec2(p.x + w - 8 * scale, p.y + hh - tie - 1.5f * scale),
-                IM_COL32(246, 197, 43, 120), 1.5f * scale);
+    /* Obsidian card header with top multi-color Bananza energy bar */
+    dl->AddRectFilled(p, ImVec2(p.x + w, p.y + hh), IM_COL32(22, 20, 30, 255), 10 * scale);
+    dl->AddRect(p, ImVec2(p.x + w, p.y + hh), IM_COL32(42, 36, 56, 255), 10 * scale, 0, 1.2f * scale);
+    draw_energy_bar(dl, ImVec2(p.x + 8 * scale, p.y), ImVec2(p.x + w - 8 * scale, p.y + bar_h));
 
-    /* Subtle warm banana-gold aura behind the golden banana crest */
-    ImVec2 aura_c(p.x + hh * 0.92f, p.y + (hh - tie) * 0.52f);
-    dl->AddCircleFilled(aura_c, hh * 0.44f, IM_COL32(246, 197, 43, 28), 24);
-    dl->AddCircleFilled(aura_c, hh * 0.30f, IM_COL32(255, 220, 82, 34), 24);
-    draw_bananas(dl, ImVec2(p.x + hh * 0.52f, p.y + hh * 0.14f), hh * 0.80f);
+    /* Sleek dark rounded badge with modest 3-banana emblem */
+    float pad_y = 9 * scale;
+    float b_sz = hh - pad_y * 2.0f;
+    float bx = p.x + 14 * scale;
+    float by = p.y + pad_y + bar_h * 0.25f;
+    dl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + b_sz, by + b_sz), IM_COL32(13, 12, 18, 255), 9 * scale);
+    dl->AddRect(ImVec2(bx, by), ImVec2(bx + b_sz, by + b_sz), IM_COL32(255, 200, 21, 130), 9 * scale, 0, 1.1f * scale);
+    draw_bananas(dl, ImVec2(bx + b_sz * 0.28f, by + b_sz * 0.25f), b_sz * 0.44f);
 
-    /* Title + discrete muted source subtitle */
-    float size = fs * 1.20f;
+    /* Title ("dkb-ps5-recomp" in Banana Gold) + Rule 14 attribution subtitle ("github.com/Cloudiny") */
+    ImFont *font = ImGui::GetFont();
+    float title_fs = fs * 1.18f;
     float sub_fs = fs * 0.68f;
-    float tx = p.x + hh * 2.05f;
-    float ty = p.y + (hh - tie - (size + sub_fs + 2.0f * scale)) * 0.5f;
-    draw_display(dl, ImVec2(tx, ty), size, IM_COL32(252, 206, 48, 255),
-                 "DONKEY KONG BANANZA  \xC2\xB7  PS5", 2.4f * scale, 1.2f * scale);
-    dl->AddText(ImGui::GetFont(), sub_fs, ImVec2(tx + 1.0f * scale, ty + size + 2.0f * scale),
-                IM_COL32(198, 178, 146, 170), "github.com/Cloudiny");
+    float tx = bx + b_sz + 14 * scale;
+    float ty = p.y + bar_h + (hh - bar_h - (title_fs + sub_fs + 2.0f * scale)) * 0.5f;
+    dl->AddText(font, title_fs, ImVec2(tx + 1.0f * scale, ty + 1.5f * scale), IM_COL32(0, 0, 0, 180), "dkb-ps5-recomp");
+    dl->AddText(font, title_fs, ImVec2(tx, ty), IM_COL32(255, 200, 21, 255), "dkb-ps5-recomp");
+    dl->AddText(font, sub_fs, ImVec2(tx, ty + title_fs + 1.5f * scale), IM_COL32(174, 168, 198, 220), "github.com/Cloudiny");
 
-    /* Right-side PS5 resolution & version pill */
+    /* Right-side dynamic PS5 resolution & version status pill */
     char badge[128];
-    snprintf(badge, sizeof badge, "%ux%u  \xC2\xB7  %s", target.width, target.height, version);
-    float bw = ImGui::CalcTextSize(badge).x;
-    float px_pad = 12.0f * scale;
-    float bx0 = p.x + w - bw - px_pad * 2.0f - 12.0f * scale;
-    float by0 = p.y + (hh - tie - fs * 1.28f) * 0.5f;
-    float by1 = by0 + fs * 1.28f;
+    snprintf(badge, sizeof badge, "%ux%u  \xC2\xB7  PS5 %s  \xC2\xB7  Game %s",
+             target.width, target.height, rt_port_version, rt_game_display);
+    float pill_fs = fs * 0.86f;
+    float bw = font->CalcTextSizeA(pill_fs, FLT_MAX, 0.0f, badge).x;
+    float px_pad = 13.0f * scale;
+    float ph = pill_fs * 1.48f;
+    float bx0 = p.x + w - bw - px_pad * 2.0f - 14.0f * scale;
+    float by0 = p.y + bar_h + (hh - bar_h - ph) * 0.5f;
+    float by1 = by0 + ph;
     dl->AddRectFilled(ImVec2(bx0, by0), ImVec2(bx0 + bw + px_pad * 2.0f, by1),
-                      IM_COL32(62, 38, 18, 210), 6.0f * scale);
+                      IM_COL32(29, 26, 40, 240), 7.0f * scale);
     dl->AddRect(ImVec2(bx0, by0), ImVec2(bx0 + bw + px_pad * 2.0f, by1),
-                IM_COL32(246, 197, 43, 140), 6.0f * scale, 0, 1.2f * scale);
-    dl->AddText(ImVec2(bx0 + px_pad, by0 + (by1 - by0 - fs) * 0.5f),
-                IM_COL32(246, 232, 196, 235), badge);
+                IM_COL32(0, 229, 255, 130), 7.0f * scale, 0, 1.1f * scale);
+    dl->AddText(font, pill_fs, ImVec2(bx0 + px_pad, by0 + (ph - pill_fs) * 0.5f),
+                IM_COL32(244, 242, 248, 245), badge);
 
     ImGui::Dummy(ImVec2(w, hh));
 }
 
-/* Vector-drawn PlayStation DualSense legend badges in the footer (zero missing font glyphs). */
+/* Vector-drawn PlayStation DualSense legend badges in the footer (100% English). */
 static void draw_ps5_footer_hints(float scale, float x, float cy) {
     ImDrawList *dl = ImGui::GetWindowDrawList();
     ImFont *font = ImGui::GetFont();
     float fs = ImGui::GetFontSize() * 0.85f;
     float r = fs * 0.56f;
-    bool es = dkb_ps5_menu_lang_is_es();
 
     auto draw_pill = [&](const char *txt) {
         ImVec2 ts = font->CalcTextSizeA(fs * 0.86f, FLT_MAX, 0, txt);
         float pw = ts.x + 12 * scale, ph = fs * 1.12f;
         dl->AddRectFilled(ImVec2(x, cy - ph * 0.5f), ImVec2(x + pw, cy + ph * 0.5f),
-                          IM_COL32(68, 44, 22, 255), 5 * scale);
+                          IM_COL32(29, 26, 40, 255), 5 * scale);
         dl->AddRect(ImVec2(x, cy - ph * 0.5f), ImVec2(x + pw, cy + ph * 0.5f),
-                    IM_COL32(246, 197, 43, 180), 5 * scale, 0, 1.2f * scale);
+                    IM_COL32(255, 200, 21, 165), 5 * scale, 0, 1.1f * scale);
         dl->AddText(font, fs * 0.86f, ImVec2(x + 6 * scale, cy - ts.y * 0.5f),
-                    IM_COL32(252, 236, 196, 255), txt);
+                    IM_COL32(244, 242, 248, 255), txt);
         x += pw + 6 * scale;
     };
 
     auto draw_label = [&](const char *txt) {
         ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0, txt);
-        dl->AddText(font, fs, ImVec2(x, cy - ts.y * 0.5f), IM_COL32(204, 184, 150, 240), txt);
+        dl->AddText(font, fs, ImVec2(x, cy - ts.y * 0.5f), IM_COL32(180, 174, 202, 240), txt);
         x += ts.x + 18 * scale;
     };
 
-    /* L1 / R1 Tabs */
     draw_pill("L1");
     draw_pill("R1");
-    draw_label(es ? "Pesta\xC3\xB1" "as" : "Tabs");
+    draw_label("Tabs");
 
-    /* Cross (Blue X in dark circle) */
     ImVec2 xc(x + r, cy);
-    dl->AddCircleFilled(xc, r, IM_COL32(42, 28, 16, 255), 20);
-    dl->AddCircle(xc, r, IM_COL32(110, 175, 255, 235), 20, 1.5f * scale);
+    dl->AddCircleFilled(xc, r, IM_COL32(29, 26, 40, 255), 20);
+    dl->AddCircle(xc, r, IM_COL32(0, 229, 255, 220), 20, 1.4f * scale);
     float d = r * 0.46f;
-    dl->AddLine(ImVec2(xc.x - d, xc.y - d), ImVec2(xc.x + d, xc.y + d), IM_COL32(118, 186, 255, 255), 2.0f * scale);
-    dl->AddLine(ImVec2(xc.x + d, xc.y - d), ImVec2(xc.x - d, xc.y + d), IM_COL32(118, 186, 255, 255), 2.0f * scale);
+    dl->AddLine(ImVec2(xc.x - d, xc.y - d), ImVec2(xc.x + d, xc.y + d), IM_COL32(0, 229, 255, 255), 2.0f * scale);
+    dl->AddLine(ImVec2(xc.x + d, xc.y - d), ImVec2(xc.x - d, xc.y + d), IM_COL32(0, 229, 255, 255), 2.0f * scale);
     x += r * 2.0f + 8 * scale;
-    draw_label(es ? "Seleccionar" : "Select");
+    draw_label("Select");
 
-    /* Circle (Red O in dark circle) */
     ImVec2 oc(x + r, cy);
-    dl->AddCircleFilled(oc, r, IM_COL32(42, 28, 16, 255), 20);
-    dl->AddCircle(oc, r, IM_COL32(240, 96, 86, 235), 20, 1.5f * scale);
-    dl->AddCircle(oc, r * 0.48f, IM_COL32(246, 108, 96, 255), 18, 2.0f * scale);
+    dl->AddCircleFilled(oc, r, IM_COL32(29, 26, 40, 255), 20);
+    dl->AddCircle(oc, r, IM_COL32(230, 30, 42, 230), 20, 1.4f * scale);
+    dl->AddCircle(oc, r * 0.48f, IM_COL32(255, 72, 86, 255), 18, 2.0f * scale);
     x += r * 2.0f + 8 * scale;
-    draw_label(es ? "Cerrar" : "Close");
+    draw_label("Close");
 }
 
 static void layout_menu(const MenuTarget &target, float scale, bool had_popup) {
     uint32_t w = target.width, h = target.height;
-    ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), ImVec2((float)w, (float)h), IM_COL32(0, 0, 0, 138));
+    ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), ImVec2((float)w, (float)h), IM_COL32(6, 5, 10, 152));
     float ww = fminf(w * 0.88f, 1420 * scale), wh = fminf(h * 0.86f, 840 * scale);
     ImGui::SetNextWindowPos(ImVec2(w * 0.5f, h * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(ImVec2(ww, wh), ImGuiCond_Always);
     ImGui::Begin("##menu", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
 
-    char version[96];
-    snprintf(version, sizeof version, menu_text(UI_MENU_VERSION), rt_port_version, rt_game_display);
-    header_dk_ps5(scale, target, version);
+    header_dk_ps5(scale, target);
 
     int step = (had_popup || g_modal || binds_modal()) ? 0
              : ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false) ? 1
@@ -1023,9 +1006,9 @@ static void layout_menu(const MenuTarget &target, float scale, bool had_popup) {
             g_tab = k;
             ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
             ImGui::GetWindowDrawList()->AddRectFilled(
-                ImVec2(a.x + 6 * scale, b.y - 5 * scale),
+                ImVec2(a.x + 6 * scale, b.y - 4 * scale),
                 ImVec2(b.x - 6 * scale, b.y - 1 * scale),
-                IM_COL32(204, 38, 28, 255), 2 * scale);
+                IM_COL32(255, 200, 21, 255), 2 * scale);
             if (g_focus_page == k) {
                 opt_focus_first();
                 g_focus_page = -1;
@@ -1034,8 +1017,7 @@ static void layout_menu(const MenuTarget &target, float scale, bool had_popup) {
             opt_reserve_bottom(bottom);
             switch (k) {
             case TAB_DISPLAY: tab_display(scale); break;
-            case TAB_GRAPHICS: tab_graphics(scale, target); break;
-            case TAB_SOUND: tab_sound(scale); break;
+            case TAB_GRAPHICS: tab_graphics(scale); break;
             case TAB_CONTROLS: tab_controls(scale); break;
             case TAB_GAME: tab_game(scale); break;
             }
@@ -1062,7 +1044,11 @@ static void layout_menu(const MenuTarget &target, float scale, bool had_popup) {
     ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - st.WindowPadding.x - bw * 2 - st.ItemSpacing.x, y));
     if (ImGui::Button(cont, ImVec2(bw, 0))) set_open(0);
     ImGui::SameLine();
+    ImGui::PushStyleColor(ImGuiCol_Button, rgb(166, 22, 34));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, rgb(230, 30, 42));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, rgb(246, 54, 68));
     if (ImGui::Button(quit, ImVec2(bw, 0))) gfx_window_request_close();
+    ImGui::PopStyleColor(3);
 
     bool was_modal = g_modal || binds_modal();
     if (g_tab != TAB_GAME) g_modal = false;
@@ -1072,14 +1058,15 @@ static void layout_menu(const MenuTarget &target, float scale, bool had_popup) {
     ImGui::End();
 }
 
-/* ---- Performance Overlay (Off / FPS / Counter / Full) ---- */
+/* ---- Modernized FPS HUD (Off / FPS Badge [Default] / Compact / Full Telemetry) ---- */
 static int g_save_pending;
 static unsigned g_perf_ver = ~0u;
-static int g_perf_mode;   /* 0 off, 1 fps, 2 full, 4 counter */
+static int g_perf_mode;   /* 0 off, 1 fps badge, 2 full telemetry, 4 compact */
 static std::atomic<int> g_perf_save;
 static uint64_t g_perf_last_ns, g_perf_win_ns, g_perf_max_ns;
 static int g_perf_frames;
 static double g_perf_shown_fps;
+static double g_perf_shown_ms;
 static char g_perf_text[96];
 
 static int perf_mode_of(const char *s) {
@@ -1097,13 +1084,32 @@ extern "C" void menu_perf_cycle(void) {
     g_perf_save.store(1);
 }
 
+static double fg_made_rate(uint64_t now) {
+    static uint64_t t0, n0;
+    static double rate;
+    uint64_t n = vk_fg_made_total();
+    if (!t0 || now - t0 > 2000000000ull) t0 = now, n0 = n, rate = 0;
+    else if (now - t0 >= 500000000ull) rate = (double)(n - n0) * 1e9 / (double)(now - t0), t0 = now, n0 = n;
+    return rate >= 1.0 ? rate : 0.0;
+}
+
 static void perf_tick(uint64_t now) {
+    static bool default_checked = false;
+    if (!default_checked) {
+        default_checked = true;
+        if (!cfg_is_set("DKB_PERF_OVERLAY")) {
+            cfg_set("DKB_PERF_OVERLAY", "fps");
+        }
+    }
+    hud_pos_load_once();
+
     if (cfg_version() != g_perf_ver) {
         g_perf_ver = cfg_version();
         int m = perf_mode_of(cfg_value("DKB_PERF_OVERLAY"));
         if (m != g_perf_mode) {
             g_perf_last_ns = 0;
             g_perf_shown_fps = 0.0;
+            g_perf_shown_ms = 0.0;
             g_perf_text[0] = 0;
             perfmon_mode(m == 4 ? 1 : m);
         }
@@ -1119,16 +1125,60 @@ static void perf_tick(uint64_t now) {
         g_perf_frames++;
         if (d > g_perf_max_ns) g_perf_max_ns = d;
         if (g_perf_win_ns >= 500000000ull) {
-            g_perf_shown_fps = g_perf_frames * 1e9 / g_perf_win_ns;
-            if (g_perf_mode == 1 || g_perf_mode == 4) {
-                snprintf(g_perf_text, sizeof g_perf_text,
-                         g_perf_mode == 4 ? "%.0f" : menu_text(UI_PERF_LINE_FPS), g_perf_shown_fps);
+            double base_fps = g_perf_frames * 1e9 / g_perf_win_ns;
+            double made = fg_made_rate(now);
+            g_perf_shown_fps = base_fps + made;
+            g_perf_shown_ms = (g_perf_shown_fps > 0.1) ? (1000.0 / g_perf_shown_fps) : 0.0;
+            if (g_perf_mode == 1) {
+                snprintf(g_perf_text, sizeof g_perf_text, "%.0f FPS", g_perf_shown_fps);
+            } else if (g_perf_mode == 4) {
+                snprintf(g_perf_text, sizeof g_perf_text, "%.0f", g_perf_shown_fps);
             }
             g_perf_win_ns = g_perf_max_ns = 0;
             g_perf_frames = 0;
         }
     }
     g_perf_last_ns = now;
+}
+
+static ImVec2 hud_anchor_box(const MenuTarget *t, float bw, float bh, float margin) {
+    float w = (float)t->width, h = (float)t->height;
+    switch (g_hud_pos) {
+    case HUD_POS_TOP_LEFT: return ImVec2(margin, margin);
+    case HUD_POS_TOP_RIGHT: return ImVec2(w - margin - bw, margin);
+    case HUD_POS_BOTTOM_LEFT: return ImVec2(margin, h - margin - bh);
+    case HUD_POS_BOTTOM_RIGHT: return ImVec2(w - margin - bw, h - margin - bh);
+    case HUD_POS_TOP_CENTER:
+    default:
+        return ImVec2((w - bw) * 0.5f, margin);
+    }
+}
+
+static void hud_window_anchor(const MenuTarget *t, float margin, ImVec2 &pos, ImVec2 &pivot) {
+    float w = (float)t->width, h = (float)t->height;
+    switch (g_hud_pos) {
+    case HUD_POS_TOP_LEFT:
+        pos = ImVec2(margin, margin);
+        pivot = ImVec2(0.0f, 0.0f);
+        break;
+    case HUD_POS_TOP_RIGHT:
+        pos = ImVec2(w - margin, margin);
+        pivot = ImVec2(1.0f, 0.0f);
+        break;
+    case HUD_POS_BOTTOM_LEFT:
+        pos = ImVec2(margin, h - margin);
+        pivot = ImVec2(0.0f, 1.0f);
+        break;
+    case HUD_POS_BOTTOM_RIGHT:
+        pos = ImVec2(w - margin, h - margin);
+        pivot = ImVec2(1.0f, 1.0f);
+        break;
+    case HUD_POS_TOP_CENTER:
+    default:
+        pos = ImVec2(w * 0.5f, margin);
+        pivot = ImVec2(0.5f, 0.0f);
+        break;
+    }
 }
 
 static void perf_right(const char *s, bool dim) {
@@ -1139,11 +1189,16 @@ static void perf_right(const char *s, bool dim) {
 }
 
 static void perf_full_draw(const MenuTarget *t, float scale) {
-    float w = (float)t->width;
     PerfStats s;
     perfmon_snapshot(&s);
-    ImGui::SetNextWindowPos(ImVec2(w - 14 * scale, 14 * scale), ImGuiCond_Always, ImVec2(1, 0));
-    ImGui::SetNextWindowBgAlpha(0.72f);
+    ImVec2 anchor, pivot;
+    hud_window_anchor(t, 16.0f * scale, anchor, pivot);
+    ImGui::SetNextWindowPos(anchor, ImGuiCond_Always, pivot);
+    ImGui::SetNextWindowBgAlpha(0.86f);
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, rgb(13, 12, 18, 0.90f));
+    ImGui::PushStyleColor(ImGuiCol_Border, rgb(255, 200, 21, 0.78f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.3f * scale);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 10.0f * scale);
     ImGui::Begin("##perf", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
                  ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
@@ -1152,20 +1207,28 @@ static void perf_full_draw(const MenuTarget *t, float scale) {
     else ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
     ImGui::SetWindowFontScale(0.76f);
 
-    const ImVec4 banana_c = rgb(252, 206, 48);
-    const ImVec4 text_c = rgb(245, 240, 228);
-    const ImVec4 pic_c = rgb(164, 202, 255);
+    const ImVec4 gold_c = rgb(255, 200, 21);     /* #FFC815 */
+    const ImVec4 cyan_c = rgb(0, 229, 255);      /* #00E5FF */
+    const ImVec4 text_c = rgb(244, 242, 248);    /* #F4F2F8 */
 
+    bool fg_active = strcmp(cfg_value("DKB_FRAME_GEN"), "off") != 0;
     char b[80];
-    if (strcmp(cfg_value("DKB_FRAME_GEN"), "off") && g_perf_shown_fps > s.fps * 1.25 && s.fps > 1.0f) {
+    if (fg_active && g_perf_shown_fps > s.fps * 1.25 && s.fps > 1.0f) {
         snprintf(b, sizeof b, "%.0f -> %.0f FPS  (%.1f ms)", s.fps, g_perf_shown_fps, s.frame_ms_avg);
     } else {
         snprintf(b, sizeof b, "%.0f FPS  (%.1f ms)", s.fps, s.frame_ms_avg);
     }
-    ImGui::TextColored(banana_c, "PS5  \xC2\xB7  %s", b);
+    ImGui::TextColored(gold_c, "PS5  \xC2\xB7  %s", b);
+    if (fg_active) {
+        ImGui::SameLine();
+        ImGui::TextColored(cyan_c, "[FSR3 2x]");
+    }
 
     float top = s.frame_ms_max > 50 ? s.frame_ms_max : 50;
+    ImGui::PushStyleColor(ImGuiCol_PlotLines, cyan_c);
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, rgb(22, 20, 30, 0.90f));
     ImGui::PlotLines("##ft", s.frame_ms, PERF_HISTORY, 0, nullptr, 0, top, ImVec2(240 * scale, 46 * scale));
+    ImGui::PopStyleColor(2);
 
     unsigned out[2], scene[2];
     int have = res_sizes(out, scene);
@@ -1184,13 +1247,100 @@ static void perf_full_draw(const MenuTarget *t, float scale) {
         else snprintf(v_sc, sizeof v_sc, "%s", menu_text(UI_MENU_OV_NO_UPSCALER));
         snprintf(v_rep, sizeof v_rep, "%.2f ms", s.replay_ms);
         snprintf(v_pipe, sizeof v_pipe, "%.2f ms", s.pipe_wait_ms);
-        row(menu_text(UI_MENU_OV_WINDOW), v_out, pic_c);
-        row(menu_text(UI_MENU_OV_SCENE), v_sc, pic_c);
+        row(menu_text(UI_MENU_OV_WINDOW), v_out, cyan_c);
+        row(menu_text(UI_MENU_OV_SCENE), v_sc, cyan_c);
         row(menu_text(UI_MENU_OV_REPLAY), v_rep, text_c);
         row(menu_text(UI_MENU_OV_PIPE_WAIT), v_pipe, text_c);
         ImGui::EndTable();
     }
     ImGui::End();
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(2);
+}
+
+static void perf_compact_draw(ImDrawList *dl, const MenuTarget *t, float scale, const char *number, const char *label) {
+    ImFont *font = ImGui::GetFont();
+    const float big = 28 * scale, small = 13 * scale, gap = 4 * scale;
+    const float o = scale > 1 ? scale : 1;
+    const ImU32 gold = IM_COL32(255, 200, 21, 255);
+    const ImU32 cyan = IM_COL32(0, 229, 255, 255);
+    const ImU32 outline = IM_COL32(13, 12, 18, 240);
+    const float nw = font->CalcTextSizeA(big, FLT_MAX, 0, number).x;
+    const float lw = font->CalcTextSizeA(small, FLT_MAX, 0, label).x;
+    ImVec2 p = hud_anchor_box(t, nw + gap + lw, big, 16.0f * scale);
+    const float ly = p.y + 13 * scale;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            if (dx || dy) {
+                dl->AddText(font, big, ImVec2(p.x + dx * o, p.y + dy * o), outline, number);
+                dl->AddText(font, small, ImVec2(p.x + nw + gap + dx * o, ly + dy * o), outline, label);
+            }
+        }
+    }
+    dl->AddText(font, big, p, gold, number);
+    dl->AddText(font, small, ImVec2(p.x + nw + gap, ly), cyan, label);
+}
+
+static void perf_badge_draw(ImDrawList *dl, const MenuTarget *t, float scale) {
+    ImFont *font = ImGui::GetFont();
+    float fps_fs = ImGui::GetFontSize() * 0.92f;
+    float ms_fs = ImGui::GetFontSize() * 0.80f;
+    float tag_fs = ImGui::GetFontSize() * 0.72f;
+
+    char ms_buf[32];
+    snprintf(ms_buf, sizeof ms_buf, "  \xC2\xB7  %.1f ms", g_perf_shown_ms);
+    bool fg_active = strcmp(cfg_value("DKB_FRAME_GEN"), "off") != 0;
+    const char *fg_tag = "FSR3 2x";
+
+    ImVec2 fps_sz = font->CalcTextSizeA(fps_fs, FLT_MAX, 0.0f, g_perf_text);
+    ImVec2 ms_sz = font->CalcTextSizeA(ms_fs, FLT_MAX, 0.0f, ms_buf);
+    ImVec2 tag_sz = fg_active ? font->CalcTextSizeA(tag_fs, FLT_MAX, 0.0f, fg_tag) : ImVec2(0, 0);
+
+    float pad_x = 12.0f * scale;
+    float pad_y = 7.0f * scale;
+    float accent_w = 3.5f * scale;
+    float accent_gap = 9.0f * scale;
+    float tag_pad_x = 7.0f * scale;
+    float tag_gap = fg_active ? 10.0f * scale : 0.0f;
+    float tag_w = fg_active ? (tag_sz.x + tag_pad_x * 2.0f) : 0.0f;
+
+    float content_h = fmaxf(fps_sz.y, ms_sz.y);
+    float bw = pad_x + accent_w + accent_gap + fps_sz.x + ms_sz.x + tag_gap + tag_w + pad_x;
+    float bh = content_h + pad_y * 2.0f;
+
+    ImVec2 p = hud_anchor_box(t, bw, bh, 16.0f * scale);
+    ImVec2 p1(p.x + bw, p.y + bh);
+
+    /* Sleek obsidian pill (#0D0C12) with Banana Gold (#FFC815) border & Neon Cyan (#00E5FF) accent bar */
+    dl->AddRectFilled(p, p1, IM_COL32(13, 12, 18, 228), 8.0f * scale);
+    dl->AddRect(p, p1, IM_COL32(255, 200, 21, 210), 8.0f * scale, 0, 1.3f * scale);
+    dl->AddRectFilled(
+        ImVec2(p.x + 6.0f * scale, p.y + 5.0f * scale),
+        ImVec2(p.x + 6.0f * scale + accent_w, p1.y - 5.0f * scale),
+        IM_COL32(0, 229, 255, 240), 2.0f * scale);
+
+    float x = p.x + pad_x + accent_w + accent_gap * 0.55f;
+    float fps_y = p.y + (bh - fps_sz.y) * 0.5f;
+    /* Bold Banana Gold FPS text */
+    dl->AddText(font, fps_fs, ImVec2(x + 0.7f * scale, fps_y), IM_COL32(255, 200, 21, 255), g_perf_text);
+    dl->AddText(font, fps_fs, ImVec2(x, fps_y), IM_COL32(255, 200, 21, 255), g_perf_text);
+    x += fps_sz.x;
+
+    /* Crisp frametime */
+    float ms_y = p.y + (bh - ms_sz.y) * 0.5f;
+    dl->AddText(font, ms_fs, ImVec2(x, ms_y), IM_COL32(244, 242, 248, 220), ms_buf);
+    x += ms_sz.x;
+
+    /* Cyan FSR3 2x tag when frame generation is active */
+    if (fg_active) {
+        x += tag_gap;
+        float th = tag_sz.y + 4.0f * scale;
+        float ty0 = p.y + (bh - th) * 0.5f;
+        dl->AddRectFilled(ImVec2(x, ty0), ImVec2(x + tag_w, ty0 + th), IM_COL32(29, 26, 40, 240), 4.0f * scale);
+        dl->AddRect(ImVec2(x, ty0), ImVec2(x + tag_w, ty0 + th), IM_COL32(0, 229, 255, 190), 4.0f * scale, 0, 1.0f * scale);
+        dl->AddText(font, tag_fs, ImVec2(x + tag_pad_x, ty0 + (th - tag_sz.y) * 0.5f),
+                    IM_COL32(0, 229, 255, 255), fg_tag);
+    }
 }
 
 static void perf_draw(const MenuTarget *t, float scale) {
@@ -1198,19 +1348,15 @@ static void perf_draw(const MenuTarget *t, float scale) {
         perf_full_draw(t, scale);
         return;
     }
-    float w = (float)t->width;
     if (!g_perf_mode || !g_perf_text[0]) return;
-    ImDrawList *dl = g_open.load(std::memory_order_relaxed) ? ImGui::GetBackgroundDrawList() : ImGui::GetForegroundDrawList();
+    ImDrawList *dl = g_open.load(std::memory_order_relaxed)
+                         ? ImGui::GetBackgroundDrawList()
+                         : ImGui::GetForegroundDrawList();
     if (g_perf_mode == 4) {
-        perf_counter_draw(dl, scale, w, g_perf_text, menu_text(UI_PERF_FPS_LABEL));
+        perf_compact_draw(dl, t, scale, g_perf_text, menu_text(UI_PERF_FPS_LABEL));
         return;
     }
-    ImVec2 sz = ImGui::CalcTextSize(g_perf_text);
-    float pad = 8 * scale;
-    ImVec2 p(w - 14 * scale - sz.x - pad * 2, 14 * scale);
-    dl->AddRectFilled(p, ImVec2(p.x + sz.x + pad * 2, p.y + sz.y + pad * 2), IM_COL32(34, 20, 10, 190), 6 * scale);
-    dl->AddRect(p, ImVec2(p.x + sz.x + pad * 2, p.y + sz.y + pad * 2), IM_COL32(246, 197, 43, 180), 6 * scale);
-    dl->AddText(ImVec2(p.x + pad, p.y + pad), IM_COL32(252, 206, 48, 255), g_perf_text);
+    perf_badge_draw(dl, t, scale);
 }
 
 static uint64_t g_boot_toast_start_ns = 0;
@@ -1237,20 +1383,20 @@ static void boot_toast_draw(const MenuTarget *t, float scale, float alpha) {
     ImFont *font = ImGui::GetFont();
     float fs = ImGui::GetFontSize() * 0.72f;
     ImVec2 sz = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, kToast);
-    float pad_x = 10.0f * scale;
-    float pad_y = 5.0f * scale;
+    float pad_x = 12.0f * scale;
+    float pad_y = 6.0f * scale;
     float margin = 16.0f * scale;
     float x1 = (float)t->width - margin;
     float y1 = (float)t->height - margin;
     float x0 = x1 - sz.x - pad_x * 2.0f;
     float y0 = y1 - sz.y - pad_y * 2.0f;
-    int bg_a = (int)(178.0f * alpha + 0.5f);
-    int bd_a = (int)(120.0f * alpha + 0.5f);
-    int tx_a = (int)(220.0f * alpha + 0.5f);
+    int bg_a = (int)(205.0f * alpha + 0.5f);
+    int bd_a = (int)(175.0f * alpha + 0.5f);
+    int tx_a = (int)(240.0f * alpha + 0.5f);
     ImDrawList *dl = ImGui::GetForegroundDrawList();
-    dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, y1), IM_COL32(28, 18, 10, bg_a), 5.0f * scale);
-    dl->AddRect(ImVec2(x0, y0), ImVec2(x1, y1), IM_COL32(246, 197, 43, bd_a), 5.0f * scale, 0, 1.0f * scale);
-    dl->AddText(font, fs, ImVec2(x0 + pad_x, y0 + pad_y), IM_COL32(226, 208, 174, tx_a), kToast);
+    dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, y1), IM_COL32(13, 12, 18, bg_a), 6.0f * scale);
+    dl->AddRect(ImVec2(x0, y0), ImVec2(x1, y1), IM_COL32(255, 200, 21, bd_a), 6.0f * scale, 0, 1.1f * scale);
+    dl->AddText(font, fs, ImVec2(x0 + pad_x, y0 + pad_y), IM_COL32(244, 242, 248, tx_a), kToast);
 }
 
 extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const char **shot) {

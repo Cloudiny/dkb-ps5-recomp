@@ -229,10 +229,13 @@ def _import_gen_ini():
     [
         ("1920x1080", 60, "off", "off", "builtin", "fifo", "60"),
         ("2560x1440", 60, "off", "off", "builtin", "fifo", "60"),
+        ("3840x2160", 60, "off", "off", "builtin", "fifo", "60"),
         ("1920x1080", 120, "off", "off", "builtin", "fifo", "120"),
         ("2560x1440", 60, "fsr3", "2x", "fsr3", "mailbox", "30"),
+        ("3840x2160", 60, "fsr3", "2x", "fsr3", "mailbox", "30"),
         ("1920x1080", 60, "fsr3", "2x", "fsr3", "mailbox", "30"),
         ("2560x1440", 120, "fsr3", "2x", "fsr3", "mailbox", "60"),
+        ("3840x2160", 120, "fsr3", "2x", "fsr3", "mailbox", "60"),
         ("1920x1080", 120, "fsr3", "2x", "fsr3", "mailbox", "60"),
     ],
 )
@@ -279,6 +282,7 @@ def test_gen_ps5_dkb_ini_variants_are_valid_for_cfg_c(
     assert kv["FRAME_GEN_BY"] == expected_fg_by
     assert kv["VK_PRESENT"] == expected_present
     assert kv["FPS_LIMIT"] == expected_fps
+    assert kv["PERF_OVERLAY"] == "fps"
     assert kv["PAD_PROMPTS"] == "playstation"
     assert kv["AMIIBO_DIR"] == "/data/dkb-ps5/amiibo"
 
@@ -336,27 +340,50 @@ def test_gen_ps5_dkb_ini_cli_writes_file(tmp_path: Path) -> None:
 
 
 def test_ps5_default_ini_is_1440p_no_splash_and_menu_has_no_pc_controls() -> None:
-    """Verify PS5 default dkb.ini uses 2560x1440 + splash=0 and PS5 menu strips PC-only UI."""
+    """Verify PS5 default dkb.ini uses 2560x1440 + FPS Badge + splash=0 and minimalist 4-tab English PS5 menu."""
     gen_ini = _import_gen_ini()
     caps = json.loads(CAPS_JSON.read_text(encoding="utf-8"))
     ini_text = gen_ini.generate_dkb_ini(caps=caps)
     kv = _assert_valid_cfg_ini(ini_text)
     assert kv["WINDOW_SIZE"] == "2560x1440"
     assert kv["OUTPUT_RES"] == "2560x1440"
+    assert kv["PERF_OVERLAY"] == "fps"
     assert kv["SPLASH"] == "0"
+    assert "3840x2160" in gen_ini.VALID_RES
 
     menu_cpp = (PROJECT_ROOT / "ps5" / "dkb_menu_ps5.cpp").read_text(encoding="utf-8")
     binds_cpp = (PROJECT_ROOT / "ps5" / "dkb_binds_ps5.cpp").read_text(encoding="utf-8")
     text_c = (PROJECT_ROOT / "ps5" / "dkb_ui_text_ps5.c").read_text(encoding="utf-8")
     splash_c = (PROJECT_ROOT / "ps5" / "dkb_splash_ps5.c").read_text(encoding="utf-8")
 
-    # Keeps DK bananas crest + PS5 branding + safe PS5 defaults reset + real embedded font check
+    # Keeps DK bananas crest + modernized dkb-ps5-recomp branding + safe PS5 defaults reset + real embedded font check
     assert "draw_bananas" in menu_cpp
-    assert "DONKEY KONG BANANZA" in menu_cpp
+    assert "dkb-ps5-recomp" in menu_cpp
+    assert "%ux%u  \\xC2\\xB7  PS5 %s  \\xC2\\xB7  Game %s" in menu_cpp
     assert "reset_ps5_recommended_defaults" in menu_cpp
     assert "static_assert(sizeof(roboto_ttf) > 100000" in menu_cpp
     assert '"DKB_PIPE_SYNC", "1"' in menu_cpp
     assert '"DKB_SPLASH", "0"' in menu_cpp
+    assert "3840x2160 (4K Experimental)" in menu_cpp
+    assert "ps5_hud_pos.txt" in menu_cpp
+    assert "HUD_POS_TOP_CENTER" in menu_cpp
+
+    # 100% English UI catalog (no Spanish branch) and minimalist 4 tabs (no Audio, Amiibo, HDR, Color Calibration)
+    assert "kPs5TextEs" not in text_c
+    assert "Top Center (Default)" in text_c
+    assert "FPS Badge (Default)" in text_c
+    for removed in (
+        "TAB_SOUND",
+        "tab_sound",
+        "rows_ps5_amiibo",
+        "DKB_AMIIBO",
+        "rows_ps5_hdr",
+        "DKB_HDR",
+        "rows_ps5_color",
+        "DKB_COLOR_PRESET",
+        "DKB_MENU_LANG",
+    ):
+        assert removed not in menu_cpp, f"Removed UI feature still present in dkb_menu_ps5.cpp: {removed}"
 
     # Zero PC-only options in PS5 menu/binds/texts
     for forbidden in (
@@ -406,12 +433,12 @@ def test_ps5_default_ini_is_1440p_no_splash_and_menu_has_no_pc_controls() -> Non
         '"DKB_LOD_BIAS"',
         '"DKB_REPLAY_THREADS"',
         '"DKB_FOV"',
-        '"DKB_AMIIBO"',
+        '"DKB_COOP"',
+        '"DKB_GYRO_CALIBRATION"',
         '"pt-BR"',
         '"pl"',
         'rt_patch_set("dkbtall")',
-        'ov_nfp_folders',
-        'ov_nfp_tags',
+        'cfg_set("DKB_PERF_OVERLAY", "fps")',
         'cfg_set("DKB_OBJMV", "2")',
         'cfg_set("DKB_REACTIVE_MASK", "on")',
         'cfg_set("DKB_FSR3_SHARPNESS", "0")',
@@ -421,3 +448,8 @@ def test_ps5_default_ini_is_1440p_no_splash_and_menu_has_no_pc_controls() -> Non
         'cfg_set("DKB_REPLAY_THREADS", "0")',
     ):
         assert token in menu_cpp, f"Missing expected v0.6.0 menu token in dkb_menu_ps5.cpp: {token}"
+
+    cli_py = (PROJECT_ROOT / "builder" / "cli.py").read_text(encoding="utf-8")
+    gui_py = (PROJECT_ROOT / "builder" / "gui.py").read_text(encoding="utf-8")
+    assert '"3840x2160"' in cli_py
+    assert '3840x2160 (4K Experimental)' in gui_py

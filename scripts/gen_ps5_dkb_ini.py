@@ -15,7 +15,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CAPS_PATH = PROJECT_ROOT / "docs" / "ps5_vk_caps.json"
 DEFAULT_OUT_PATH = Path("/data/dkb-ps5/dkb.ini")
 
-VALID_RES = ("1920x1080", "2560x1440")
+VALID_RES = ("1920x1080", "2560x1440", "3840x2160")
 VALID_HZ = (60, 120)
 VALID_FRAME_GEN = ("off", "fsr3")
 VALID_STORAGE_ROOTS = ("/data", "/mnt/ext1", "/mnt/ext0", "/mnt/usb0")
@@ -127,6 +127,7 @@ def generate_dkb_ini(
         f"frame_gen = {fg_value}",
         f"frame_gen_by = {fg_by_value}",
         f"vk_present = {vk_present_value}",
+        "perf_overlay = fps",
         "assume_focus = 1",
         "",
         "[frame rate]",
