@@ -227,8 +227,15 @@ def test_make_windows_builder_offline_bundle_includes_wsl_and_sdk(
     out_zip = tmp_path / "out" / f"{APP_NAME}-offline-windows-x64.zip"
     _stage_fake_lock(tmp_path, cache, monkeypatch)
 
+    import io as _io
+    import tarfile as _tarfile
+
     rootfs = tmp_path / "wsl-rootfs.tar"
-    rootfs.write_bytes(b"synthetic-rootfs-tar")
+    with _tarfile.open(rootfs, "w") as tf:
+        data = b"dkb-builder-image-v2\n"
+        info = _tarfile.TarInfo("etc/dkb-builder-image")
+        info.size = len(data)
+        tf.addfile(info, _io.BytesIO(data))
     rootfs_sha = tmp_path / "wsl-rootfs.tar.sha256"
     rootfs_sha.write_text(hashlib.sha256(rootfs.read_bytes()).hexdigest() + "\n", encoding="ascii")
     manifest = tmp_path / "wsl-rootfs-packages.txt"

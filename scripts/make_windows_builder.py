@@ -18,6 +18,7 @@ import re
 import shutil
 import struct
 import sys
+import tarfile
 import tempfile
 import urllib.request
 import zipfile
@@ -292,6 +293,26 @@ def build(
         digest = rootfs_sha256.read_text(encoding="ascii").split()[0].lower()
         if len(digest) != 64 or _file_sha256(rootfs) != digest:
             raise ValueError("Private WSL rootfs SHA-256 mismatch.")
+        # Guard against accidentally bundling a rootfs from another port (Issue #11).
+        marker_found = ""
+        try:
+            with tarfile.open(rootfs, "r:*") as tf:
+                for cand in ("etc/dkb-builder-image", "./etc/dkb-builder-image"):
+                    try:
+                        member = tf.getmember(cand)
+                        extracted = tf.extractfile(member)
+                        if extracted is not None:
+                            marker_found = extracted.read().decode("utf-8", errors="replace").strip()
+                            break
+                    except KeyError:
+                        continue
+        except tarfile.TarError as exc:
+            raise ValueError(f"Private WSL rootfs is not a valid tar archive: {exc}") from exc
+        if marker_found != "dkb-builder-image-v2":
+            raise ValueError(
+                f"Private WSL rootfs missing expected /etc/dkb-builder-image "
+                f"('dkb-builder-image-v2', got {marker_found!r})."
+            )
         if not package_manifest.is_file() or not package_manifest.stat().st_size:
             raise ValueError("Missing installed-package manifest.")
         if sdk_archive is None:

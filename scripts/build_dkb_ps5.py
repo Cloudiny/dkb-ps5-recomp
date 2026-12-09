@@ -525,7 +525,7 @@ def apply_exefs_mod_patches(
             if f.name in changed:
                 dst.write_bytes(nso_mods[f.name].to_bytes())
             else:
-                shutil.copy2(f, dst)
+                shutil.copyfile(f, dst)
     return applied
 
 
@@ -772,7 +772,7 @@ def stage_packed_game_files(
         if src.is_file():
             dst = exefs_dst / name
             if not dst.is_file() or dst.stat().st_size != src.stat().st_size:
-                shutil.copy2(src, dst)
+                shutil.copyfile(src, dst)
             staged_exefs.append(name)
 
     base_romfs = game_dir / "base" / "romfs"
@@ -1349,7 +1349,7 @@ def link_and_package(
     sce_mod_out.mkdir(parents=True, exist_ok=True)
     sce_sys_out.mkdir(parents=True, exist_ok=True)
 
-    shutil.copy2(KIT_DIR / "title" / "sce_module" / "libc.prx", sce_mod_out / "libc.prx")
+    shutil.copyfile(KIT_DIR / "title" / "sce_module" / "libc.prx", sce_mod_out / "libc.prx")
 
     param = json.loads((KIT_DIR / "title" / "sce_sys" / "param.json").read_text(encoding="utf-8-sig"))
     param["titleId"] = TITLE_ID
@@ -1368,10 +1368,10 @@ def link_and_package(
     write_dkb_placeholder_icon(sce_sys_out / "icon0.png", width=512, height=512)
 
     if (build_dir / "romfs-index.bin").is_file():
-        shutil.copy2(build_dir / "romfs-index.bin", out_dir / "romfs-index.bin")
+        shutil.copyfile(build_dir / "romfs-index.bin", out_dir / "romfs-index.bin")
     if (build_dir / "aoc-0" / "aoc-index.bin").is_file():
         (out_dir / "aoc-0").mkdir(parents=True, exist_ok=True)
-        shutil.copy2(build_dir / "aoc-0" / "aoc-index.bin", out_dir / "aoc-0" / "aoc-index.bin")
+        shutil.copyfile(build_dir / "aoc-0" / "aoc-index.bin", out_dir / "aoc-0" / "aoc-index.bin")
 
     if mode == "vulkan":
         caps_path = gen_ps5_dkb_ini.DEFAULT_CAPS_PATH

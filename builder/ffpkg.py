@@ -43,7 +43,7 @@ def _link_or_copy(src: Path, dst: Path) -> None:
     try:
         os.link(src, dst)
     except OSError:
-        shutil.copy2(src, dst)
+        shutil.copyfile(src, dst)
 
 
 def _link_or_copy_tree(src_dir: Path, dst_dir: Path) -> int:
