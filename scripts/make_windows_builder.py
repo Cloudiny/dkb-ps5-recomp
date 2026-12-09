@@ -28,7 +28,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from builder import APP_NAME, APP_TITLE, TITLE_ID, __version__, bundled_sdk  # noqa: E402
-from scripts.make_appimage import _file_sha256, stage_appdir  # noqa: E402
+from scripts.make_appimage import _copy_isolated_headers, _file_sha256, stage_appdir  # noqa: E402
 
 APP_DISPLAY = f"{APP_NAME} — {APP_TITLE} ({TITLE_ID})"
 LOCK = ROOT / "scripts" / "windows_runtime.lock"
@@ -321,6 +321,22 @@ def build(
         req_file = ROOT / "requirements.txt"
         if req_file.is_file() and not (project / "requirements.txt").is_file():
             shutil.copy2(req_file, project / "requirements.txt")
+        # Stage dereferenced PS5 headers (opus, zstd, lz4, vulkan, vma) and prebuilt host
+        # xlate tools into project/kit_bundle/ so private WSL2 builds work 100% offline
+        # without requiring host /usr/include/opus or network downloads (Rule 16.7 / Issue #10).
+        headers_src = ROOT / "build" / "ps5-headers"
+        if headers_src.is_dir():
+            _copy_isolated_headers(headers_src, project / "kit_bundle" / "ps5-headers")
+        xlate_src = ROOT / "build" / "xlate"
+        if (xlate_src / "dkb_xlate").is_file():
+            xlate_dst = project / "kit_bundle" / "xlate"
+            xlate_dst.mkdir(parents=True, exist_ok=True)
+            for name in ("dkb_xlate", "dkb_xlate.id", "dkb_ps5_shader_prep"):
+                src_f = xlate_src / name
+                if src_f.is_file():
+                    shutil.copy2(src_f, xlate_dst / name)
+                    if not name.endswith(".id"):
+                        (xlate_dst / name).chmod(0o755)
         assert_project_clean(project)
 
         if rootfs is not None:

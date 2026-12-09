@@ -99,11 +99,17 @@ def resolve_ar() -> Path:
     raise FileNotFoundError("Could not locate llvm-ar or ar in ps5-sdk/tools/bin or PATH")
 
 
+BUNDLED_HEADERS_DIR = PROJECT_ROOT / "kit_bundle" / "ps5-headers"
+
+
 def ensure_staged_headers() -> Path:
-    if (STAGED_HEADERS_DIR / "vma" / "vk_mem_alloc.h").is_file() and (
-        STAGED_HEADERS_DIR / "zstd.h"
-    ).is_file():
-        return STAGED_HEADERS_DIR
+    for candidate in (STAGED_HEADERS_DIR, BUNDLED_HEADERS_DIR):
+        if (
+            (candidate / "vma" / "vk_mem_alloc.h").is_file()
+            and (candidate / "zstd.h").is_file()
+            and (candidate / "opus" / "opus.h").is_file()
+        ):
+            return candidate
     return setup_ps5_headers.stage_ps5_headers(STAGED_HEADERS_DIR)
 
 

@@ -314,3 +314,30 @@ def test_docs_windows_offline_release_hygiene() -> None:
     low = text.lower()
     for forbidden in ("port_config.json", "ps5portbuilder", "gitea", "discord", "telegram", "slack"):
         assert forbidden not in low, f"Forbidden reference '{forbidden}' in docs/windows-offline-release.md"
+
+
+def test_ensure_staged_headers_uses_kit_bundle_without_host_opus(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #10: WSL2 Windows builds must reuse kit_bundle/ps5-headers without /usr/include/opus."""
+    from scripts import build_runtime_ps5, make_windows_builder
+
+    missing_build = tmp_path / "build" / "ps5-headers"
+    bundled = tmp_path / "kit_bundle" / "ps5-headers"
+    (bundled / "vma").mkdir(parents=True)
+    (bundled / "opus").mkdir(parents=True)
+    (bundled / "vma" / "vk_mem_alloc.h").write_text("// vma\n", encoding="utf-8")
+    (bundled / "zstd.h").write_text("// zstd\n", encoding="utf-8")
+    (bundled / "opus" / "opus.h").write_text("// opus\n", encoding="utf-8")
+
+    monkeypatch.setattr(build_runtime_ps5, "STAGED_HEADERS_DIR", missing_build)
+    monkeypatch.setattr(build_runtime_ps5, "BUNDLED_HEADERS_DIR", bundled)
+
+    def _forbid_host_stage(*_args, **_kwargs):
+        raise AssertionError("stage_ps5_headers should not be called when kit_bundle/ps5-headers exists")
+
+    monkeypatch.setattr(build_runtime_ps5.setup_ps5_headers, "stage_ps5_headers", _forbid_host_stage)
+
+    assert build_runtime_ps5.ensure_staged_headers() == bundled
+    # Also verify kit_bundle/ passes assert_project_clean()
+    make_windows_builder.assert_project_clean(tmp_path)

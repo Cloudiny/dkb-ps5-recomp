@@ -35,9 +35,14 @@ def _resolve_upstream_root() -> Path:
 UPSTREAM_ROOT = _resolve_upstream_root()
 UPSTREAM_TOOLS = UPSTREAM_ROOT / "tools"
 DEFAULT_CAPS_PATH = PROJECT_ROOT / "docs" / "ps5_vk_caps.json"
-DEFAULT_XLATE_DIR = PROJECT_ROOT / "build" / "xlate"
-DEFAULT_SHADER_CACHE_DIR = PROJECT_ROOT / "build" / "shader-cache"
 XLATE_EXE_NAME = "dkb_xlate.exe" if os.name == "nt" else "dkb_xlate"
+BUNDLED_XLATE_DIR = PROJECT_ROOT / "kit_bundle" / "xlate"
+DEFAULT_XLATE_DIR = (
+    BUNDLED_XLATE_DIR
+    if (BUNDLED_XLATE_DIR / XLATE_EXE_NAME).is_file()
+    else PROJECT_ROOT / "build" / "xlate"
+)
+DEFAULT_SHADER_CACHE_DIR = PROJECT_ROOT / "build" / "shader-cache"
 
 if str(UPSTREAM_TOOLS) not in sys.path:
     sys.path.insert(0, str(UPSTREAM_TOOLS))
