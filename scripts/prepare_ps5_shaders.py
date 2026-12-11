@@ -758,6 +758,56 @@ int main(int argc, char **argv) {
 """
 
 
+MIN_HOST_CLANG_MAJOR = 19
+
+
+def _clang_major(compiler: str) -> int | None:
+    """Return the major version of a clang driver, or None if it is not clang (e.g. gcc) or cannot run."""
+    try:
+        out = subprocess.run([compiler, "--version"], capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(r"clang version (\d+)", out)
+    return int(match.group(1)) if match else None
+
+
+def _sdk_host_clang() -> Path | None:
+    """The PS5 SDK's bundled clang (a full LLVM driver that also targets the Linux host)."""
+    env_sdk = os.environ.get("DKB_PS5_SDK_SRC", "").strip()
+    roots = [Path(env_sdk).expanduser()] if env_sdk else []
+    roots.append(PROJECT_ROOT / "third_party" / "ps5-sdk")
+    for root in roots:
+        cand = root / "tools" / "bin" / "clang"
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def select_host_clang() -> tuple[list[str], list[str]]:
+    """Pick host C and C++ compiler commands able to build dkb_ps5_shader_prep.
+
+    The upstream runtime needs clang >= 19 (``__builtin_bitreverse*``, clang vector semantics): gcc
+    cannot compile it, so it is never used. Order: versioned ``clang-N``/``clang++-N`` on PATH, plain
+    ``clang``/``clang++`` when recent enough, then the PS5 SDK's bundled clang (driven as C++ with
+    ``--driver-mode=g++``), so hosts without a system clang still build.
+    """
+    for major in (21, 20, 19):
+        cc, cxx = shutil.which(f"clang-{major}"), shutil.which(f"clang++-{major}")
+        if cc and cxx:
+            return [cc], [cxx]
+    cc, cxx = shutil.which("clang"), shutil.which("clang++")
+    if cc and cxx and (_clang_major(cc) or 0) >= MIN_HOST_CLANG_MAJOR:
+        return [cc], [cxx]
+    sdk_clang = _sdk_host_clang()
+    if sdk_clang is not None and (_clang_major(str(sdk_clang)) or 0) >= MIN_HOST_CLANG_MAJOR:
+        return [str(sdk_clang)], [str(sdk_clang), "--driver-mode=g++"]
+    raise FileNotFoundError(
+        f"Host clang >= {MIN_HOST_CLANG_MAJOR} (and clang++) is required to build dkb_ps5_shader_prep; gcc cannot "
+        "compile the upstream runtime. Install clang-19 or newer (e.g. `sudo apt install clang-19`) or set "
+        "DKB_PS5_SDK_SRC to a ps5-sdk containing tools/bin/clang."
+    )
+
+
 def build_ps5_shader_prep_tool(
     caps: dict[str, Any],
     xlate_dir: Path | None = None,
@@ -819,22 +869,7 @@ def build_ps5_shader_prep_tool(
     ):
         return out_bin
 
-    cc = (
-        shutil.which("clang-21")
-        or shutil.which("clang-20")
-        or shutil.which("clang-19")
-        or shutil.which("clang")
-        or shutil.which("gcc")
-    )
-    cxx = (
-        shutil.which("clang++-21")
-        or shutil.which("clang++-20")
-        or shutil.which("clang++-19")
-        or shutil.which("clang++")
-        or shutil.which("g++")
-    )
-    if not cc or not cxx:
-        raise FileNotFoundError("Host C/C++ compiler (clang >= 19 / clang++) is required to build dkb_ps5_shader_prep")
+    cc, cxx = select_host_clang()
 
     stub_c.write_text(src_text, encoding="utf-8", newline="\n")
     obj_dir = build_dir / "prep_obj"
@@ -867,9 +902,9 @@ def build_ps5_shader_prep_tool(
         if not force and obj.is_file() and obj.stat().st_mtime >= src.stat().st_mtime:
             return str(obj)
         if is_cpp:
-            cmd = [cxx, "-O2", "-std=c++20", "-fno-exceptions", f"-I{up_runtime}", f"-I{egl_dir}", "-c", str(src), "-o", str(obj)]
+            cmd = [*cxx, "-O2", "-std=c++20", "-fno-exceptions", f"-I{up_runtime}", f"-I{egl_dir}", "-c", str(src), "-o", str(obj)]
         else:
-            cmd = [cc, "-O2", "-std=gnu11", "-D_GNU_SOURCE", f"-I{up_runtime}", f"-I{prep_inc}", "-c", str(src), "-o", str(obj)]
+            cmd = [*cc, "-O2", "-std=gnu11", "-D_GNU_SOURCE", f"-I{up_runtime}", f"-I{prep_inc}", "-c", str(src), "-o", str(obj)]
         subprocess.run(cmd, check=True)
         return str(obj)
 
@@ -878,7 +913,7 @@ def build_ps5_shader_prep_tool(
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         objs = list(pool.map(_compile_one, items))
 
-    subprocess.run([cxx, "-O2", "-o", str(out_bin), *objs, "-lpthread", "-lm", "-ldl"], check=True)
+    subprocess.run([*cxx, "-O2", "-o", str(out_bin), *objs, "-lpthread", "-lm", "-ldl"], check=True)
     return out_bin
 
 
