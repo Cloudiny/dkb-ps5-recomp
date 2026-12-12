@@ -24,6 +24,7 @@ static _Atomic uint64_t g_fg_frame_count = 0u;
 
 #if !defined(DKB_PS5_HOST_TEST)
 extern uint64_t dkb_ps5_ww_fault_count(void) __attribute__((weak));
+extern void dkb_ps5_mem_fault_stats(uint64_t *faults, uint64_t *fault_us) __attribute__((weak));
 #endif
 
 int dkb_fg_bridge_caps(DkbPs5FgCaps *out, int compute_shader_derivatives) {
@@ -338,19 +339,44 @@ static void dkb_watchdog_emit_telemetry(
     const char *up_name = dkb_fg_bridge_upscaler_name(dkb_fg_bridge_get_active_upscaler());
 
     unsigned long long ww_faults = 0ULL;
+    uint64_t dc_faults = 0ULL;
+    uint64_t dc_fault_us = 0ULL;
 #if !defined(DKB_PS5_HOST_TEST)
     if (dkb_ps5_ww_fault_count != NULL) {
         ww_faults = (unsigned long long)dkb_ps5_ww_fault_count();
     }
+    if (dkb_ps5_mem_fault_stats != NULL) {
+        dkb_ps5_mem_fault_stats(&dc_faults, &dc_fault_us);
+    }
 #endif
 
-    /* Write-watch disarm faults so far (ps5_write_watch=1); empty while none happened. */
+    /* Write-watch disarm faults (ps5_write_watch=1) and demand-commit backing faults so far;
+     * empty while none happened. A truncating snprintf clamps extra_off to the last byte so
+     * later appends can never underflow the size arithmetic. */
     char extra_buf[96] = "";
     size_t extra_off = 0;
     if (ww_faults > 0ULL && extra_off < sizeof(extra_buf)) {
         int n = snprintf(extra_buf + extra_off, sizeof(extra_buf) - extra_off, " ww_faults=%llu", ww_faults);
         if (n > 0) {
             extra_off += (size_t)n;
+            if (extra_off >= sizeof(extra_buf)) {
+                extra_off = sizeof(extra_buf) - 1u;
+            }
+        }
+    }
+    if (dc_faults > 0ULL && extra_off < sizeof(extra_buf)) {
+        int n = snprintf(
+            extra_buf + extra_off,
+            sizeof(extra_buf) - extra_off,
+            " faults=%llu fault_us=%llu",
+            (unsigned long long)dc_faults,
+            (unsigned long long)dc_fault_us
+        );
+        if (n > 0) {
+            extra_off += (size_t)n;
+            if (extra_off >= sizeof(extra_buf)) {
+                extra_off = sizeof(extra_buf) - 1u;
+            }
         }
     }
 

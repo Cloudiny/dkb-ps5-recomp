@@ -50,6 +50,10 @@ extern int32_t sceUserServiceGetInitialUser(int32_t *user_id);
 extern int32_t sceUserServiceGetUserName(int32_t user_id, char *user_name, size_t size);
 extern void *vk_icdGetInstanceProcAddr(void *instance, const char *name) __attribute__((weak));
 extern const char *cfg_get(const char *name) __attribute__((weak));
+/* dkb_prof_ps5.c SIGUSR1 sampling profiler: every plat-created thread registers itself so the
+ * sampler can pthread_kill it; weak so builds without the profiler still link. */
+extern void dkb_prof_register_thread(pthread_t pt, uint32_t tid) __attribute__((weak));
+extern void dkb_prof_unregister_thread(uint32_t tid) __attribute__((weak));
 
 #define DKB_SCE_SYS_PARAM_ID_LANG 1
 #define DKB_PLAT_TIME_MAX 32535215999LL
@@ -764,11 +768,20 @@ size_t dkb_ps5_stack_cap_for_name(const char *name, size_t requested) {
 
 static void *ps5_thread_entry(void *p) {
     PlatThread *t = (PlatThread *)p;
-    (void)plat_thread_id();
+    uint32_t tid = plat_thread_id();
+    /* Register with the sampling profiler (dkb_prof_ps5.c) while it runs, so the 1 ms timer
+     * thread can signal this thread; the main and present threads register from
+     * prof_sampler_start/prof_sampler_frame instead. */
+    if (dkb_prof_register_thread != NULL) {
+        dkb_prof_register_thread(pthread_self(), tid);
+    }
     if (t->name[0]) {
         (void)pthread_set_name_np(pthread_self(), t->name);
     }
     t->fn(t->arg);
+    if (dkb_prof_unregister_thread != NULL) {
+        dkb_prof_unregister_thread(tid);
+    }
 
     pthread_mutex_lock(&t->mu);
     t->done = 1;
@@ -2124,10 +2137,15 @@ int plat_fs_rename(const char *from, const char *to, int durable) {
 }
 
 int plat_fs_link(const char *existing, const char *path) {
-    /* PS5 libkernel does not support hard links; callers fall back to copy. */
-    (void)existing;
-    (void)path;
-    return PLAT_FS_ERROR;
+    /* Hard link via libkernel link(2) so save-tree dedup costs nothing; roots without link
+     * support keep working because upstream copy_tree falls back to copying on failure. */
+    if (!existing || !*existing || !path || !*path) {
+        return PLAT_FS_ERROR;
+    }
+    char ne[PLAT_PATH_MAX], np[PLAT_PATH_MAX];
+    normalize_path(existing, ne, sizeof(ne));
+    normalize_path(path, np, sizeof(np));
+    return (link(ne, np) == 0) ? PLAT_FS_OK : map_fs_err(errno);
 }
 
 int plat_fs_links(const char *path) {

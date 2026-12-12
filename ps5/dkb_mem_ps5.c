@@ -147,6 +147,9 @@ static void (*volatile g_crash_hook)(const PlatCrash *c) = NULL;
 static volatile int g_sig_installed = 0;
 static volatile int g_write_watch = -1;
 static volatile uint64_t g_ww_faults = 0ULL;
+static volatile uint32_t g_commit_batch_kib = 64u;
+static volatile uint64_t g_dc_faults = 0ULL;
+static volatile uint64_t g_dc_fault_ns = 0ULL;
 
 extern const char *cfg_get(const char *name) __attribute__((weak));
 
@@ -169,9 +172,23 @@ static int ww_parse_bool(const char *v) {
             ww_strieq(v, "yes") || ww_strieq(v, "on")) ? 1 : 0;
 }
 
+/* DKB_PS5_COMMIT_BATCH_KIB allows 64 (default) / 256 / 1024 / 2048; anything else parses as 64. */
+static uint32_t parse_commit_batch_kib(const char *v) {
+    if (!v || !*v) {
+        return 64u;
+    }
+    unsigned long kb = strtoul(v, NULL, 10);
+    if (kb == 256ul || kb == 1024ul || kb == 2048ul) {
+        return (uint32_t)kb;
+    }
+    return 64u;
+}
+
 /* DKB_PS5_WRITE_WATCH (ini key ps5_write_watch / env, default 0 off): 16 KiB hardware-page
  * write tracking over the watched reservations (dkb_mem_ww_ps5.h bitmaps). Off, every
- * plat_mem_written answers UINT64_MAX and the Vulkan backend falls back to untracked hashing. */
+ * plat_mem_written answers UINT64_MAX and the Vulkan backend falls back to untracked hashing.
+ * DKB_PS5_COMMIT_BATCH_KIB (ini key ps5_commit_batch_kib / env): demand-commit batching,
+ * one of 64 (default) / 256 / 1024 / 2048 KiB per fault; other values fall back to 64. */
 void dkb_ps5_write_watch_configure(void) {
     const char *v = (cfg_get != NULL) ? cfg_get("DKB_PS5_WRITE_WATCH") : NULL;
     if (v == NULL || *v == '\0') {
@@ -181,6 +198,18 @@ void dkb_ps5_write_watch_configure(void) {
     __atomic_store_n(&g_write_watch, enable, __ATOMIC_RELEASE);
     if (enable) {
         dkb_ps5_klog("[dkb-ps5] write_watch=1\n");
+    }
+
+    const char *bv = (cfg_get != NULL) ? cfg_get("DKB_PS5_COMMIT_BATCH_KIB") : NULL;
+    if (bv == NULL || *bv == '\0') {
+        bv = getenv("DKB_PS5_COMMIT_BATCH_KIB");
+    }
+    uint32_t kb = parse_commit_batch_kib(bv);
+    __atomic_store_n(&g_commit_batch_kib, kb, __ATOMIC_RELEASE);
+    if (kb > 64u) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "[dkb-ps5] commit_batch_kib=%u\n", kb);
+        dkb_ps5_klog(msg);
     }
 }
 
@@ -195,6 +224,17 @@ static inline int ww_is_enabled(void) {
 
 uint64_t dkb_ps5_ww_fault_count(void) {
     return __atomic_load_n(&g_ww_faults, __ATOMIC_RELAXED);
+}
+
+/* Demand-commit fault telemetry for the watchdog (faults= / fault_us=): number of backing
+ * faults and total time spent backing them, accumulated in the SIGSEGV handler. */
+void dkb_ps5_mem_fault_stats(uint64_t *faults, uint64_t *fault_us) {
+    if (faults != NULL) {
+        *faults = __atomic_load_n(&g_dc_faults, __ATOMIC_RELAXED);
+    }
+    if (fault_us != NULL) {
+        *fault_us = __atomic_load_n(&g_dc_fault_ns, __ATOMIC_RELAXED) / 1000ULL;
+    }
 }
 
 void dkb_ps5_set_demand_commit(int enabled) {
@@ -443,6 +483,96 @@ static int ensure_unit_backed_locked(uint64_t unit_addr, DkbPageBlock *blk) {
     return 1;
 }
 
+/* Demand-commit batching (DKB_PS5_COMMIT_BATCH_KIB, 64/256/1024/2048): when every 4 KiB state
+ * entry of the enclosing batch region is identical (RW or READ), none of its 64 KiB units is
+ * backed, and none of its 16 KiB pages is write-watch armed, allocate and map the whole batch
+ * in one sceKernelAllocateDirectMemory/sceKernelMapDirectMemory pair and fill dmem_off[u] for
+ * each unit — one kernel round trip per batch instead of per unit. Mixed state, an armed page,
+ * a batch straddling the reservation or the 2 MiB block, or a 64 KiB knob falls back to the
+ * single-unit path; the uniform state makes one protection for the whole mapping enough. */
+static int ensure_batch_backed_locked(uint64_t fault_addr, const DkbReservedRange *r, DkbPageBlock *blk, uint8_t st) {
+    uint64_t u_addr = align_down_u64(fault_addr, DKB_UNIT_64K);
+    uint32_t batch_kib = __atomic_load_n(&g_commit_batch_kib, __ATOMIC_RELAXED);
+    if (batch_kib <= 64u || (st != DKB_ST_RW && st != DKB_ST_READ) || r == NULL) {
+        return ensure_unit_backed_locked(u_addr, blk);
+    }
+
+    uint64_t batch_bytes = (uint64_t)batch_kib << 10;
+    uint32_t batch_units = batch_kib / 64u;
+    uint64_t b_lo = align_down_u64(fault_addr, batch_bytes);
+    if (b_lo < r->base || b_lo + batch_bytes > r->base + r->size) {
+        return ensure_unit_backed_locked(u_addr, blk);
+    }
+
+    uint32_t u0 = (uint32_t)((b_lo >> 16) & (DKB_UNITS_PER_BLOCK - 1u));
+    if (u0 + batch_units > DKB_UNITS_PER_BLOCK) {
+        return ensure_unit_backed_locked(u_addr, blk);
+    }
+    for (uint32_t i = 0; i < batch_units; ++i) {
+        if (blk->dmem_off[u0 + i] >= 0) {
+            return ensure_unit_backed_locked(u_addr, blk);
+        }
+    }
+    uint32_t hp0 = u0 << 2;
+    uint32_t batch_hps = batch_units << 2;
+    for (uint32_t k = 0; k < batch_hps; ++k) {
+        if (dkb_ww_armed_get(blk->ww_armed, hp0 + k)) {
+            return ensure_unit_backed_locked(u_addr, blk);
+        }
+    }
+    uint32_t sub0 = u0 << 4;
+    uint32_t batch_subs = batch_units << 4;
+    for (uint32_t k = 0; k < batch_subs; ++k) {
+        if (blk->state[sub0 + k] != st) {
+            return ensure_unit_backed_locked(u_addr, blk);
+        }
+    }
+
+    int64_t limit = dmem_pool_limit();
+    if (limit <= 0) {
+        return ensure_unit_backed_locked(u_addr, blk);
+    }
+    int64_t phys = 0;
+    int32_t rc = sceKernelAllocateDirectMemory(
+        0, limit, (size_t)batch_bytes, (size_t)DKB_UNIT_64K,
+        PS5_KERNEL_DIRECT_TYPE_CPU, &phys
+    );
+    if (rc != 0) {
+        return ensure_unit_backed_locked(u_addr, blk);
+    }
+
+    /* Zero the batch through a private temporary mapping BEFORE publishing it at the guest VA,
+     * exactly like the single-unit path: mapping RW at b_lo first would let concurrent guest
+     * threads observe unzeroed DMEM or have their live writes wiped. */
+    void *tmp = NULL;
+    rc = sceKernelMapDirectMemory(
+        &tmp, (size_t)batch_bytes,
+        PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE,
+        0, phys, (size_t)DKB_UNIT_64K
+    );
+    if (rc != 0 || tmp == NULL) {
+        (void)sceKernelReleaseDirectMemory(phys, (size_t)batch_bytes);
+        return ensure_unit_backed_locked(u_addr, blk);
+    }
+    memset(tmp, 0, (size_t)batch_bytes);
+    (void)sceKernelMunmap(tmp, (size_t)batch_bytes);
+
+    int map_prot = (st == DKB_ST_RW) ? DKB_HW_PROT_RW : DKB_HW_PROT_RO;
+    void *va = (void *)(uintptr_t)b_lo;
+    rc = sceKernelMapDirectMemory(
+        &va, (size_t)batch_bytes, map_prot, PS5_KERNEL_MAP_FIXED,
+        phys, (size_t)DKB_UNIT_64K
+    );
+    if (rc != 0 || (uint64_t)(uintptr_t)va != b_lo) {
+        (void)sceKernelReleaseDirectMemory(phys, (size_t)batch_bytes);
+        return ensure_unit_backed_locked(u_addr, blk);
+    }
+    for (uint32_t i = 0; i < batch_units; ++i) {
+        blk->dmem_off[u0 + i] = phys + (int64_t)((uint64_t)i * DKB_UNIT_64K);
+    }
+    return 1;
+}
+
 static int commit_range_locked(uint64_t addr, uint64_t n, int eager_back) {
     if (n == 0) {
         return 1;
@@ -518,7 +648,9 @@ int dkb_ps5_mem_back_range(uint64_t addr, uint64_t n, int require_rw) {
 
     uint64_t u_lo = align_down_u64(p_lo, DKB_UNIT_64K);
     uint64_t u_hi = align_up_u64(p_hi, DKB_UNIT_64K);
-    int backed_any = 0;
+    /* No trailing whole-range protection re-sync: ensure_unit_backed_locked maps each unit with
+     * its exact uniform protection (and syncs internally when mixed), so a re-sync here only
+     * repeated the same sceKernelMprotect round trips. */
     for (uint64_t u = u_lo; u < u_hi; u += DKB_UNIT_64K) {
         DkbPageBlock *blk = pt_get_block_locked(u, 1);
         uint32_t unit_idx = (uint32_t)((u >> 16) & (DKB_UNITS_PER_BLOCK - 1u));
@@ -531,11 +663,7 @@ int dkb_ps5_mem_back_range(uint64_t addr, uint64_t n, int require_rw) {
                 vm_unlock();
                 return 0;
             }
-            backed_any = 1;
         }
-    }
-    if (backed_any) {
-        sync_hw_prot_locked(u_lo, u_hi);
     }
     /* require_rw callers (the kernel or the host) are about to write the range without a
      * user-mode fault: disarm it first so the write neither faults nor goes unreported. */
@@ -573,7 +701,6 @@ int dkb_ps5_mem_back_import(uint64_t addr, uint64_t n) {
 
     uint64_t u_lo = align_down_u64(addr, DKB_UNIT_64K);
     uint64_t u_hi = align_up_u64(lim, DKB_UNIT_64K);
-    int backed_any = 0;
     for (uint64_t u = u_lo; u < u_hi; u += DKB_UNIT_64K) {
         DkbPageBlock *blk = pt_get_block_locked(u, 1);
         uint32_t unit_idx = (uint32_t)((u >> 16) & (DKB_UNITS_PER_BLOCK - 1u));
@@ -586,11 +713,7 @@ int dkb_ps5_mem_back_import(uint64_t addr, uint64_t n) {
                 vm_unlock();
                 return 0;
             }
-            backed_any = 1;
         }
-    }
-    if (backed_any) {
-        sync_hw_prot_locked(u_lo, u_hi);
     }
 
     /* Guarantee no 16 KiB hardware page inside [addr, lim) remains PROT_NONE when RADV pins it. */
@@ -650,7 +773,11 @@ static void ps5_fault_signal_handler(int sig, siginfo_t *si, void *uctx) {
              *    for watched ranges (stack/heap/alias), which would skip backing! */
             int handled = 0;
             int ww_disarmed = 0;
+            /* Combined early-out before vm_lock: with write-watch and demand commit both off
+             * this section has nothing to handle, so the fault keeps v0.4.1's no-lock fast
+             * path; either feature on takes the lock exactly as before. */
             if (fault_addr < DKB_PS5_GUEST_VA_LIMIT &&
+                (ww_is_enabled() || __atomic_load_n(&g_demand_commit, __ATOMIC_ACQUIRE)) &&
                 __atomic_load_n(&g_vm_owner_tid, __ATOMIC_ACQUIRE) != plat_thread_id()) {
                 vm_lock();
                 DkbReservedRange *r = find_range_locked(fault_addr);
@@ -681,12 +808,20 @@ static void ps5_fault_signal_handler(int sig, siginfo_t *si, void *uctx) {
                         int permitted = (st == DKB_ST_RW) || (!is_write && st == DKB_ST_READ);
                         if (blk && permitted) {
                             if (blk->dmem_off[unit_idx] < 0) {
-                                if (ensure_unit_backed_locked(u_addr, blk)) {
-                                    sync_hw_prot_locked(u_addr, u_addr + DKB_UNIT_64K);
+                                /* Back the enclosing batch in one kernel round trip when the
+                                 * DKB_PS5_COMMIT_BATCH_KIB conditions hold (falls back to the
+                                 * single 64 KiB unit), and account the cost for the watchdog's
+                                 * faults=/fault_us= telemetry. */
+                                uint64_t t0 = plat_now_ns();
+                                if (ensure_batch_backed_locked(fault_addr, r, blk, st)) {
+                                    uint64_t dt = plat_now_ns() - t0;
+                                    __atomic_fetch_add(&g_dc_faults, 1ULL, __ATOMIC_RELAXED);
+                                    __atomic_fetch_add(&g_dc_fault_ns, dt, __ATOMIC_RELAXED);
                                     handled = 1;
                                 }
                             } else if (tl_repeat_count == 0u) {
-                                /* Another thread may have just backed it while we waited. */
+                                /* Another thread may have just backed or disarmed it while we
+                                 * waited; the backing paths themselves need no re-sync. */
                                 sync_hw_prot_locked(u_addr, u_addr + DKB_UNIT_64K);
                                 handled = 1;
                             }
@@ -1211,7 +1346,9 @@ uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t m
         /* Arm only once the whole 16 KiB page is clean: a truncated answer (got == max) never
          * arms a page that still holds unreported subpages, so the caller's resumed query
          * finishes the page and a page shared by two 4 KiB ranges is never armed over a dirty
-         * neighbour. */
+         * neighbour. Residual window: after a page's reset, new writes to it stay untracked
+         * until its dirty neighbour's next query, because the page cannot re-arm while any
+         * subpage is dirty. */
         if (reset && !dkb_ww_armed_get(blk->ww_armed, hp) &&
             dkb_ww_dirty_4k_mask_for_16k(blk->ww_dirty, hp) == 0u &&
             dkb_ww_16k_has_rw(blk->state, hp)) {

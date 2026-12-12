@@ -384,6 +384,7 @@ def collect_sources(
                 PS5_DIR / "dkb_video_ps5.c",
                 PS5_DIR / "dkb_sdl_shim.c",
                 PS5_DIR / "dkb_fg_bridge.c",
+                PS5_DIR / "dkb_prof_ps5.c",
                 PS5_DIR / "dkb_splash_ps5.c",
                 PS5_DIR / "dkb_ui_text_ps5.c",
                 PS5_DIR / "dkb_binds_ps5.cpp",
