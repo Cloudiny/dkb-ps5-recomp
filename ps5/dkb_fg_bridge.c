@@ -22,6 +22,10 @@ static _Atomic int g_fg_active_mode = (int)DKB_PS5_FG_FSR3_HUDLESS;
 static _Atomic int g_fg_active_upscaler = (int)DKB_PS5_UPSCALE_FSR3;
 static _Atomic uint64_t g_fg_frame_count = 0u;
 
+#if !defined(DKB_PS5_HOST_TEST)
+extern uint64_t dkb_ps5_ww_fault_count(void) __attribute__((weak));
+#endif
+
 int dkb_fg_bridge_caps(DkbPs5FgCaps *out, int compute_shader_derivatives) {
     if (out == NULL) {
         return 0;
@@ -333,30 +337,49 @@ static void dkb_watchdog_emit_telemetry(
     const char *fg_name = dkb_fg_bridge_mode_name(dkb_fg_bridge_get_active_mode());
     const char *up_name = dkb_fg_bridge_upscaler_name(dkb_fg_bridge_get_active_upscaler());
 
-    char line[256];
+    unsigned long long ww_faults = 0ULL;
+#if !defined(DKB_PS5_HOST_TEST)
+    if (dkb_ps5_ww_fault_count != NULL) {
+        ww_faults = (unsigned long long)dkb_ps5_ww_fault_count();
+    }
+#endif
+
+    /* Write-watch disarm faults so far (ps5_write_watch=1); empty while none happened. */
+    char extra_buf[96] = "";
+    size_t extra_off = 0;
+    if (ww_faults > 0ULL && extra_off < sizeof(extra_buf)) {
+        int n = snprintf(extra_buf + extra_off, sizeof(extra_buf) - extra_off, " ww_faults=%llu", ww_faults);
+        if (n > 0) {
+            extra_off += (size_t)n;
+        }
+    }
+
+    char line[360];
     if (stalled) {
         (void)snprintf(
             line,
             sizeof(line),
             "[dkb-ps5][watchdog] STALL >= %llums frame=%llu fg=%s upscaler=%s "
-            "dmem_free=%lluMiB fmem_free=%lluMiB floor_ok=%d\n",
+            "dmem_free=%lluMiB fmem_free=%lluMiB floor_ok=%d%s\n",
             (unsigned long long)stall_ms,
             (unsigned long long)frame_count,
             fg_name,
             up_name,
             dmem_free_mb,
             fmem_free_mb,
-            arena.floor_ok
+            arena.floor_ok,
+            extra_buf
         );
         if (rt_log != NULL) {
             rt_log(
-                "watchdog: STALL >= %llums frame=%llu fg=%s upscaler=%s dmem_free=%lluMiB fmem_free=%lluMiB",
+                "watchdog: STALL >= %llums frame=%llu fg=%s upscaler=%s dmem_free=%lluMiB fmem_free=%lluMiB%s",
                 (unsigned long long)stall_ms,
                 (unsigned long long)frame_count,
                 fg_name,
                 up_name,
                 dmem_free_mb,
-                fmem_free_mb
+                fmem_free_mb,
+                extra_buf
             );
         }
     } else {
@@ -364,13 +387,14 @@ static void dkb_watchdog_emit_telemetry(
             line,
             sizeof(line),
             "[dkb-ps5][watchdog] frame=%llu fg=%s upscaler=%s "
-            "dmem_free=%lluMiB fmem_free=%lluMiB floor_ok=%d\n",
+            "dmem_free=%lluMiB fmem_free=%lluMiB floor_ok=%d%s\n",
             (unsigned long long)frame_count,
             fg_name,
             up_name,
             dmem_free_mb,
             fmem_free_mb,
-            arena.floor_ok
+            arena.floor_ok,
+            extra_buf
         );
     }
     /* dkb_ps5_klog writes to sceKernelDebugOutText and tees to DKB_PS5_LOG_PATH (/data/dkb-ps5/logs/dkb.log). */

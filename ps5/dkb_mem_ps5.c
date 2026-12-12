@@ -66,6 +66,7 @@ int dkb_mem_query_heap(DkbPs5HeapInfo *out) {
 #if __has_include("platform/platform.h")
 
 #include "platform/platform.h"
+#include "dkb_mem_ww_ps5.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -108,6 +109,8 @@ int dkb_mem_query_heap(DkbPs5HeapInfo *out) {
 typedef struct DkbPageBlock {
     uint8_t state[DKB_SUBPAGES_PER_BLOCK];
     int64_t dmem_off[DKB_UNITS_PER_BLOCK];
+    uint64_t ww_armed[2];
+    uint64_t ww_dirty[8];
 } DkbPageBlock;
 
 typedef struct DkbL2Table {
@@ -142,6 +145,57 @@ static inline void vm_unlock(void) {
 static int (*volatile g_fault_hook)(uint64_t addr) = NULL;
 static void (*volatile g_crash_hook)(const PlatCrash *c) = NULL;
 static volatile int g_sig_installed = 0;
+static volatile int g_write_watch = -1;
+static volatile uint64_t g_ww_faults = 0ULL;
+
+extern const char *cfg_get(const char *name) __attribute__((weak));
+
+static int ww_strieq(const char *a, const char *b) {
+    while (*a && *b) {
+        unsigned char ca = (unsigned char)*a++;
+        unsigned char cb = (unsigned char)*b++;
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + ('a' - 'A'));
+        if (ca != cb) return 0;
+    }
+    return (*a == '\0' && *b == '\0') ? 1 : 0;
+}
+
+static int ww_parse_bool(const char *v) {
+    if (!v || !*v) {
+        return 0;
+    }
+    return (strcmp(v, "1") == 0 || ww_strieq(v, "true") ||
+            ww_strieq(v, "yes") || ww_strieq(v, "on")) ? 1 : 0;
+}
+
+/* DKB_PS5_WRITE_WATCH (ini key ps5_write_watch / env, default 0 off): 16 KiB hardware-page
+ * write tracking over the watched reservations (dkb_mem_ww_ps5.h bitmaps). Off, every
+ * plat_mem_written answers UINT64_MAX and the Vulkan backend falls back to untracked hashing. */
+void dkb_ps5_write_watch_configure(void) {
+    const char *v = (cfg_get != NULL) ? cfg_get("DKB_PS5_WRITE_WATCH") : NULL;
+    if (v == NULL || *v == '\0') {
+        v = getenv("DKB_PS5_WRITE_WATCH");
+    }
+    int enable = ww_parse_bool(v);
+    __atomic_store_n(&g_write_watch, enable, __ATOMIC_RELEASE);
+    if (enable) {
+        dkb_ps5_klog("[dkb-ps5] write_watch=1\n");
+    }
+}
+
+static inline int ww_is_enabled(void) {
+    int v = __atomic_load_n(&g_write_watch, __ATOMIC_ACQUIRE);
+    if (v < 0) {
+        dkb_ps5_write_watch_configure();
+        v = __atomic_load_n(&g_write_watch, __ATOMIC_ACQUIRE);
+    }
+    return v > 0;
+}
+
+uint64_t dkb_ps5_ww_fault_count(void) {
+    return __atomic_load_n(&g_ww_faults, __ATOMIC_RELAXED);
+}
 
 void dkb_ps5_set_demand_commit(int enabled) {
     __atomic_store_n(&g_demand_commit, enabled ? 1 : 0, __ATOMIC_RELEASE);
@@ -235,7 +289,9 @@ static int hw_prot_for_16k_locked(const DkbPageBlock *blk, uint32_t hp_in_block)
         }
     }
     if (mx >= DKB_ST_RW) {
-        return DKB_HW_PROT_RW;
+        /* A 16 KiB page the write watch armed stays read-only in later syncs, so syncing an
+         * adjoining page does not undo the arming; the write fault handler disarms it. */
+        return dkb_ww_armed_get(blk->ww_armed, hp_in_block) ? DKB_HW_PROT_RO : DKB_HW_PROT_RW;
     }
     if (mx == DKB_ST_READ) {
         return DKB_HW_PROT_RO;
@@ -270,6 +326,58 @@ static void sync_hw_prot_locked(uint64_t lo, uint64_t hi) {
         }
         (void)sceKernelMprotect((void *)(uintptr_t)cur, (size_t)(run_end - cur), prot);
         cur = run_end;
+    }
+}
+
+/* Clears the write-watch arming of every 16 KiB hardware page overlapping [p_lo, p_hi) and makes
+ * them read-write again, in coalesced sceKernelMprotect runs. mark_dirty: the caller (prewrite,
+ * dkb_ps5_mem_back_range require_rw) is about to have the host or the kernel write the range
+ * without a fault, so the 4 KiB subpages that are still RW get their dirty bits set first; a
+ * disarmed page's RW subpages are always marked dirty (unarmed pages are tracked by their bits). */
+static void ww_disarm_range_locked(uint64_t p_lo, uint64_t p_hi, int mark_dirty) {
+    if (p_lo >= p_hi) {
+        return;
+    }
+    uint64_t hp_lo = align_down_u64(p_lo, DKB_PG_16K);
+    uint64_t hp_hi = align_up_u64(p_hi, DKB_PG_16K);
+    uint64_t run_lo = 0;
+    uint64_t run_hi = 0;
+
+    for (uint64_t hp_addr = hp_lo; hp_addr < hp_hi; hp_addr += DKB_PG_16K) {
+        DkbPageBlock *blk = pt_get_block_locked(hp_addr, 0);
+        if (!blk) {
+            continue;
+        }
+        uint32_t hp = (uint32_t)((hp_addr >> 14) & 127u);
+        if (mark_dirty) {
+            uint64_t s0 = (hp_addr > p_lo) ? hp_addr : p_lo;
+            uint64_t s1 = (hp_addr + DKB_PG_16K < p_hi) ? (hp_addr + DKB_PG_16K) : p_hi;
+            for (uint64_t sp = s0; sp < s1; sp += DKB_PG_4K) {
+                uint32_t sub = (uint32_t)((sp >> 12) & (DKB_SUBPAGES_PER_BLOCK - 1u));
+                if (blk->state[sub] == DKB_ST_RW) {
+                    dkb_ww_dirty_set(blk->ww_dirty, sub);
+                }
+            }
+        }
+        if (dkb_ww_armed_get(blk->ww_armed, hp)) {
+            dkb_ww_armed_clear(blk->ww_armed, hp);
+            dkb_ww_mark_16k_rw_dirty(blk->ww_dirty, blk->state, hp);
+            uint32_t unit_idx = (uint32_t)((hp_addr >> 16) & (DKB_UNITS_PER_BLOCK - 1u));
+            if (blk->dmem_off[unit_idx] >= 0) {
+                if (run_hi == hp_addr) {
+                    run_hi = hp_addr + DKB_PG_16K;
+                } else {
+                    if (run_lo < run_hi) {
+                        (void)sceKernelMprotect((void *)(uintptr_t)run_lo, (size_t)(run_hi - run_lo), DKB_HW_PROT_RW);
+                    }
+                    run_lo = hp_addr;
+                    run_hi = hp_addr + DKB_PG_16K;
+                }
+            }
+        }
+    }
+    if (run_lo < run_hi) {
+        (void)sceKernelMprotect((void *)(uintptr_t)run_lo, (size_t)(run_hi - run_lo), DKB_HW_PROT_RW);
     }
 }
 
@@ -368,7 +476,11 @@ static int commit_range_locked(uint64_t addr, uint64_t n, int eager_back) {
         }
         uint32_t sub = (uint32_t)((p >> 12) & (DKB_SUBPAGES_PER_BLOCK - 1u));
         blk->state[sub] = DKB_ST_RW;
+        dkb_ww_dirty_set(blk->ww_dirty, sub);
     }
+    /* A committed page is reported as written once (the caller commits to write it), then armed;
+     * the arming of a 16 KiB page shared with still-reserved subpages is dropped. */
+    ww_disarm_range_locked(p_lo, p_hi, 0);
 
     sync_hw_prot_locked(u_cur, u_end);
     return 1;
@@ -424,6 +536,11 @@ int dkb_ps5_mem_back_range(uint64_t addr, uint64_t n, int require_rw) {
     }
     if (backed_any) {
         sync_hw_prot_locked(u_lo, u_hi);
+    }
+    /* require_rw callers (the kernel or the host) are about to write the range without a
+     * user-mode fault: disarm it first so the write neither faults nor goes unreported. */
+    if (require_rw && r->watch) {
+        ww_disarm_range_locked(p_lo, p_hi, 1);
     }
     vm_unlock();
     return 1;
@@ -528,40 +645,61 @@ static void ps5_fault_signal_handler(int sig, siginfo_t *si, void *uctx) {
         }
 
         if (tl_repeat_count < 4u) {
-            /* 1) Lazy demand-commit MUST run BEFORE g_fault_hook (thaw_fault):
+            /* 1) Write-watch disarm + lazy demand-commit MUST run BEFORE g_fault_hook (thaw_fault):
              *    thaw_fault checks plat_mem_state() == PLAT_PROT_RW and returns 1
              *    for watched ranges (stack/heap/alias), which would skip backing! */
-            if (__atomic_load_n(&g_demand_commit, __ATOMIC_ACQUIRE) &&
-                fault_addr < DKB_PS5_GUEST_VA_LIMIT &&
+            int handled = 0;
+            int ww_disarmed = 0;
+            if (fault_addr < DKB_PS5_GUEST_VA_LIMIT &&
                 __atomic_load_n(&g_vm_owner_tid, __ATOMIC_ACQUIRE) != plat_thread_id()) {
                 vm_lock();
-                int handled = 0;
                 DkbReservedRange *r = find_range_locked(fault_addr);
                 if (r != NULL) {
                     DkbPageBlock *blk = pt_get_block_locked(fault_addr, 0);
                     uint32_t sub = (uint32_t)((fault_addr >> 12) & (DKB_SUBPAGES_PER_BLOCK - 1u));
                     uint8_t st = blk ? blk->state[sub] : DKB_ST_RESERVED;
                     int is_write = ((mc_err & 2ULL) != 0ULL);
-                    int permitted = (st == DKB_ST_RW) || (!is_write && st == DKB_ST_READ);
-                    if (blk && permitted) {
-                        uint64_t u_addr = align_down_u64(fault_addr, DKB_UNIT_64K);
-                        uint32_t unit_idx = (uint32_t)((u_addr >> 16) & (DKB_UNITS_PER_BLOCK - 1u));
-                        if (blk->dmem_off[unit_idx] < 0) {
-                            if (ensure_unit_backed_locked(u_addr, blk)) {
+                    uint64_t u_addr = align_down_u64(fault_addr, DKB_UNIT_64K);
+                    uint32_t unit_idx = (uint32_t)((u_addr >> 16) & (DKB_UNITS_PER_BLOCK - 1u));
+                    uint32_t hp = (uint32_t)((fault_addr >> 14) & 127u);
+
+                    /* Write watch first: a write into an armed 16 KiB page whose software state
+                     * is RW disarms it, makes the page read-write again and marks its RW subpages
+                     * written. Runs with or without demand commit; not counted in tl_repeat_count. */
+                    if (r->watch && blk != NULL && is_write && st == DKB_ST_RW &&
+                        blk->dmem_off[unit_idx] >= 0 && dkb_ww_armed_get(blk->ww_armed, hp)) {
+                        dkb_ww_armed_clear(blk->ww_armed, hp);
+                        dkb_ww_mark_16k_rw_dirty(blk->ww_dirty, blk->state, hp);
+                        (void)sceKernelMprotect(
+                            (void *)(uintptr_t)align_down_u64(fault_addr, DKB_PG_16K),
+                            (size_t)DKB_PG_16K, DKB_HW_PROT_RW
+                        );
+                        __atomic_fetch_add(&g_ww_faults, 1ULL, __ATOMIC_RELAXED);
+                        handled = 1;
+                        ww_disarmed = 1;
+                    } else if (__atomic_load_n(&g_demand_commit, __ATOMIC_ACQUIRE)) {
+                        int permitted = (st == DKB_ST_RW) || (!is_write && st == DKB_ST_READ);
+                        if (blk && permitted) {
+                            if (blk->dmem_off[unit_idx] < 0) {
+                                if (ensure_unit_backed_locked(u_addr, blk)) {
+                                    sync_hw_prot_locked(u_addr, u_addr + DKB_UNIT_64K);
+                                    handled = 1;
+                                }
+                            } else if (tl_repeat_count == 0u) {
+                                /* Another thread may have just backed it while we waited. */
                                 sync_hw_prot_locked(u_addr, u_addr + DKB_UNIT_64K);
                                 handled = 1;
                             }
-                        } else if (tl_repeat_count == 0u) {
-                            /* Another thread may have just backed it while we waited. */
-                            sync_hw_prot_locked(u_addr, u_addr + DKB_UNIT_64K);
-                            handled = 1;
                         }
                     }
                 }
                 vm_unlock();
-                if (handled) {
-                    return;
-                }
+            }
+            if (ww_disarmed) {
+                tl_repeat_count = 0u;
+            }
+            if (handled) {
+                return;
             }
 
             /* 2) Write-watch / freeze thaw hook on already-backed pages. */
@@ -794,6 +932,7 @@ int plat_mem_decommit(uint64_t addr, uint64_t n) {
         if (blk) {
             uint32_t sub = (uint32_t)((p >> 12) & (DKB_SUBPAGES_PER_BLOCK - 1u));
             blk->state[sub] = DKB_ST_RESERVED;
+            dkb_ww_dirty_clear(blk->ww_dirty, sub);
         }
     }
 
@@ -807,9 +946,15 @@ int plat_mem_decommit(uint64_t addr, uint64_t n) {
         uint32_t unit_idx = (uint32_t)((u >> 16) & (DKB_UNITS_PER_BLOCK - 1u));
         int64_t phys = blk->dmem_off[unit_idx];
         if (phys < 0) {
+            for (uint32_t k = 0; k < 4u; ++k) {
+                dkb_ww_armed_clear(blk->ww_armed, (unit_idx << 2) + k);
+            }
             continue;
         }
         if (unit_64k_all_reserved_locked(blk, unit_idx)) {
+            for (uint32_t k = 0; k < 4u; ++k) {
+                dkb_ww_armed_clear(blk->ww_armed, (unit_idx << 2) + k);
+            }
             void *va = (void *)(uintptr_t)u;
             (void)sceKernelMunmap(va, (size_t)DKB_UNIT_64K);
             (void)sceKernelReleaseDirectMemory(phys, (size_t)DKB_UNIT_64K);
@@ -825,6 +970,7 @@ int plat_mem_decommit(uint64_t addr, uint64_t n) {
             uint64_t z0 = (u > p_lo) ? u : p_lo;
             uint64_t z1 = (u + DKB_UNIT_64K < p_hi) ? (u + DKB_UNIT_64K) : p_hi;
             if (z0 < z1) {
+                ww_disarm_range_locked(z0, z1, 0);
                 uint64_t hw0 = align_down_u64(z0, DKB_PG_16K);
                 uint64_t hw1 = align_up_u64(z1, DKB_PG_16K);
                 (void)sceKernelMprotect((void *)(uintptr_t)hw0, (size_t)(hw1 - hw0), DKB_HW_PROT_RW);
@@ -894,6 +1040,18 @@ int plat_mem_protect(uint64_t addr, uint64_t n, int prot) {
             }
         }
         blk->state[sub] = st;
+        if (st == DKB_ST_RW) {
+            dkb_ww_dirty_set(blk->ww_dirty, sub);
+        } else {
+            dkb_ww_dirty_clear(blk->ww_dirty, sub);
+            if (!dkb_ww_16k_has_rw(blk->state, sub >> 2)) {
+                dkb_ww_armed_clear(blk->ww_armed, sub >> 2);
+            }
+        }
+    }
+    if (st == DKB_ST_RW) {
+        /* Protecting RW disarms the range: the sync below would keep an armed page read-only. */
+        ww_disarm_range_locked(p_lo, p_hi, 0);
     }
 
     if (backed_new_unit) {
@@ -977,20 +1135,125 @@ int plat_mem_state(uint64_t addr, uint64_t limit, uint64_t *end) {
     return decode_state(s0);
 }
 
-/* Untracked write-watch mode (safe for 16 KiB PS5 hardware page granularity). */
+/* Per-block 16 KiB hardware write-watch over the watched reservations, gated by
+ * DKB_PS5_WRITE_WATCH (default 0): disabled, answers UINT64_MAX and the Vulkan backend falls
+ * back to untracked hashing. how (v0.6.0 platform.h): PLAT_WW_RESET reports the written pages
+ * and starts them over as unwritten, arming their 16 KiB pages read-only; PLAT_WW_FAST is
+ * ignored cleanly, so how == PLAT_WW_FAST alone is a peek (memory.c mem_written_peek) that
+ * reports dirty pages without clearing a bit and without arming. Pages come back in address
+ * order, and a full answer (got == max) resets only the pages it holds, so the caller
+ * (vk_memory.c ww_stamp) resumes after the last page reported. */
 uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int how) {
-    (void)addr;
-    (void)pages;
-    (void)how;
+    int reset = (how & PLAT_WW_RESET) != 0;
     if (!max || !n) {
         return 0;
     }
-    return UINT64_MAX;
+    if (!ww_is_enabled()) {
+        return UINT64_MAX;
+    }
+    if (addr >= DKB_PS5_GUEST_VA_LIMIT || addr + n < addr) {
+        return UINT64_MAX;
+    }
+
+    vm_lock();
+    DkbReservedRange *r = find_range_locked(addr);
+    if (!r || !r->watch || addr + n > r->base + r->size) {
+        vm_unlock();
+        return UINT64_MAX;
+    }
+
+    uint64_t p_lo = align_down_u64(addr, DKB_PG_4K);
+    uint64_t p_hi = align_up_u64(addr + n, DKB_PG_4K);
+    uint64_t got = 0;
+    uint64_t arm_run_lo = 0;
+    uint64_t arm_run_hi = 0;
+
+    for (uint64_t cur = p_lo; cur < p_hi && got < max;) {
+        DkbPageBlock *blk = pt_get_block_locked(cur, 0);
+        if (!blk) {
+            uint64_t next_blk = align_down_u64(cur, DKB_BLOCK_2M) + DKB_BLOCK_2M;
+            cur = (next_blk < p_hi) ? next_blk : p_hi;
+            continue;
+        }
+        uint32_t unit_idx = (uint32_t)((cur >> 16) & (DKB_UNITS_PER_BLOCK - 1u));
+        if (blk->dmem_off[unit_idx] < 0) {
+            uint64_t next_unit = align_down_u64(cur, DKB_UNIT_64K) + DKB_UNIT_64K;
+            cur = (next_unit < p_hi) ? next_unit : p_hi;
+            continue;
+        }
+
+        uint32_t sub0 = (uint32_t)((cur >> 12) & (DKB_SUBPAGES_PER_BLOCK - 1u));
+        uint32_t hp = (uint32_t)((cur >> 14) & 127u);
+        if ((sub0 & 63u) == 0u && cur + (64ULL * DKB_PG_4K) <= p_hi &&
+            blk->ww_dirty[sub0 >> 6] == 0ULL &&
+            (!reset || (((blk->ww_armed[hp >> 6] >> (hp & 63u)) & 0xFFFFULL) == 0xFFFFULL))) {
+            /* 64 clean subpages, all armed on a reset: nothing to report or arm in this span. */
+            cur += 64ULL * DKB_PG_4K;
+            continue;
+        }
+
+        uint64_t hp_base = align_down_u64(cur, DKB_PG_16K);
+        uint64_t hp_end = hp_base + DKB_PG_16K;
+        uint64_t sub_hi = (hp_end < p_hi) ? hp_end : p_hi;
+
+        if (dkb_ww_dirty_4k_mask_for_16k(blk->ww_dirty, hp) != 0u) {
+            for (uint64_t sp = cur; sp < sub_hi && got < max; sp += DKB_PG_4K) {
+                uint32_t sub = (uint32_t)((sp >> 12) & (DKB_SUBPAGES_PER_BLOCK - 1u));
+                if (blk->state[sub] == DKB_ST_RW && dkb_ww_dirty_get(blk->ww_dirty, sub)) {
+                    pages[got++] = sp;
+                    if (reset) {
+                        dkb_ww_dirty_clear(blk->ww_dirty, sub);
+                    }
+                }
+            }
+        }
+
+        /* Arm only once the whole 16 KiB page is clean: a truncated answer (got == max) never
+         * arms a page that still holds unreported subpages, so the caller's resumed query
+         * finishes the page and a page shared by two 4 KiB ranges is never armed over a dirty
+         * neighbour. */
+        if (reset && !dkb_ww_armed_get(blk->ww_armed, hp) &&
+            dkb_ww_dirty_4k_mask_for_16k(blk->ww_dirty, hp) == 0u &&
+            dkb_ww_16k_has_rw(blk->state, hp)) {
+            dkb_ww_armed_set(blk->ww_armed, hp);
+            if (arm_run_hi == hp_base) {
+                arm_run_hi = hp_end;
+            } else {
+                if (arm_run_lo < arm_run_hi) {
+                    (void)sceKernelMprotect(
+                        (void *)(uintptr_t)arm_run_lo,
+                        (size_t)(arm_run_hi - arm_run_lo),
+                        DKB_HW_PROT_RO
+                    );
+                }
+                arm_run_lo = hp_base;
+                arm_run_hi = hp_end;
+            }
+        }
+        cur = sub_hi;
+    }
+
+    if (arm_run_lo < arm_run_hi) {
+        (void)sceKernelMprotect(
+            (void *)(uintptr_t)arm_run_lo,
+            (size_t)(arm_run_hi - arm_run_lo),
+            DKB_HW_PROT_RO
+        );
+    }
+    vm_unlock();
+    return got;
 }
 
 void plat_mem_prewrite(uint64_t addr, uint64_t n) {
-    (void)addr;
-    (void)n;
+    if (!n || addr >= DKB_PS5_GUEST_VA_LIMIT || addr + n < addr || !ww_is_enabled()) {
+        return;
+    }
+    vm_lock();
+    DkbReservedRange *r = find_range_locked(addr);
+    if (r && r->watch && addr + n <= r->base + r->size) {
+        ww_disarm_range_locked(align_down_u64(addr, DKB_PG_4K), align_up_u64(addr + n, DKB_PG_4K), 1);
+    }
+    vm_unlock();
 }
 
 /* DKB_WB_LAZY=0 on PS5: sealing is unsupported so access hook and seal both return 0. */

@@ -70,6 +70,8 @@ int dkb_mem_query_heap(DkbPs5HeapInfo *out);
 
 void dkb_ps5_init_platform(void);
 void dkb_ps5_lock_configure(void);
+void dkb_ps5_write_watch_configure(void);
+uint64_t dkb_ps5_ww_fault_count(void);
 void dkb_ps5_set_async_preempt(int enabled);
 int dkb_ps5_get_async_preempt(void);
 void dkb_ps5_set_demand_commit(int enabled);
