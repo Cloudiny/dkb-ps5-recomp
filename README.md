@@ -58,6 +58,18 @@ git clone https://github.com/Cloudiny/dkb-ps5-recomp.git && cd dkb-ps5-recomp
 
 ---
 
+### Object Cache (optional, `--obj-cache-dir`)
+
+By default every build compiles all lifted chunks and runtime units from scratch. Passing
+`--obj-cache-dir <dir>` (or setting `DKB_OBJ_CACHE_DIR`) links the chunk `obj/` directory into a
+persistent per-target cache and switches both the chunk rule and the runtime to content-keyed
+signatures: a build only recompiles units whose command, include-directory contents, compiler or
+source bytes changed. A freshly extracted builder tree, a re-lift of the same dump, or a new
+release that only changes the runtime/builder then reuse the unchanged objects
+(measured on v0.4.1 with game 3.2.0, Linux x64, 8 cores: full build 19.5 min → 5 min 40 s with a
+warm cache, 6 min 3 s on a fresh tree sharing the cache). Without the option the builder behaves
+exactly as before.
+
 ## Install & Configure the PS5 Homebrew SDK (`ps5-kit`)
 
 To compile native PS5 `eboot.bin` binaries (`x86_64-sie-ps5`), download the pre-assembled open-source **`ps5-kit-v1`** archive directly from this repository's own [`ps5-kit-v1` release](https://github.com/Cloudiny/dkb-ps5-recomp/releases/tag/ps5-kit-v1). **No proprietary Sony SDK is required or supported.**
