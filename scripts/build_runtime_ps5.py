@@ -16,6 +16,12 @@ import sys
 import time
 from pathlib import Path
 
+try:
+    import cc_gen_cached  # scripts/ sibling: importable when run as a script
+except ImportError:  # imported as scripts.build_runtime_ps5 (e.g. from tests)
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import cc_gen_cached
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _ENV_UPSTREAM = os.environ.get("DKB_UPSTREAM_SRC", "").strip()
 _ENV_SDK = os.environ.get("DKB_PS5_SDK_SRC", "").strip()
@@ -373,6 +379,8 @@ def collect_sources(
 
 
 def parse_depfile(dep_path: Path) -> list[Path]:
+    """Entries of a clang ``-MD`` depfile. Kept for diagnostics; rebuild
+    decisions are content-keyed (see needs_rebuild)."""
     if not dep_path.is_file():
         return []
     raw = dep_path.read_text(encoding="utf-8", errors="replace").replace("\\\n", " ")
@@ -385,11 +393,23 @@ def parse_depfile(dep_path: Path) -> list[Path]:
     return deps
 
 
-def needs_rebuild(src: Path, obj: Path, dep: Path, cmd_sig: str, sig_path: Path) -> bool:
+def needs_rebuild(src: Path, obj: Path, dep: Path, cmd_sig: str, sig_path: Path, content_keyed: bool = False) -> bool:
+    """True when the object must be recompiled.
+
+    Default (mtime mode): command changed, source or any depfile entry is
+    newer than the object — the upstream behavior.
+
+    ``content_keyed`` mode: only the signature decides. It covers the command
+    with build paths normalized, include-directory contents, the compiler and
+    the source bytes, so a freshly extracted builder tree re-dating every file
+    cannot force a rebuild of identical inputs. Header edits are caught by the
+    signature, not by the depfile."""
     if not obj.is_file() or not sig_path.is_file():
         return True
     if sig_path.read_text(encoding="utf-8") != cmd_sig:
         return True
+    if content_keyed:
+        return False
     obj_mtime = obj.stat().st_mtime
     if src.stat().st_mtime > obj_mtime:
         return True
@@ -409,6 +429,7 @@ def build_runtime(
     gen_dir: Path | None = None,
     romfs_config: Path | None = None,
     build_root: Path | None = None,
+    content_sig: bool = False,
 ) -> Path:
     if mode not in ("headless", "vulkan"):
         raise ValueError(f"Unsupported runtime build mode: {mode!r}")
@@ -524,7 +545,14 @@ def build_runtime(
         if src.suffix == ".cpp":
             flags.extend(cpp_extra_flags)
         cmd = [str(clang), *flags, "-MD", "-MF", str(dep), "-c", str(src), "-o", str(obj)]
-        cmd_sig = "\n".join(cmd)
+        # Content-keyed signature (only with the object cache): identical
+        # inputs keep the object across builder trees, even with fresh
+        # timestamps. See scripts/cc_gen_cached.py.
+        cmd_sig = (
+            cc_gen_cached.object_key(cmd, resolved_build_root)
+            if content_sig
+            else "\n".join(cmd)
+        )
         tasks.append((src, label, obj, dep, sig, cmd, cmd_sig))
 
     expected_artifacts = {p for _, _, obj, dep, sig, _, _ in tasks for p in (obj, dep, sig)}
@@ -537,7 +565,7 @@ def build_runtime(
 
     def compile_one(item: tuple[Path, str, Path, Path, Path, list[str], str]) -> tuple[str, bool, str | None]:
         src, label, obj, dep, sig, cmd, cmd_sig = item
-        if not force and not needs_rebuild(src, obj, dep, cmd_sig, sig):
+        if not force and not needs_rebuild(src, obj, dep, cmd_sig, sig, content_keyed=content_sig):
             return label, False, None
         res = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if res.returncode != 0:

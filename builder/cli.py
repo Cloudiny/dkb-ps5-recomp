@@ -476,6 +476,7 @@ def run_build_pipeline(
     artwork_options: ArtworkOptions | None = None,
     keys_path: Path | None = None,
     mods_dir: Path | None = None,
+    obj_cache_dir: Path | None = None,
     log_cb=None,
 ) -> Path:
     """Invoke build_dkb_ps5.py --mode vulkan, offline PS5 shader prep, gen_ps5_dkb_ini.py, artwork, and prompts.
@@ -542,6 +543,8 @@ def run_build_pipeline(
         build_cmd.extend(["--jobs", str(jobs)])
     if mods_dir is not None:
         build_cmd.extend(["--mods-dir", str(mods_dir)])
+    if obj_cache_dir is not None:
+        build_cmd.extend(["--obj-cache-dir", str(obj_cache_dir)])
     _run_logged(build_cmd, cwd=sub_cwd, env=env, log_cb=log_cb)
 
     xlate_id_hex: str | None = None
@@ -736,6 +739,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional mods directory containing exefs/ (.ips, .ips32, .pchtxt) code patches.",
     )
+    parser.add_argument(
+        "--obj-cache-dir",
+        type=Path,
+        default=None,
+        help=(
+            "Persistent chunk-object cache shared across builds (or set DKB_OBJ_CACHE_DIR): "
+            "a new build recompiles only chunks whose inputs changed."
+        ),
+    )
     parser.add_argument("--cover-image", type=Path, default=None, help="Optional user-supplied cover image (PNG/JPG/WEBP).")
     parser.add_argument("--logo-image", type=Path, default=None, help="Optional user-supplied transparent logo image (PNG/WEBP).")
     parser.add_argument("--artwork-fit", choices=("cover", "contain"), default="cover", help="Cover fit mode (cover|contain).")
@@ -834,6 +846,7 @@ def main(argv: list[str] | None = None) -> int:
             artwork_options=artwork_opts,
             keys_path=args.keys,
             mods_dir=args.mods_dir,
+            obj_cache_dir=args.obj_cache_dir,
             log_cb=print,
         )
         print(f"{t['build_done']} {eboot}")
