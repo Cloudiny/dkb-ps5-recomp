@@ -68,7 +68,10 @@ int main(int argc, char **argv) {
     for (int i = 0; i < READERS; ++i) pthread_join(rs[i], NULL);
 
     uint64_t expected = (uint64_t)WRITERS * (uint64_t)ITERS;
-    if (g_counter != expected || (g_word & (DKB_LK_W | DKB_LK_R)) != 0u) {
+    /* The lock word must end fully quiescent: writer-held (W) and reader-count (R) clear, and
+     * the wake-one protocol's cross-thread terminal state — the sleeper bit (S) — clear too:
+     * a leaked S would leave a future lock() waiting on a waiter that no longer exists. */
+    if (g_counter != expected || (g_word & (DKB_LK_W | DKB_LK_R | DKB_LK_S)) != 0u) {
         fprintf(stderr, "mismatch: counter=%llu expected=%llu word=0x%08x\n",
                 (unsigned long long)g_counter, (unsigned long long)expected, g_word);
         return 1;

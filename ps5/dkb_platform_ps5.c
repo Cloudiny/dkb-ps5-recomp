@@ -54,6 +54,10 @@ extern const char *cfg_get(const char *name) __attribute__((weak));
  * sampler can pthread_kill it; weak so builds without the profiler still link. */
 extern void dkb_prof_register_thread(pthread_t pt, uint32_t tid) __attribute__((weak));
 extern void dkb_prof_unregister_thread(uint32_t tid) __attribute__((weak));
+/* dkb_mem_ps5.c write-watch / commit-batch switch resolver: resolved here at platform init so
+ * the SIGSEGV handler's ww_is_enabled() never configures lazily in signal context; weak for the
+ * same headless-link reason as the profiler hooks above. wsys_open() re-reads it after cfg_init. */
+extern void dkb_ps5_write_watch_configure(void) __attribute__((weak));
 
 #define DKB_SCE_SYS_PARAM_ID_LANG 1
 #define DKB_PLAT_TIME_MAX 32535215999LL
@@ -696,6 +700,16 @@ void dkb_ps5_init_platform(void) {
     if (__atomic_compare_exchange_n(&g_plat_init_state, &exp, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
         ps5_configure_stdio_once(dkb_ps5_data_root());
         ps5_open_log_file_once();
+        /* Resolve the write-watch / commit-batch switches now, at platform init: fault handlers
+         * install at the first plat_mem_reserve (dkb_mem_ps5.c) and guest memory is fault-backed,
+         * so ww_is_enabled() runs inside the SIGSEGV handler; with the switch still at -1 it would
+         * lazily call dkb_ps5_write_watch_configure() there (cfg_get/getenv/klog are not
+         * async-signal-safe). Every thread — the guest included — is created only after this
+         * init completes, so no guest-memory fault can precede this call. wsys_open()
+         * (dkb_display_ps5.c) keeps its call as the post-cfg_init re-read. */
+        if (dkb_ps5_write_watch_configure != NULL) {
+            dkb_ps5_write_watch_configure();
+        }
         (void)sceSystemServiceHideSplashScreen();
         ps5_init_tsc_once();
         ps5_probe_topology_once();
