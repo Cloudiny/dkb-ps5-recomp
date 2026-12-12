@@ -49,6 +49,7 @@ extern int32_t sceUserServiceInitialize(const void *params);
 extern int32_t sceUserServiceGetInitialUser(int32_t *user_id);
 extern int32_t sceUserServiceGetUserName(int32_t user_id, char *user_name, size_t size);
 extern void *vk_icdGetInstanceProcAddr(void *instance, const char *name) __attribute__((weak));
+extern const char *cfg_get(const char *name) __attribute__((weak));
 
 #define DKB_SCE_SYS_PARAM_ID_LANG 1
 #define DKB_PLAT_TIME_MAX 32535215999LL
@@ -1336,7 +1337,27 @@ void plat_sleep_ms(uint32_t ms) {
 _Static_assert(sizeof(PlatMutex) >= sizeof(uint32_t), "PlatMutex must hold a 32-bit lock word");
 _Static_assert(sizeof(PlatCond) >= 2u * sizeof(uint32_t), "PlatCond must hold seq + waiter count");
 
-typedef volatile uint32_t __attribute__((__may_alias__)) dkb_u32_v;
+#define DKB_LK_WAIT(addr, val) \
+    ((void)_umtx_op((void *)(uintptr_t)(addr), UMTX_OP_WAIT_UINT_PRIVATE, (val), NULL, NULL))
+#define DKB_LK_WAKE(addr, n) \
+    ((void)_umtx_op((void *)(uintptr_t)(addr), UMTX_OP_WAKE_PRIVATE, (n), NULL, NULL))
+#define DKB_LK_PAUSE() plat_pause()
+#include "dkb_lock_ps5.h"
+
+static volatile int g_lock_wake_one = 0;
+
+void dkb_ps5_lock_configure(void) {
+    const char *v = (cfg_get != NULL) ? cfg_get("DKB_PS5_LOCK_WAKE_ONE") : NULL;
+    if (v == NULL || *v == '\0') {
+        v = getenv("DKB_PS5_LOCK_WAKE_ONE");
+    }
+    int enable = (v != NULL && (strcmp(v, "1") == 0 || ps5_strieq(v, "true") ||
+                                ps5_strieq(v, "yes") || ps5_strieq(v, "on"))) ? 1 : 0;
+    __atomic_store_n(&g_lock_wake_one, enable, __ATOMIC_RELEASE);
+    if (enable) {
+        dkb_ps5_klog("[dkb-ps5] lock wake_one=1\n");
+    }
+}
 
 static inline dkb_u32_v *mtx_word(PlatMutex *m) {
     return (dkb_u32_v *)&m->p;
@@ -1350,101 +1371,33 @@ static inline dkb_u32_v *cv_waiters(PlatCond *c) {
     return ((dkb_u32_v *)&c->p) + 1;
 }
 
-#define DKB_LK_W 0x80000000u
-#define DKB_LK_S 0x40000000u
-#define DKB_LK_R 0x3fffffffu
-#define DKB_LK_SPINS 64
-
-static void lk_sleep(dkb_u32_v *w, uint32_t seen) {
-    if ((seen & DKB_LK_S) == 0u &&
-        !__atomic_compare_exchange_n(w, &seen, seen | DKB_LK_S, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-        return;
-    }
-    (void)_umtx_op((void *)(uintptr_t)w, UMTX_OP_WAIT_UINT_PRIVATE, seen | DKB_LK_S, NULL, NULL);
-}
-
-static void lk_wake(dkb_u32_v *w) {
-    __atomic_fetch_and(w, ~DKB_LK_S, __ATOMIC_RELAXED);
-    (void)_umtx_op((void *)(uintptr_t)w, UMTX_OP_WAKE_PRIVATE, INT_MAX, NULL, NULL);
-}
-
 void plat_mutex_init(PlatMutex *m) {
     m->p = NULL;
     __atomic_store_n(mtx_word(m), 0u, __ATOMIC_RELAXED);
 }
 
 int plat_mutex_trylock(PlatMutex *m) {
-    dkb_u32_v *w = mtx_word(m);
-    uint32_t s = __atomic_load_n(w, __ATOMIC_RELAXED);
-    while ((s & (DKB_LK_W | DKB_LK_R)) == 0u) {
-        if (__atomic_compare_exchange_n(w, &s, s | DKB_LK_W, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-            return 1;
-        }
-    }
-    return 0;
+    return dkb_lk_trylock(mtx_word(m));
 }
 
 void plat_mutex_lock(PlatMutex *m) {
-    dkb_u32_v *w = mtx_word(m);
-    for (int spin = 0;; ++spin) {
-        uint32_t s = __atomic_load_n(w, __ATOMIC_RELAXED);
-        if ((s & (DKB_LK_W | DKB_LK_R)) == 0u) {
-            if (__atomic_compare_exchange_n(w, &s, s | DKB_LK_W, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-                return;
-            }
-            continue;
-        }
-        if (spin < DKB_LK_SPINS) {
-            plat_pause();
-        } else {
-            lk_sleep(w, s);
-        }
-    }
+    dkb_lk_lock(mtx_word(m), __atomic_load_n(&g_lock_wake_one, __ATOMIC_RELAXED));
 }
 
 void plat_mutex_unlock(PlatMutex *m) {
-    dkb_u32_v *w = mtx_word(m);
-    uint32_t s = __atomic_fetch_and(w, ~DKB_LK_W, __ATOMIC_RELEASE);
-    if ((s & DKB_LK_S) != 0u) {
-        lk_wake(w);
-    }
+    dkb_lk_unlock(mtx_word(m), __atomic_load_n(&g_lock_wake_one, __ATOMIC_RELAXED));
 }
 
 int plat_mutex_trylock_shared(PlatMutex *m) {
-    dkb_u32_v *w = mtx_word(m);
-    uint32_t s = __atomic_load_n(w, __ATOMIC_RELAXED);
-    while ((s & (DKB_LK_W | DKB_LK_S)) == 0u) {
-        if (__atomic_compare_exchange_n(w, &s, s + 1u, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-            return 1;
-        }
-    }
-    return 0;
+    return dkb_lk_trylock_shared(mtx_word(m));
 }
 
 void plat_mutex_lock_shared(PlatMutex *m) {
-    dkb_u32_v *w = mtx_word(m);
-    for (int spin = 0;; ++spin) {
-        uint32_t s = __atomic_load_n(w, __ATOMIC_RELAXED);
-        if ((s & (DKB_LK_W | DKB_LK_S)) == 0u) {
-            if (__atomic_compare_exchange_n(w, &s, s + 1u, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-                return;
-            }
-            continue;
-        }
-        if (spin < DKB_LK_SPINS) {
-            plat_pause();
-        } else {
-            lk_sleep(w, s);
-        }
-    }
+    dkb_lk_lock_shared(mtx_word(m), __atomic_load_n(&g_lock_wake_one, __ATOMIC_RELAXED));
 }
 
 void plat_mutex_unlock_shared(PlatMutex *m) {
-    dkb_u32_v *w = mtx_word(m);
-    uint32_t s = __atomic_sub_fetch(w, 1u, __ATOMIC_RELEASE);
-    if ((s & DKB_LK_R) == 0u && (s & DKB_LK_S) != 0u) {
-        lk_wake(w);
-    }
+    dkb_lk_unlock_shared(mtx_word(m), __atomic_load_n(&g_lock_wake_one, __ATOMIC_RELAXED));
 }
 
 void plat_cond_init(PlatCond *c) {
