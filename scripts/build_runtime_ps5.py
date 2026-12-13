@@ -298,6 +298,23 @@ def stage_ps5_branded_source(src: Path, rel: str, stage_dir: Path) -> Path:
         write_if_changed(out, text)
         return out
 
+    if rel == "vk_pipeline.c":
+        text = src.read_text(encoding="utf-8")
+        old_workers = "int n = cpus / 4 < 2 ? 2 : cpus / 4 > MAX_WORKERS ? MAX_WORKERS : (int)(cpus / 4);"
+        if text.count(old_workers) != 1:
+            raise RuntimeError(
+                f"Expected workers_start thread-count line once in {src}, found {text.count(old_workers)}"
+            )
+        # PS5 has a 720 MiB FMEM ceiling: cap background graphics pipeline compilation to 1 worker
+        # so pipe_sync=0 safely enables pipeline-keys.bin recording, boot prebuild, and non-blocking
+        # graphics pipeline builds without 4 concurrent RADV LLVM/ACO compiles exhausting FMEM (Issue #20).
+        new_workers = "(void)cpus;\n    int n = 1;"
+        text = text.replace(old_workers, new_workers, 1)
+        out = stage_dir / rel
+        out.parent.mkdir(parents=True, exist_ok=True)
+        write_if_changed(out, text)
+        return out
+
     return src
 
 
@@ -535,6 +552,7 @@ def build_runtime(
     ]
 
     sources, skipped = collect_sources(mode, build_root=resolved_build_root)
+    digest_cache: dict[str, str] = {}
     tasks: list[tuple[Path, str, Path, Path, Path, list[str], str]] = []
     for src, label in sources:
         rel_no_ext = label.replace("/", "__")
@@ -549,7 +567,7 @@ def build_runtime(
         # inputs keep the object across builder trees, even with fresh
         # timestamps. See scripts/cc_gen_cached.py.
         cmd_sig = (
-            cc_gen_cached.object_key(cmd, resolved_build_root)
+            cc_gen_cached.object_key(cmd, resolved_build_root, digest_cache)
             if content_sig
             else "\n".join(cmd)
         )

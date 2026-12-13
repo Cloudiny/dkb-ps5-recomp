@@ -568,10 +568,10 @@ def test_turnkey_packed_romfs_dds_4file_and_game_deploy(tmp_path: Path) -> None:
     cfg_h = (build_dir / "romfs_config.h").read_text(encoding="utf-8")
     assert f'#define ROMFS_IMAGE_SHA256 "{staged_meta["romfs_sha256"]}"' in cfg_h
 
-    # 2. Verify dkb.ini emits pipe_sync=1, vram_headroom=0, xlate_id, and comments out romfs_dir in packed mode.
+    # 2. Verify dkb.ini emits pipe_sync=0 (1-worker PS5 async), vram_headroom=0, xlate_id, and comments out romfs_dir in packed mode.
     caps = __import__("json").loads((PROJECT_ROOT / "docs" / "ps5_vk_caps.json").read_text(encoding="utf-8"))
     ini_text = gen_ps5_dkb_ini.generate_dkb_ini(caps=caps, packed_romfs=True, xlate_id="c" * 64)
-    assert "pipe_sync = 1" in ini_text
+    assert "pipe_sync = 0" in ini_text
     assert "vram_headroom = 0" in ini_text
     assert f"xlate_id = {'c' * 64}" in ini_text
     assert "# romfs_dir = /data/dkb-ps5/game/romfs" in ini_text

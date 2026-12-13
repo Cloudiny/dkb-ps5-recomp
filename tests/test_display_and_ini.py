@@ -256,7 +256,7 @@ def test_gen_ps5_dkb_ini_variants_are_valid_for_cfg_c(
 
     # Mandatory PS5 Fat/Slim RADV NAVI21 safety defaults
     assert kv["GPL"] == "0"
-    assert kv["PIPE_SYNC"] == "1"
+    assert kv["PIPE_SYNC"] == "0"
     assert kv["FEEDBACK"] == "restart"
     assert kv["REPLAY_THREADS"] == "0"
     assert kv["ASTC_BC"] == "1"
@@ -362,7 +362,7 @@ def test_ps5_default_ini_is_1440p_no_splash_and_menu_has_no_pc_controls() -> Non
     assert "%ux%u  \\xC2\\xB7  PS5 %s  \\xC2\\xB7  Game %s" in menu_cpp
     assert "reset_ps5_recommended_defaults" in menu_cpp
     assert "static_assert(sizeof(roboto_ttf) > 100000" in menu_cpp
-    assert '"DKB_PIPE_SYNC", "1"' in menu_cpp
+    assert '"DKB_PIPE_SYNC", "0"' in menu_cpp
     assert '"DKB_SPLASH", "0"' in menu_cpp
     assert "3840x2160 (4K Experimental)" in menu_cpp
     assert "ps5_hud_pos.txt" in menu_cpp

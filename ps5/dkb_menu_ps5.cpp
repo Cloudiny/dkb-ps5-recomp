@@ -782,7 +782,7 @@ static void reset_ps5_recommended_defaults(void) {
     cfg_set("DKB_REPLAY_THREADS", "0");
     cfg_set("DKB_MUTEX_SPIN", "0");
     cfg_set("DKB_GPL", "0");
-    cfg_set("DKB_PIPE_SYNC", "1");
+    cfg_set("DKB_PIPE_SYNC", "0");
     cfg_set("DKB_MEMORY", "import");
     cfg_set("DKB_ASSUME_FOCUS", "1");
     opt_save_soon();
@@ -1206,7 +1206,7 @@ static void perf_full_draw(const MenuTarget *t, float scale) {
     bool fg_active = strcmp(cfg_value("DKB_FRAME_GEN"), "off") != 0;
     char b[80];
     if (fg_active && g_perf_shown_fps > s.fps * 1.25 && s.fps > 1.0f) {
-        snprintf(b, sizeof b, "%.0f -> %.0f FPS  (%.1f ms)", s.fps, g_perf_shown_fps, s.frame_ms_avg);
+        snprintf(b, sizeof b, "%.0f -> %.0f FPS  (%.1f ms real)", s.fps, g_perf_shown_fps, s.frame_ms_avg);
     } else {
         snprintf(b, sizeof b, "%.0f FPS  (%.1f ms)", s.fps, s.frame_ms_avg);
     }
@@ -1219,14 +1219,14 @@ static void perf_full_draw(const MenuTarget *t, float scale) {
     float top = s.frame_ms_max > 50 ? s.frame_ms_max : 50;
     ImGui::PushStyleColor(ImGuiCol_PlotLines, cyan_c);
     ImGui::PushStyleColor(ImGuiCol_FrameBg, rgb(22, 20, 30, 0.90f));
-    ImGui::PlotLines("##ft", s.frame_ms, PERF_HISTORY, 0, nullptr, 0, top, ImVec2(240 * scale, 46 * scale));
+    ImGui::PlotLines("##ft", s.frame_ms, PERF_HISTORY, 0, nullptr, 0, top, ImVec2(280 * scale, 46 * scale));
     ImGui::PopStyleColor(2);
 
     unsigned out[2], scene[2];
     int have = res_sizes(out, scene);
     if (ImGui::BeginTable("##perfps5", 2, ImGuiTableFlags_SizingFixedFit)) {
         ImGui::TableSetupColumn("##l", ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn("##v", ImGuiTableColumnFlags_WidthFixed, 170 * scale);
+        ImGui::TableSetupColumn("##v", ImGuiTableColumnFlags_WidthFixed, 215 * scale);
         auto row = [&](const char *lbl, const char *val, const ImVec4 &col) {
             ImGui::TableNextColumn();
             ImGui::TextColored(col, "%s", lbl);
