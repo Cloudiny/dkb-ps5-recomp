@@ -373,7 +373,11 @@ def generate_ps5_home_dds(
             offset_y=options.cover_offset_y,
         )
         bg_logo = bg_clean.copy()
-        if options.logo_image is not None and options.logo_image.is_file():
+        if (
+            options.overlay_logo_on_pic0
+            and options.logo_image is not None
+            and options.logo_image.is_file()
+        ):
             logo_im = Image.open(options.logo_image).convert("RGBA")
             _overlay_logo(
                 bg_logo,
@@ -393,6 +397,6 @@ def generate_ps5_home_dds(
         bg_logo = Image.open(src_logo).convert("RGBA").resize((w, h), Image.Resampling.LANCZOS)
 
     written: dict[str, Path] = {}
-    written["pic0.dds"] = encode_rgba_to_bc7_dds(bg_clean.tobytes(), w, h, sce_sys_dir / "pic0.dds")
-    written["pic1.dds"] = encode_rgba_to_bc7_dds(bg_logo.tobytes(), w, h, sce_sys_dir / "pic1.dds")
+    written["pic0.dds"] = encode_rgba_to_bc7_dds(bg_logo.tobytes(), w, h, sce_sys_dir / "pic0.dds")
+    written["pic1.dds"] = encode_rgba_to_bc7_dds(bg_clean.tobytes(), w, h, sce_sys_dir / "pic1.dds")
     return written

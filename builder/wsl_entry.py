@@ -85,6 +85,8 @@ def _run_artwork(options: dict[str, Any]) -> str:
     opts = ArtworkOptions(
         cover_image=cover,
         logo_image=logo,
+        overlay_logo_on_icon=bool(options.get("overlay_logo_on_icon", False)),
+        overlay_logo_on_pic0=bool(options.get("overlay_logo_on_pic0", False)),
         fit_mode=str(options.get("fit_mode", "cover")),
         cover_zoom=float(options.get("cover_zoom", 1.0)),
         cover_offset_x=float(options.get("cover_offset_x", 0.0)),
@@ -118,6 +120,8 @@ def _artwork_options_from_dict(options: dict[str, Any]) -> ArtworkOptions | None
     return ArtworkOptions(
         cover_image=options.get("cover_image"),
         logo_image=options.get("logo_image"),
+        overlay_logo_on_icon=bool(options.get("overlay_logo_on_icon", False)),
+        overlay_logo_on_pic0=bool(options.get("overlay_logo_on_pic0", False)),
         fit_mode=str(options.get("fit_mode", "cover")),
         cover_zoom=float(options.get("cover_zoom", 1.0)),
         cover_offset_x=float(options.get("cover_offset_x", 0.0)),

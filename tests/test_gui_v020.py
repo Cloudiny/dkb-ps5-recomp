@@ -385,7 +385,7 @@ def test_gui_v020_rejects_encrypted_input_and_missing_cover_logo(
         assert win.stack.currentIndex() == 0
         assert warnings and "Encrypted .xci / .nsp" in warnings[-1]
 
-    # 2. Valid decrypted folder but missing Cover/Logo -> blocks build and switches to Page 2 (_select_page(1))
+    # 2. Valid decrypted folder but missing Cover -> blocks build and switches to Page 2 (_select_page(1))
     dec_dir = tmp_path / "dec_game"
     (dec_dir / "exefs").mkdir(parents=True)
     for name in ("main", "sdk", "rtld", "main.npdm"):
@@ -399,16 +399,37 @@ def test_gui_v020_rejects_encrypted_input_and_missing_cover_logo(
     win._select_page(0)
     win._on_build(deploy_after=False)
     assert win.stack.currentIndex() == 1
-    assert "Cover and Logo" in warnings[-1]
+    assert "Cover image is required" in warnings[-1]
 
-    # 3. Cover set, Logo still missing -> still blocks build and stays on Page 2
+    # 3. Cover set, Logo still empty -> Logo is strictly optional (Rule §18.2); build proceeds without warning
     cover = tmp_path / "cover.png"
     cover.write_bytes(b"\x89PNG\r\n\x1a\n")
     win.cover_edit.setText(str(cover))
+    assert not win.chk_logo_icon.isChecked()
+    assert not win.chk_logo_pic0.isChecked()
+    warn_count_before = len(warnings)
+    seen_art_opts: list[object] = []
+
+    def _ok_pipeline(**kwargs):
+        seen_art_opts.append(kwargs.get("artwork_options"))
+        tdir = kwargs["title_dir"]
+        (tdir / "eboot.bin").parent.mkdir(parents=True, exist_ok=True)
+        (tdir / "eboot.bin").write_bytes(b"EBOOT")
+        return tdir / "eboot.bin"
+
+    monkeypatch.setattr(gui_mod, "run_build_pipeline", _ok_pipeline)
+    win.chk_ffpkg.setChecked(False)
+    win.out_edit.setText(str(tmp_path / "out_cover_only"))
     win._select_page(0)
     win._on_build(deploy_after=False)
-    assert win.stack.currentIndex() == 1
-    assert "Cover and Logo" in warnings[-1]
+    assert win._worker is not None
+    win._worker.wait(5000)
+    app.processEvents()
+    assert len(warnings) == warn_count_before
+    assert seen_art_opts and seen_art_opts[0].cover_image == cover
+    assert seen_art_opts[0].logo_image is None
+    assert seen_art_opts[0].overlay_logo_on_icon is False
+    assert seen_art_opts[0].overlay_logo_on_pic0 is False
 
     win.close()
     app.processEvents()
@@ -804,6 +825,248 @@ def test_gui_win32_resolves_default_and_custom_output_dirs_for_wsl_supervisor(tm
     assert root == custom_root.resolve()
     assert marker.is_file()
     assert f"{TITLE_ID}-vulkan/shader-cache" in state["owned"]
+
+    win.close()
+    app.processEvents()
+
+
+def test_gui_i18n_parity_github_link_and_cover_first_artwork_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pyqt6 = pytest.importorskip("PyQt6.QtWidgets")
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    import builder.gui as gui_mod
+    from builder import wsl_entry
+
+    assert set(gui_mod.UI_STRINGS["en"].keys()) == set(gui_mod.UI_STRINGS["es"].keys())
+
+    app = pyqt6.QApplication.instance() or pyqt6.QApplication([])
+    win = gui_mod.PS5DkbBuilderWindow(lang="en", show_connect_modal=False)
+
+    assert "github.com/Cloudiny/dkb-ps5-recomp" in win.lbl_github_link.text()
+    assert win.lbl_github_link.openExternalLinks() is True
+    assert not win.chk_logo_icon.isChecked()
+    assert not win.chk_logo_pic0.isChecked()
+
+    # Bilingual switch updates all new controls without KeyError
+    win.set_language("es")
+    assert "icon0.png" in win.chk_logo_icon.text()
+    assert "PPSA99200" in win.btn_detect_game.text()
+    assert "GitHub" in win.btn_bug_open_gh.text()
+    win.set_language("en")
+
+    cover = tmp_path / "cover.png"
+    cover.write_bytes(b"\x89PNG\r\n\x1a\n")
+    logo = tmp_path / "logo.png"
+    logo.write_bytes(b"\x89PNG\r\n\x1a\n")
+    title_dir = tmp_path / "out_art" / "PPSA99200-vulkan"
+    win.out_edit.setText(str(title_dir))
+    win.cover_edit.setText(str(cover))
+    win.logo_edit.setText("")
+
+    captured_opts: list[object] = []
+    monkeypatch.setattr(gui_mod.sys, "platform", "linux")
+    monkeypatch.setattr(gui_mod, "generate_dkb_artwork", lambda _dir, options=None: captured_opts.append(options) or {})
+    monkeypatch.setattr(gui_mod, "generate_ps5_home_dds", lambda _dir, options=None: {})
+
+    # Cover-only artwork succeeds without logo
+    win._on_apply_artwork()
+    assert len(captured_opts) == 1
+    assert captured_opts[0].cover_image == cover
+    assert captured_opts[0].logo_image is None
+    assert captured_opts[0].overlay_logo_on_icon is False
+    assert captured_opts[0].overlay_logo_on_pic0 is False
+
+    # Opt-in checkboxes forward flags into ArtworkOptions
+    win.logo_edit.setText(str(logo))
+    win.chk_logo_icon.setChecked(True)
+    win.chk_logo_pic0.setChecked(True)
+    win._on_apply_artwork()
+    assert len(captured_opts) == 2
+    assert captured_opts[1].logo_image == logo
+    assert captured_opts[1].overlay_logo_on_icon is True
+    assert captured_opts[1].overlay_logo_on_pic0 is True
+
+    # wsl_entry forwards overlay_logo_on_icon / overlay_logo_on_pic0
+    wsl_opts = wsl_entry._artwork_options_from_dict(
+        {
+            "cover_image": cover,
+            "logo_image": logo,
+            "overlay_logo_on_icon": True,
+            "overlay_logo_on_pic0": True,
+        }
+    )
+    assert wsl_opts is not None
+    assert wsl_opts.overlay_logo_on_icon is True
+    assert wsl_opts.overlay_logo_on_pic0 is True
+
+    win.close()
+    app.processEvents()
+
+
+def test_gui_ps5_detect_incremental_update_save_manager_and_bug_report(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pyqt6 = pytest.importorskip("PyQt6.QtWidgets")
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    import builder.gui as gui_mod
+    from builder import TITLE_ID
+    from builder.bug_report import BugReportResult
+    from builder.ftp_deploy import DeployResult, InstalledTitleInfo
+    from builder.save_manager import SaveProfileInfo
+
+    app = pyqt6.QApplication.instance() or pyqt6.QApplication([])
+    win = gui_mod.PS5DkbBuilderWindow(lang="en", show_connect_modal=False)
+    win.ip_edit.setText("10.0.0.195")
+    win.port_spin.setValue(2121)
+    title_dir = tmp_path / "PPSA99200-vulkan"
+    title_dir.mkdir(parents=True)
+    win.out_edit.setText(str(title_dir))
+
+    # 1. Auto-detect installed PPSA99200 + incremental update
+    detected = InstalledTitleInfo(
+        title_id=TITLE_ID,
+        storage_root="/mnt/ext1",
+        title_root=f"/mnt/ext1/homebrew/{TITLE_ID}",
+        data_root="/mnt/ext1/dkb-ps5",
+        has_eboot=True,
+        has_param_json=True,
+        has_appmeta=True,
+        has_ffpkg=False,
+        eboot_size=48 * 1024 * 1024,
+    )
+    monkeypatch.setattr(gui_mod, "detect_installed_title", lambda _h, _p: detected)
+    upd_calls: list[dict[str, object]] = []
+
+    def _fake_update(host, port, tdir, **kwargs):
+        upd_calls.append({"host": host, "port": port, "title_dir": tdir, **kwargs})
+        return DeployResult(uploaded=[f"/mnt/ext1/homebrew/{TITLE_ID}/eboot.bin"])
+
+    monkeypatch.setattr(gui_mod, "deploy_title_update", _fake_update)
+
+    win._on_detect_installed(silent=False)
+    assert win._worker is not None
+    win._worker.wait(5000)
+    app.processEvents()
+    assert win._installed_info == detected
+    assert win._current_storage_root() == "/mnt/ext1"
+    assert f"/mnt/ext1/homebrew/{TITLE_ID}" in win.lbl_detect_status.text()
+
+    win.chk_upd_ini.setChecked(True)
+    win._on_push_update()
+    assert win._worker is not None
+    win._worker.wait(5000)
+    app.processEvents()
+    assert len(upd_calls) == 1
+    assert upd_calls[0]["storage_root"] == "/mnt/ext1"
+    assert upd_calls[0]["update_eboot"] is True
+    assert upd_calls[0]["update_artwork"] is True
+    assert upd_calls[0]["update_ini"] is True
+    assert upd_calls[0]["sync_appmeta"] is True
+
+    # 2. Save Manager: scan profiles, export .zip, import with confirmation
+    monkeypatch.setattr(
+        gui_mod,
+        "list_remote_save_profiles",
+        lambda _h, _p, storage_root="/data": [
+            SaveProfileInfo("user_10000001", f"{storage_root}/dkb-ps5/saves/user_10000001", 2, 4096)
+        ],
+    )
+    win._on_refresh_saves()
+    assert win._worker is not None
+    win._worker.wait(5000)
+    app.processEvents()
+    assert win.saves_profile_combo.currentData() == "user_10000001"
+
+    export_zip = tmp_path / "export.zip"
+    monkeypatch.setattr(
+        pyqt6.QFileDialog,
+        "getSaveFileName",
+        staticmethod(lambda *_a, **_kw: (str(export_zip), "ZIP Archive (*.zip)")),
+    )
+    monkeypatch.setattr(
+        gui_mod,
+        "export_saves_from_ps5",
+        lambda _h, _p, out_p, **_kw: {"out_path": str(out_p), "files": 2},
+    )
+    win._on_export_save()
+    assert win._worker is not None
+    win._worker.wait(5000)
+    app.processEvents()
+    assert f"Save exported -> {export_zip}" in win.log_box.toPlainText()
+
+    import_src = tmp_path / "jksv_save"
+    import_src.mkdir()
+    monkeypatch.setattr(
+        pyqt6.QMessageBox,
+        "question",
+        staticmethod(lambda *_a, **_kw: pyqt6.QMessageBox.StandardButton.Yes),
+    )
+    import_calls: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        gui_mod,
+        "import_saves_to_ps5",
+        lambda _h, _p, src_p, **kw: (
+            import_calls.append({"src": src_p, **kw}) or {"remote_dir": "/mnt/ext1/dkb-ps5/saves/user_10000001", "files": 1, "backup_zip": "bk.zip"}
+        ),
+    )
+    win._do_import_save(import_src)
+    assert win._worker is not None
+    win._worker.wait(5000)
+    app.processEvents()
+    assert import_calls and import_calls[0]["profile"] == "user_10000001"
+    assert import_calls[0]["storage_root"] == "/mnt/ext1"
+
+    # 3. Bug Report card: extract PS5 logs, reveal folder, open pre-filled GitHub Issue URL
+    win.bug_title_edit.setText("Crash in Layer 2")
+    win.bug_desc_edit.setPlainText("Crashed after banana punch")
+    shot = tmp_path / "shot.png"
+    shot.write_bytes(b"\x89PNG\r\n\x1a\n")
+    win._bug_images.append(shot)
+
+    bug_calls: list[dict[str, object]] = []
+    opened_folders: list[Path] = []
+    opened_urls: list[str] = []
+    info_msgs: list[str] = []
+
+    def _fake_bug_bundle(**kwargs):
+        bug_calls.append(kwargs)
+        z = Path(kwargs["out_dir"]) / f"bugreport_{TITLE_ID}_test.zip"
+        z.parent.mkdir(parents=True, exist_ok=True)
+        z.write_bytes(b"PK")
+        return BugReportResult(
+            zip_path=z,
+            issue_url=f"https://github.com/Cloudiny/dkb-ps5-recomp/issues/new?title={TITLE_ID}",
+            issue_title=f"[{TITLE_ID}] Crash in Layer 2",
+            issue_body="body",
+            collected_logs=["mnt_ext1/dkb_ps5.log"],
+            attached_images=["shot.png"],
+            ps5_connected=True,
+        )
+
+    monkeypatch.setattr(gui_mod, "create_bug_report_bundle", _fake_bug_bundle)
+    monkeypatch.setattr(gui_mod, "open_folder_in_file_manager", lambda p: opened_folders.append(p) or True)
+    monkeypatch.setattr(gui_mod, "open_url_in_browser", lambda u: opened_urls.append(u) or True)
+    monkeypatch.setattr(
+        pyqt6.QMessageBox,
+        "information",
+        staticmethod(lambda _p, _t, msg: info_msgs.append(str(msg))),
+    )
+
+    win._on_create_bug_report(open_github=True)
+    assert win._worker is not None
+    win._worker.wait(5000)
+    app.processEvents()
+
+    assert len(bug_calls) == 1
+    assert bug_calls[0]["ps5_host"] == "10.0.0.195"
+    assert bug_calls[0]["storage_root"] == "/mnt/ext1"
+    assert bug_calls[0]["images"] == [shot]
+    assert opened_folders == [title_dir / "bug_reports"]
+    assert opened_urls and opened_urls[0].startswith("https://github.com/Cloudiny/dkb-ps5-recomp/issues/new?")
+    assert info_msgs and f"bugreport_{TITLE_ID}_test.zip" in info_msgs[0]
 
     win.close()
     app.processEvents()

@@ -27,6 +27,8 @@ from builder.ftp_deploy import (
     default_prompts_dir,
     deploy_ffpkg,
     deploy_full_title,
+    deploy_title_update,
+    detect_installed_title,
     normalize_storage_root,
     prompts_dir_name_for_layout,
     storage_paths,
@@ -750,6 +752,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--cover-image", type=Path, default=None, help="Optional user-supplied cover image (PNG/JPG/WEBP).")
     parser.add_argument("--logo-image", type=Path, default=None, help="Optional user-supplied transparent logo image (PNG/WEBP).")
+    parser.add_argument(
+        "--overlay-logo-on-icon",
+        "--logo-on-icon",
+        dest="overlay_logo_on_icon",
+        action="store_true",
+        help="Overlay logo image onto 512x512 icon0.png (off by default).",
+    )
+    parser.add_argument(
+        "--overlay-logo-on-pic0",
+        "--logo-on-pic0",
+        dest="overlay_logo_on_pic0",
+        action="store_true",
+        help="Overlay logo image onto 4K pic0.dds background (off by default).",
+    )
     parser.add_argument("--artwork-fit", choices=("cover", "contain"), default="cover", help="Cover fit mode (cover|contain).")
     parser.add_argument("--cover-zoom", type=float, default=1.0, help="Cover zoom multiplier (1.0..2.5).")
     parser.add_argument("--cover-offset-x", type=float, default=0.0, help="Cover horizontal pan (-0.5..0.5).")
@@ -758,6 +774,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--logo-offset-x", type=float, default=0.0, help="Logo horizontal offset (-0.5..0.5).")
     parser.add_argument("--logo-offset-y", type=float, default=0.30, help="Logo vertical offset (-0.5..0.5).")
     parser.add_argument("--generate-artwork", action="store_true", help="Generate/update sce_sys/{icon0,pic0,pic1}.png without rebuilding eboot.")
+    parser.add_argument(
+        "--detect-installed",
+        action="store_true",
+        help=f"Auto-detect whether {TITLE_ID} already exists on PS5 over FTP.",
+    )
+    parser.add_argument(
+        "--update-only",
+        action="store_true",
+        help=f"Fast incremental FTP update for existing {TITLE_ID} (eboot.bin + sce_sys + appmeta).",
+    )
     return parser
 
 
@@ -779,6 +805,8 @@ def main(argv: list[str] | None = None) -> int:
         artwork_opts = ArtworkOptions(
             cover_image=args.cover_image,
             logo_image=args.logo_image,
+            overlay_logo_on_icon=args.overlay_logo_on_icon,
+            overlay_logo_on_pic0=args.overlay_logo_on_pic0,
             fit_mode=args.artwork_fit,
             cover_zoom=args.cover_zoom,
             cover_offset_x=args.cover_offset_x,
@@ -800,7 +828,13 @@ def main(argv: list[str] | None = None) -> int:
         ran_action = True
         report, rc = format_check_report(collect_readiness(), lang=args.lang)
         print(report)
-        if rc != 0 and not (args.show_layout or args.build or args.ffpkg or args.deploy_ftp is not None):
+        if rc != 0 and not (
+            args.show_layout
+            or args.build
+            or args.ffpkg
+            or args.detect_installed
+            or args.deploy_ftp is not None
+        ):
             return rc
 
     if args.show_layout:
@@ -884,9 +918,43 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(f"[ok] .ffpkg ready: {ffpkg_path}")
 
+    if args.detect_installed:
+        ran_action = True
+        if not args.deploy_ftp:
+            print("Pass --deploy-ftp <PS5_IP> with --detect-installed.", file=sys.stderr)
+            return 2
+        detected = detect_installed_title(args.deploy_ftp, args.port)
+        if detected is None:
+            print(f"[ps5] {TITLE_ID} not found on {args.deploy_ftp}:{args.port}.")
+        else:
+            sz = f"{detected.eboot_size / (1024 * 1024):.1f} MiB" if detected.eboot_size is not None else "n/a"
+            print(
+                f"[ps5] Detected {detected.title_id} at {detected.title_root} "
+                f"(eboot={sz}, appmeta={detected.has_appmeta}, ffpkg={detected.has_ffpkg})"
+            )
+
     if args.deploy_ftp is not None or args.dry_run:
         ran_action = True
-        if args.ffpkg:
+        if args.update_only:
+            target_storage = args.storage
+            if args.deploy_ftp and not args.dry_run:
+                detected = detect_installed_title(args.deploy_ftp, args.port)
+                if detected is not None:
+                    target_storage = detected.storage_root
+                    print(f"[ps5] Auto-detected {detected.title_id} at {detected.title_root}; sending incremental update.")
+            result = deploy_title_update(
+                host=args.deploy_ftp or "",
+                port=args.port,
+                title_dir=title_dir,
+                storage_root=target_storage,
+                update_eboot=True,
+                update_artwork=True,
+                update_ini=False,
+                sync_appmeta=True,
+                dry_run=args.dry_run,
+                progress_cb=print,
+            )
+        elif args.ffpkg:
             target_ffpkg = ffpkg_path if ffpkg_path is not None else (args.ffpkg_out or (title_dir.parent / f"{TITLE_ID}.ffpkg"))
             ini_cand = title_dir / "dkb.ini"
             result = deploy_ffpkg(

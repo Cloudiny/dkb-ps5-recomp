@@ -17,6 +17,8 @@ class ArtworkOptions:
 
     cover_image: Path | None = None
     logo_image: Path | None = None
+    overlay_logo_on_icon: bool = False  # Opt-in only: prevents logo clashing over cover art
+    overlay_logo_on_pic0: bool = False  # Opt-in only: PS5 Home draws its own title above Play
     fit_mode: str = "cover"          # "cover" (fill/crop) or "contain" (blurred backdrop + fit)
     cover_zoom: float = 1.0          # 1.0 .. 2.5
     cover_offset_x: float = 0.0      # -0.5 .. +0.5
@@ -44,6 +46,27 @@ PALETTE_CREAM = (244, 240, 224, 255)    # #F4F0E0
 
 def _png_chunk(tag: bytes, payload: bytes) -> bytes:
     return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
+
+
+def _encode_png_rgb(width: int, height: int, rgba_rows: list[bytes]) -> bytes:
+    """Encode RGBA scanline *rgba_rows* into a 24-bit RGB PNG byte stream (color type 2)."""
+    rgb_rows = []
+    for row in rgba_rows:
+        mv = memoryview(row)
+        rgb = bytearray(width * 3)
+        rgb[0::3] = mv[0::4]
+        rgb[1::3] = mv[1::4]
+        rgb[2::3] = mv[2::4]
+        rgb_rows.append(b"\x00" + bytes(rgb))
+    raw = b"".join(rgb_rows)
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    idat = zlib.compress(raw, level=6)
+    return (
+        PNG_SIGNATURE
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", idat)
+        + _png_chunk(b"IEND", b"")
+    )
 
 
 def _encode_png_rgba(width: int, height: int, rows: list[bytes]) -> bytes:
@@ -127,7 +150,7 @@ def _render_pure_python_banner(width: int, height: int, variant: str) -> bytes:
 
         rows.append(bytes(row))
 
-    return _encode_png_rgba(width, height, rows)
+    return _encode_png_rgb(width, height, rows)
 
 
 def _render_with_pillow(width: int, height: int, variant: str) -> bytes:
@@ -217,7 +240,7 @@ def _render_with_pillow(width: int, height: int, variant: str) -> bytes:
     import io
 
     buf = io.BytesIO()
-    img.save(buf, format="PNG", optimize=True)
+    img.convert("RGB").save(buf, format="PNG", optimize=True)
     return buf.getvalue()
 
 
@@ -361,7 +384,7 @@ def compose_custom_artwork(out_dir: Path, options: ArtworkOptions) -> dict[str, 
             canvas = Image.open(io.BytesIO(_render_with_pillow(width, height, filename))).convert("RGBA")
 
         if logo_im is not None:
-            if filename == "icon0.png":
+            if filename == "icon0.png" and options.overlay_logo_on_icon:
                 _overlay_logo(
                     canvas,
                     logo_im,
@@ -370,7 +393,7 @@ def compose_custom_artwork(out_dir: Path, options: ArtworkOptions) -> dict[str, 
                     offset_y=options.logo_offset_y,
                     add_bottom_vignette=True,
                 )
-            elif filename == "pic0.png":
+            elif filename == "pic0.png" and options.overlay_logo_on_pic0:
                 # 16:9 hero banner: place logo cleanly in lower-left / adjusted offset.
                 pic_ox = options.logo_offset_x if options.logo_offset_x != 0.0 else -0.26
                 pic_oy = options.logo_offset_y if options.logo_offset_y != 0.30 else 0.28
@@ -385,7 +408,9 @@ def compose_custom_artwork(out_dir: Path, options: ArtworkOptions) -> dict[str, 
             # pic1.png stays clean full-bleed cover background without overlapping text.
 
         buf = io.BytesIO()
-        canvas.save(buf, format="PNG", optimize=True)
+        # PS5 SceShellUI Control Center & Error Dialog require 24-bit RGB PNG (no alpha channel)
+        # for icon0.png; 32-bit RGBA falls back to the generic blue-bars placeholder icon.
+        canvas.convert("RGB").save(buf, format="PNG", optimize=True)
         target = out_path / filename
         target.write_bytes(buf.getvalue())
         written[filename] = target

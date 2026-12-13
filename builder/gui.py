@@ -17,6 +17,11 @@ from typing import Any
 from builder import PROJECT_ROOT, TITLE_ID, __version__, wsl_backend
 from builder.artwork import ArtworkOptions, generate_dkb_artwork
 from builder.bc7_dds import generate_ps5_home_dds
+from builder.bug_report import (
+    create_bug_report_bundle,
+    open_folder_in_file_manager,
+    open_url_in_browser,
+)
 from builder.build_cancel import BuildCancelled, CancelRequest
 from builder.bundled_sdk import ARCHIVE as SDK_ARCHIVE, _looks_like_sdk, resolve_bundled_sdk
 from builder.cli import (
@@ -31,8 +36,11 @@ from builder.cli import (
 from builder.ffpkg import build_ffpkg
 from builder.ftp_deploy import (
     STORAGE_LABELS,
+    InstalledTitleInfo,
     deploy_ffpkg,
     deploy_full_title,
+    deploy_title_update,
+    detect_installed_title,
     discover_ps5_storages,
     normalize_storage_root,
     prompts_dir_name_for_layout,
@@ -40,6 +48,11 @@ from builder.ftp_deploy import (
 )
 from builder.game_source import resolve_game_source
 from builder.progress_detail import detail_from_message
+from builder.save_manager import (
+    export_saves_from_ps5,
+    import_saves_to_ps5,
+    list_remote_save_profiles,
+)
 
 APP_NAME = "PS5DkbBuilder"
 APP_TITLE = "Donkey Kong Bananza"
@@ -353,14 +366,17 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         # Page 2: Layout & Art
         "p2_eyebrow": "VISUAL IDENTITY & FOLDER LAYOUT",
         "p2_title": "PS5 Layout & Cover Art",
-        "p2_desc": "Add your own Cover and Logo images — automatically cropped and converted to exact PS5 specs (512x512 icon0.png + 4K BC7 pic0/pic1.dds).",
-        "card_art_title": "Custom PS5 Cover & Logo Art (Required)",
-        "card_art_hint": "Auto-sized to exact PS5 dimensions (zero bundled/foreign artwork, no manual sliders).",
+        "p2_desc": "Add your own Cover image (and optional Logo) — automatically cropped and converted to exact PS5 specs (512x512 icon0.png + 4K BC7 pic0/pic1.dds).",
+        "card_art_title": "Custom PS5 Cover Art (Clean Cover-First + Optional Logo)",
+        "card_art_hint": "Auto-sized to exact PS5 dimensions (512x512 icon0.png + 3840x2160 BC7_UNORM pic0.dds/pic1.dds; zero bundled/foreign artwork). Logo overlay is opt-in so it never clashes over cover art.",
         "lbl_cover_url": "Cover / Icon URL (optional PNG/JPG)",
         "btn_fetch_url": "Fetch Image",
-        "lbl_cover_file": "Local Cover Image (required — PNG/JPG auto-fitted to 4K BC7 pic0/pic1.dds)",
-        "lbl_logo_file": "Local Logo Overlay (required — transparent PNG centered on 512x512 icon0.png)",
+        "lbl_cover_file": "Local Cover Image (required — PNG/JPG auto-fitted to icon0.png & 4K BC7 pic0/pic1.dds)",
+        "lbl_logo_file": "Local Logo Overlay (optional — transparent PNG; only applied when enabled below)",
+        "chk_logo_icon": "Overlay logo on 512x512 icon0.png",
+        "chk_logo_pic0": "Overlay logo on 4K pic0.dds background",
         "btn_apply_art": "Apply PS5 Artwork",
+        "btn_push_art_ps5": "Send Cover/Art Update to PS5",
         "card_tree_title": "Exact PS5 Folder Structure",
         "card_tree_hint": "Target layout for the selected PS5 storage drive (per-user saves isolated in saves/user_<uid>/).",
         # Page 3: Deploy
@@ -377,6 +393,35 @@ UI_STRINGS: dict[str, dict[str, str]] = {
             f"Safe deploy uploads {TITLE_ID}.ffpkg (when .ffpkg is checked) or the loose PS5 bundle + {INI_NAME} + "
             "DualSense prompts + shader-cache.pack (skipping unchanged files by SIZE). Per-user saves in saves/user_<uid>/ are strictly protected."
         ),
+        "card_update_title": f"Auto-Detect Installed Game ({TITLE_ID}) & Fast Update",
+        "card_update_hint": f"Detects if {TITLE_ID} already exists on your PS5 and sends only updated eboot.bin / 4K artwork / param.json (mirroring /user/appmeta/{TITLE_ID}) without re-uploading RomFS.",
+        "btn_detect_game": f"Detect {TITLE_ID} on PS5",
+        "lbl_detect_none": f"{TITLE_ID} not detected on PS5 yet (connect ftpsrv and click Detect).",
+        "lbl_detect_found": f"Installed {TITLE_ID} detected at {{path}} (eboot: {{size}}) — ready for fast update!",
+        "chk_upd_eboot": "Update eboot.bin",
+        "chk_upd_art": f"Update Cover/Art (icon0.png, 4K pic0/pic1.dds, param.json + appmeta/{TITLE_ID})",
+        "chk_upd_ini": f"Update {INI_NAME}",
+        "btn_push_update": "Send Update Only to PS5",
+        "card_saves_title": "Save Game Manager (Import / Export · Per-User PS5)",
+        "card_saves_hint": "Export or import Switch/PC-compatible saves under {data_root}/saves/user_<uid>/. Always close the game on PS5 before importing (an automatic local .zip backup is created first).",
+        "btn_refresh_saves": "Scan Profiles",
+        "btn_export_save": "Export Save (.zip)",
+        "btn_import_save_zip": "Import Save (.zip)",
+        "btn_import_save_dir": "Import Save Folder (JKSV / Ryujinx)",
+        "saves_confirm_import": "Close the game on your PS5 before importing saves to prevent corruption.\nAn automatic local backup .zip of your current PS5 save will be created first.\n\nContinue?",
+        "card_bug_title": "Report Issue & Extract PS5 Logs (GitHub)",
+        "card_bug_hint": "Pulls PS5 runtime logs via FTP (100% read-only, saves excluded), sanitizes local IP/usernames, bundles a diagnostic .zip + optional screenshots, and opens a pre-filled GitHub Issue.",
+        "lbl_bug_title": "Issue Title",
+        "ph_bug_title": "e.g. Black screen after intro cutscene in Chapter 1",
+        "lbl_bug_desc": "Description / Steps to Reproduce",
+        "ph_bug_desc": "Describe what happened, what resolution/mode (.ffpkg or loose) you used, and how to reproduce it...",
+        "btn_bug_add_imgs": "Attach Screenshots...",
+        "btn_bug_clear_imgs": "Clear",
+        "lbl_bug_no_imgs": "No screenshots attached (optional)",
+        "lbl_bug_imgs_count": "{n} screenshot(s) attached",
+        "btn_bug_zip_only": "Extract Logs (.zip)",
+        "btn_bug_open_gh": "Extract Logs & Open GitHub Issue",
+        "bug_done_msg": "Diagnostic bundle created:\n{zip_path}\n\nPS5 logs collected: {logs} · Screenshots: {imgs}\n\nDrag & drop the .zip (and screenshots) into the GitHub Issue box to attach them.",
         # Bottom bar
         "btn_verify": "Verify Kit",
         "btn_ftp_only": "FTP Upload Only",
@@ -395,7 +440,7 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         ),
         "err_no_ip": "Enter your PS5 Local IP first (or enable Dry Run).",
         "err_no_art": "Select a cover image (or fetch one from URL) first.",
-        "err_need_cover_logo": "Both Cover and Logo images are required before building. Select both in tab '2. PS5 Layout & Art'.",
+        "err_need_cover_logo": "A Cover image is required before building. Select it in tab '2. PS5 Layout & Art' (Logo overlay is optional).",
         "close_while_busy": "[warn] A build or FTP upload is still running; wait for it to finish before closing.",
         "missing_pyqt6": (
             "PyQt6 is not installed. Install it (e.g. `pip install PyQt6`) to launch the GUI, "
@@ -466,14 +511,17 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         # Page 2: Layout & Art
         "p2_eyebrow": "IDENTIDAD VISUAL Y ESTRUCTURA",
         "p2_title": "Layout PS5 y Arte de Portada",
-        "p2_desc": "Agrega tu propia Portada y Logo — se recortan y convierten automáticamente a medidas exactas de PS5 (icon0.png 512x512 + pic0/pic1.dds 4K BC7).",
-        "card_art_title": "Arte Personalizado PS5 (Portada y Logo Obligatorios)",
-        "card_art_hint": "Ajuste automático a medidas exactas de PS5 (cero arte incluido/ajeno, sin controles manuales).",
+        "p2_desc": "Agrega tu propia Portada (y Logo opcional) — se recortan y convierten automáticamente a medidas exactas de PS5 (icon0.png 512x512 + pic0/pic1.dds 4K BC7).",
+        "card_art_title": "Arte Personalizado PS5 (Portada Limpia + Logo Opcional)",
+        "card_art_hint": "Ajuste automático a medidas exactas de PS5 (icon0.png 512x512 + pic0/pic1.dds 4K BC7_UNORM; cero arte incluido/ajeno). Encimar el logo es opcional para no tapar la portada.",
         "lbl_cover_url": "URL de Portada / Ícono (PNG/JPG opcional)",
         "btn_fetch_url": "Descargar",
-        "lbl_cover_file": "Portada Local (obligatoria — PNG/JPG autoajustada a 4K BC7 pic0/pic1.dds)",
-        "lbl_logo_file": "Logo Local (obligatorio — PNG transparente centrado en icon0.png 512x512)",
+        "lbl_cover_file": "Portada Local (obligatoria — PNG/JPG autoajustada a icon0.png y 4K BC7 pic0/pic1.dds)",
+        "lbl_logo_file": "Logo Local (opcional — PNG transparente; solo se aplica si activas las casillas)",
+        "chk_logo_icon": "Encimar logo en icon0.png (512x512)",
+        "chk_logo_pic0": "Encimar logo en fondo 4K pic0.dds",
         "btn_apply_art": "Aplicar Arte PS5",
+        "btn_push_art_ps5": "Enviar Portada/Arte al PS5",
         "card_tree_title": "Estructura Exacta de Carpetas en PS5",
         "card_tree_hint": "Distribución en el disco PS5 elegido (partidas aisladas por usuario en saves/user_<uid>/).",
         # Page 3: Deploy
@@ -490,6 +538,35 @@ UI_STRINGS: dict[str, dict[str, str]] = {
             f"El despliegue seguro sube {TITLE_ID}.ffpkg (si .ffpkg está activo) o el paquete PS5 + {INI_NAME} + "
             "prompts DualSense + shader-cache.pack (omitiendo archivos iguales por SIZE). Las partidas en saves/user_<uid>/ están protegidas."
         ),
+        "card_update_title": f"Autodetectar Juego Instalado ({TITLE_ID}) y Actualización Rápida",
+        "card_update_hint": f"Detecta si {TITLE_ID} ya existe en tu PS5 y envía solo los cambios de eboot.bin / arte 4K / param.json (sincronizando /user/appmeta/{TITLE_ID}) sin resubir el RomFS.",
+        "btn_detect_game": f"Detectar {TITLE_ID} en PS5",
+        "lbl_detect_none": f"{TITLE_ID} aún no detectado en el PS5 (conecta ftpsrv y presiona Detectar).",
+        "lbl_detect_found": f"{TITLE_ID} instalado detectado en {{path}} (eboot: {{size}}) — ¡listo para actualizar!",
+        "chk_upd_eboot": "Actualizar eboot.bin",
+        "chk_upd_art": f"Actualizar Portada/Arte (icon0.png, 4K pic0/pic1.dds, param.json + appmeta/{TITLE_ID})",
+        "chk_upd_ini": f"Actualizar {INI_NAME}",
+        "btn_push_update": "Enviar Solo Actualización al PS5",
+        "card_saves_title": "Gestor de Partidas / Save Games (Importar / Exportar por Usuario)",
+        "card_saves_hint": "Exporta o importa partidas compatibles con Switch/PC en {data_root}/saves/user_<uid>/. Cierra siempre el juego en tu PS5 antes de importar (se crea un respaldo local .zip automático antes de sobrescribir).",
+        "btn_refresh_saves": "Detectar Perfiles",
+        "btn_export_save": "Exportar Save (.zip)",
+        "btn_import_save_zip": "Importar Save (.zip)",
+        "btn_import_save_dir": "Importar Carpeta (JKSV / Ryujinx)",
+        "saves_confirm_import": "Cierra el juego en tu PS5 antes de importar partidas para evitar corrupción.\nSe creará un respaldo local .zip automático de tu partida actual antes de sobrescribir.\n\n¿Continuar?",
+        "card_bug_title": "Reportar Problema y Extraer Logs de PS5 (GitHub)",
+        "card_bug_hint": "Extrae los logs de tu PS5 por FTP (100% solo lectura, sin partidas), limpia tu IP local y usuario, genera un .zip de diagnóstico + capturas opcionales y abre un GitHub Issue pre-llenado.",
+        "lbl_bug_title": "Título del Problema",
+        "ph_bug_title": "ej. Pantalla negra después de la cinemática del Capítulo 1",
+        "lbl_bug_desc": "Descripción / Pasos para Reproducir",
+        "ph_bug_desc": "Describe qué ocurrió, qué resolución/modo (.ffpkg o archivos sueltos) usaste y cómo reproducirlo...",
+        "btn_bug_add_imgs": "Adjuntar Capturas...",
+        "btn_bug_clear_imgs": "Limpiar",
+        "lbl_bug_no_imgs": "Sin capturas adjuntas (opcional)",
+        "lbl_bug_imgs_count": "{n} captura(s) adjunta(s)",
+        "btn_bug_zip_only": "Solo Extraer Logs (.zip)",
+        "btn_bug_open_gh": "Extraer Logs y Abrir Issue en GitHub",
+        "bug_done_msg": "Paquete de diagnóstico creado:\n{zip_path}\n\nLogs de PS5 extraídos: {logs} · Capturas: {imgs}\n\nArrastra el .zip (y las capturas) a la caja del Issue en GitHub para adjuntarlos.",
         # Bottom bar
         "btn_verify": "Verificar Kit",
         "btn_ftp_only": "Solo Subir FTP",
@@ -508,7 +585,7 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         ),
         "err_no_ip": "Ingresa primero la IP local de tu PS5 (o activa Simulación).",
         "err_no_art": "Selecciona primero una imagen de portada (o descárgala desde URL).",
-        "err_need_cover_logo": "Se requieren tanto la Portada como el Logo antes de compilar. Selecciónalos en '2. Layout y Arte PS5'.",
+        "err_need_cover_logo": "Se requiere una imagen de Portada antes de compilar. Selecciónala en '2. Layout y Arte PS5' (el Logo es opcional).",
         "close_while_busy": "[warn] Todavía hay una compilación o subida FTP en curso; espera a que termine antes de cerrar.",
         "missing_pyqt6": (
             "PyQt6 no está instalado. Instálalo (p. ej. `pip install PyQt6`) para abrir la GUI, "
@@ -577,8 +654,18 @@ def _should_show_modal_by_default(show_connect_modal: bool | None) -> bool:
 
 
 def _build_qt_classes() -> tuple[type[Any], type[Any]]:
-    from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, QThread, QTimer, pyqtSignal  # noqa: PLC0415
-    from PyQt6.QtGui import QCloseEvent, QColor, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap  # noqa: PLC0415
+    from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, QThread, QTimer, QUrl, pyqtSignal  # noqa: PLC0415
+    from PyQt6.QtGui import (  # noqa: PLC0415
+        QCloseEvent,
+        QColor,
+        QDesktopServices,
+        QIcon,
+        QLinearGradient,
+        QPainter,
+        QPainterPath,
+        QPen,
+        QPixmap,
+    )
     from PyQt6.QtWidgets import (  # noqa: PLC0415
         QCheckBox,
         QComboBox,
@@ -900,6 +987,8 @@ def _build_qt_classes() -> tuple[type[Any], type[Any]]:
             self._gui_set_sdk_env: bool = False
             self._ps5_connected = False
             self._storage_root = "/data"
+            self._installed_info: InstalledTitleInfo | None = None
+            self._bug_images: list[Path] = []
             self._nav_buttons: list[QPushButton] = []
 
             self.setStyleSheet(THEME_QSS)
@@ -1282,8 +1371,23 @@ def _build_qt_classes() -> tuple[type[Any], type[Any]]:
             row_logo.addWidget(self.logo_edit, 1)
             row_logo.addWidget(self.btn_browse_logo)
 
+            logo_opt_row = QHBoxLayout()
+            self.chk_logo_icon = QCheckBox()
+            self.chk_logo_icon.setChecked(False)
+            self.chk_logo_pic0 = QCheckBox()
+            self.chk_logo_pic0.setChecked(False)
+            logo_opt_row.addWidget(self.chk_logo_icon)
+            logo_opt_row.addWidget(self.chk_logo_pic0)
+            logo_opt_row.addStretch(1)
+
+            art_btn_row = QHBoxLayout()
             self.btn_apply_art = QPushButton()
             self.btn_apply_art.clicked.connect(self._on_apply_artwork)
+            self.btn_push_art_ps5 = QPushButton()
+            self.btn_push_art_ps5.clicked.connect(self._on_push_art_to_ps5)
+            art_btn_row.addWidget(self.btn_apply_art)
+            art_btn_row.addWidget(self.btn_push_art_ps5)
+            art_btn_row.addStretch(1)
 
             a_lay.addWidget(self.c_art_title)
             a_lay.addWidget(self.c_art_hint)
@@ -1293,7 +1397,8 @@ def _build_qt_classes() -> tuple[type[Any], type[Any]]:
             a_lay.addLayout(row_cov)
             a_lay.addWidget(self.lbl_logo_file)
             a_lay.addLayout(row_logo)
-            a_lay.addWidget(self.btn_apply_art, 0, Qt.AlignmentFlag.AlignLeft)
+            a_lay.addLayout(logo_opt_row)
+            a_lay.addLayout(art_btn_row)
             lay.addWidget(c_art)
 
             c_tree = QFrame()
@@ -1392,6 +1497,182 @@ def _build_qt_classes() -> tuple[type[Any], type[Any]]:
             c_lay.addLayout(opt_row)
             c_lay.addWidget(self.lbl_deploy_note)
             lay.addWidget(c_conn)
+
+            # Card 2: Auto-Detect Installed PPSA99200 & Fast Incremental Update
+            c_upd = QFrame()
+            c_upd.setObjectName("Card")
+            u_lay = QVBoxLayout(c_upd)
+            u_lay.setContentsMargins(16, 10, 16, 10)
+            u_lay.setSpacing(6)
+            self.btn_toggle_upd = QPushButton()
+            self.btn_toggle_upd.setObjectName("CardTitle")
+            self.btn_toggle_upd.setFlat(True)
+            self.btn_toggle_upd.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.btn_toggle_upd.setStyleSheet(
+                "text-align: left; font-weight: 700; color: #ffd43b; border: none; padding: 2px 0;"
+            )
+            self._upd_expanded = False
+            self.btn_toggle_upd.clicked.connect(self._toggle_upd_card)
+            u_lay.addWidget(self.btn_toggle_upd)
+
+            self._upd_body = QWidget()
+            ub_lay = QVBoxLayout(self._upd_body)
+            ub_lay.setContentsMargins(0, 4, 0, 0)
+            ub_lay.setSpacing(8)
+            self.c_upd_hint = QLabel()
+            self.c_upd_hint.setObjectName("CardHint")
+            self.c_upd_hint.setWordWrap(True)
+
+            det_row = QHBoxLayout()
+            self.btn_detect_game = QPushButton()
+            self.btn_detect_game.clicked.connect(lambda: self._on_detect_installed(silent=False))
+            self.lbl_detect_status = QLabel()
+            self.lbl_detect_status.setObjectName("CardHint")
+            self.lbl_detect_status.setWordWrap(True)
+            det_row.addWidget(self.btn_detect_game)
+            det_row.addWidget(self.lbl_detect_status, 1)
+
+            upd_opts = QHBoxLayout()
+            self.chk_upd_eboot = QCheckBox()
+            self.chk_upd_eboot.setChecked(True)
+            self.chk_upd_art = QCheckBox()
+            self.chk_upd_art.setChecked(True)
+            self.chk_upd_ini = QCheckBox()
+            self.chk_upd_ini.setChecked(False)
+            upd_opts.addWidget(self.chk_upd_eboot)
+            upd_opts.addWidget(self.chk_upd_art)
+            upd_opts.addWidget(self.chk_upd_ini)
+            upd_opts.addStretch(1)
+
+            self.btn_push_update = QPushButton()
+            self.btn_push_update.clicked.connect(self._on_push_update)
+
+            ub_lay.addWidget(self.c_upd_hint)
+            ub_lay.addLayout(det_row)
+            ub_lay.addLayout(upd_opts)
+            ub_lay.addWidget(self.btn_push_update, 0, Qt.AlignmentFlag.AlignLeft)
+            self._upd_body.setVisible(False)
+            u_lay.addWidget(self._upd_body)
+            lay.addWidget(c_upd)
+
+            # Card 3: Standard Save Game Manager (Import / Export · Per-User PS5)
+            c_saves = QFrame()
+            c_saves.setObjectName("Card")
+            s_lay = QVBoxLayout(c_saves)
+            s_lay.setContentsMargins(16, 10, 16, 10)
+            s_lay.setSpacing(6)
+            self.btn_toggle_saves = QPushButton()
+            self.btn_toggle_saves.setObjectName("CardTitle")
+            self.btn_toggle_saves.setFlat(True)
+            self.btn_toggle_saves.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.btn_toggle_saves.setStyleSheet(
+                "text-align: left; font-weight: 700; color: #ffd43b; border: none; padding: 2px 0;"
+            )
+            self._saves_expanded = False
+            self.btn_toggle_saves.clicked.connect(self._toggle_saves_card)
+            s_lay.addWidget(self.btn_toggle_saves)
+
+            self._saves_body = QWidget()
+            sb2_lay = QVBoxLayout(self._saves_body)
+            sb2_lay.setContentsMargins(0, 4, 0, 0)
+            sb2_lay.setSpacing(8)
+            self.c_saves_hint = QLabel()
+            self.c_saves_hint.setObjectName("CardHint")
+            self.c_saves_hint.setWordWrap(True)
+
+            prof_row = QHBoxLayout()
+            self.btn_refresh_saves = QPushButton()
+            self.btn_refresh_saves.clicked.connect(self._on_refresh_saves)
+            self.saves_profile_combo = QComboBox()
+            self.saves_profile_combo.addItem("default", "default")
+            prof_row.addWidget(self.btn_refresh_saves)
+            prof_row.addWidget(self.saves_profile_combo, 1)
+
+            save_btn_row = QHBoxLayout()
+            self.btn_export_save = QPushButton()
+            self.btn_export_save.clicked.connect(self._on_export_save)
+            self.btn_import_save_zip = QPushButton()
+            self.btn_import_save_zip.clicked.connect(self._on_import_save_zip)
+            self.btn_import_save_dir = QPushButton()
+            self.btn_import_save_dir.clicked.connect(self._on_import_save_dir)
+            save_btn_row.addWidget(self.btn_export_save)
+            save_btn_row.addWidget(self.btn_import_save_zip)
+            save_btn_row.addWidget(self.btn_import_save_dir)
+            save_btn_row.addStretch(1)
+
+            sb2_lay.addWidget(self.c_saves_hint)
+            sb2_lay.addLayout(prof_row)
+            sb2_lay.addLayout(save_btn_row)
+            self._saves_body.setVisible(False)
+            s_lay.addWidget(self._saves_body)
+            lay.addWidget(c_saves)
+
+            # Card 4: Collapsible Report Issue & Extract PS5 Logs (GitHub)
+            c_bug = QFrame()
+            c_bug.setObjectName("Card")
+            b_lay = QVBoxLayout(c_bug)
+            b_lay.setContentsMargins(16, 10, 16, 10)
+            b_lay.setSpacing(6)
+            self.btn_toggle_bug = QPushButton()
+            self.btn_toggle_bug.setObjectName("CardTitle")
+            self.btn_toggle_bug.setFlat(True)
+            self.btn_toggle_bug.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.btn_toggle_bug.setStyleSheet(
+                "text-align: left; font-weight: 700; color: #ffd43b; border: none; padding: 2px 0;"
+            )
+            self._bug_expanded = False
+            self.btn_toggle_bug.clicked.connect(self._toggle_bug_card)
+            b_lay.addWidget(self.btn_toggle_bug)
+
+            self._bug_body = QWidget()
+            bb_lay = QVBoxLayout(self._bug_body)
+            bb_lay.setContentsMargins(0, 4, 0, 0)
+            bb_lay.setSpacing(8)
+            self.c_bug_hint = QLabel()
+            self.c_bug_hint.setObjectName("CardHint")
+            self.c_bug_hint.setWordWrap(True)
+
+            self.lbl_bug_title = QLabel()
+            self.lbl_bug_title.setObjectName("FieldLabel")
+            self.bug_title_edit = QLineEdit()
+
+            self.lbl_bug_desc = QLabel()
+            self.lbl_bug_desc.setObjectName("FieldLabel")
+            self.bug_desc_edit = QPlainTextEdit()
+            self.bug_desc_edit.setMaximumHeight(76)
+
+            img_row = QHBoxLayout()
+            self.btn_bug_add_imgs = QPushButton()
+            self.btn_bug_add_imgs.clicked.connect(self._on_bug_add_imgs)
+            self.btn_bug_clear_imgs = QPushButton()
+            self.btn_bug_clear_imgs.clicked.connect(self._on_bug_clear_imgs)
+            self.lbl_bug_imgs = QLabel()
+            self.lbl_bug_imgs.setObjectName("CardHint")
+            img_row.addWidget(self.btn_bug_add_imgs)
+            img_row.addWidget(self.btn_bug_clear_imgs)
+            img_row.addWidget(self.lbl_bug_imgs, 1)
+
+            bug_btn_row = QHBoxLayout()
+            self.btn_bug_zip_only = QPushButton()
+            self.btn_bug_zip_only.clicked.connect(lambda: self._on_create_bug_report(open_github=False))
+            self.btn_bug_open_gh = QPushButton()
+            self.btn_bug_open_gh.setObjectName("PrimaryBtn")
+            self.btn_bug_open_gh.clicked.connect(lambda: self._on_create_bug_report(open_github=True))
+            bug_btn_row.addWidget(self.btn_bug_zip_only)
+            bug_btn_row.addWidget(self.btn_bug_open_gh)
+            bug_btn_row.addStretch(1)
+
+            bb_lay.addWidget(self.c_bug_hint)
+            bb_lay.addWidget(self.lbl_bug_title)
+            bb_lay.addWidget(self.bug_title_edit)
+            bb_lay.addWidget(self.lbl_bug_desc)
+            bb_lay.addWidget(self.bug_desc_edit)
+            bb_lay.addLayout(img_row)
+            bb_lay.addLayout(bug_btn_row)
+            self._bug_body.setVisible(False)
+            b_lay.addWidget(self._bug_body)
+            lay.addWidget(c_bug)
+
             lay.addStretch(1)
             return self._wrap_scroll(page)
 
@@ -1478,7 +1759,10 @@ def _build_qt_classes() -> tuple[type[Any], type[Any]]:
             self.btn_browse_cover.setText(t["btn_browse"])
             self.lbl_logo_file.setText(t["lbl_logo_file"])
             self.btn_browse_logo.setText(t["btn_browse"])
+            self.chk_logo_icon.setText(t["chk_logo_icon"])
+            self.chk_logo_pic0.setText(t["chk_logo_pic0"])
             self.btn_apply_art.setText(t["btn_apply_art"])
+            self.btn_push_art_ps5.setText(t["btn_push_art_ps5"])
             self.c_tree_title.setText(t["card_tree_title"])
             self.c_tree_hint.setText(t["card_tree_hint"])
 
@@ -1496,6 +1780,41 @@ def _build_qt_classes() -> tuple[type[Any], type[Any]]:
             self.chk_dry_run.setText(t["chk_dry_run"])
             self.chk_force.setText(t["chk_force"])
             self.lbl_deploy_note.setText(t["deploy_auto_note"])
+            self.btn_toggle_upd.setText(f"{'▾' if self._upd_expanded else '▸'}  {t['card_update_title']}")
+            self.c_upd_hint.setText(t["card_update_hint"])
+            self.btn_detect_game.setText(t["btn_detect_game"])
+            self.chk_upd_eboot.setText(t["chk_upd_eboot"])
+            self.chk_upd_art.setText(t["chk_upd_art"])
+            self.chk_upd_ini.setText(t["chk_upd_ini"])
+            self.btn_push_update.setText(t["btn_push_update"])
+            self.btn_toggle_saves.setText(f"{'▾' if self._saves_expanded else '▸'}  {t['card_saves_title']}")
+            self.c_saves_hint.setText(t["card_saves_hint"].format(data_root=data_root))
+            self.btn_refresh_saves.setText(t["btn_refresh_saves"])
+            self.btn_export_save.setText(t["btn_export_save"])
+            self.btn_import_save_zip.setText(t["btn_import_save_zip"])
+            self.btn_import_save_dir.setText(t["btn_import_save_dir"])
+            self.btn_toggle_bug.setText(f"{'▾' if self._bug_expanded else '▸'}  {t['card_bug_title']}")
+            self.c_bug_hint.setText(t["card_bug_hint"])
+            self.lbl_bug_title.setText(t["lbl_bug_title"])
+            self.bug_title_edit.setPlaceholderText(t["ph_bug_title"])
+            self.lbl_bug_desc.setText(t["lbl_bug_desc"])
+            self.bug_desc_edit.setPlaceholderText(t["ph_bug_desc"])
+            self.btn_bug_add_imgs.setText(t["btn_bug_add_imgs"])
+            self.btn_bug_clear_imgs.setText(t["btn_bug_clear_imgs"])
+            self._refresh_bug_imgs_label()
+            self.btn_bug_zip_only.setText(t["btn_bug_zip_only"])
+            self.btn_bug_open_gh.setText(t["btn_bug_open_gh"])
+            if self._installed_info is not None:
+                sz = (
+                    f"{self._installed_info.eboot_size / (1024 * 1024):.1f} MiB"
+                    if self._installed_info.eboot_size is not None
+                    else "n/a"
+                )
+                self.lbl_detect_status.setText(
+                    t["lbl_detect_found"].format(path=self._installed_info.title_root, size=sz)
+                )
+            else:
+                self.lbl_detect_status.setText(t["lbl_detect_none"])
 
             cur_idx = self.storage_combo.currentIndex()
             for i in range(self.storage_combo.count()):
@@ -1609,6 +1928,7 @@ def _build_qt_classes() -> tuple[type[Any], type[Any]]:
                 self._apply_lang()
                 self._refresh_tree()
                 self._log(f"[ps5] Connected to {dlg.selected_host}:{dlg.selected_port} (storage={self._storage_root})")
+                self._on_detect_installed(silent=True)
 
         def _detect_initial_sdk(self) -> str:
             bundled = resolve_bundled_sdk()
@@ -1719,6 +2039,15 @@ def _build_qt_classes() -> tuple[type[Any], type[Any]]:
                 self.btn_build,
                 self.btn_build_deploy,
                 self.btn_apply_art,
+                self.btn_push_art_ps5,
+                self.btn_detect_game,
+                self.btn_push_update,
+                self.btn_refresh_saves,
+                self.btn_export_save,
+                self.btn_import_save_zip,
+                self.btn_import_save_dir,
+                self.btn_bug_zip_only,
+                self.btn_bug_open_gh,
                 self.btn_connect_sb,
                 self.btn_lang_es,
                 self.btn_lang_en,
@@ -1819,6 +2148,8 @@ def _build_qt_classes() -> tuple[type[Any], type[Any]]:
                 return
             title_dir = self._resolve_title_dir(is_win32=sys.platform == "win32")
             logo_path = Path(logo_txt) if logo_txt and Path(logo_txt).is_file() else None
+            overlay_icon = self.chk_logo_icon.isChecked()
+            overlay_pic0 = self.chk_logo_pic0.isChecked()
             if sys.platform == "win32":
                 if self._is_busy():
                     return
@@ -1829,6 +2160,8 @@ def _build_qt_classes() -> tuple[type[Any], type[Any]]:
                         title_dir,
                         Path(cover_txt),
                         logo_path,
+                        overlay_logo_on_icon=overlay_icon,
+                        overlay_logo_on_pic0=overlay_pic0,
                         progress_cb=emit,
                     )
 
@@ -1843,6 +2176,8 @@ def _build_qt_classes() -> tuple[type[Any], type[Any]]:
             opts = ArtworkOptions(
                 cover_image=Path(cover_txt),
                 logo_image=logo_path,
+                overlay_logo_on_icon=overlay_icon,
+                overlay_logo_on_pic0=overlay_pic0,
             )
             try:
                 generate_dkb_artwork(sce_sys, options=opts)
@@ -1989,6 +2324,349 @@ def _build_qt_classes() -> tuple[type[Any], type[Any]]:
                 "(saves/user_<uid>/ protected)."
             )
 
+        def _on_detect_installed(self, *, silent: bool = False) -> None:
+            if self._is_busy():
+                return
+            host = self.ip_edit.text().strip()
+            if not host:
+                if not silent:
+                    self._select_page(2)
+                    QMessageBox.warning(self, TITLE_ID, UI_STRINGS[self._lang]["err_no_ip"])
+                return
+            port = int(self.port_spin.value())
+            self._set_busy(True, label=f"Detect {TITLE_ID}...")
+
+            def _do_detect(emit: Callable[[int, str], None]) -> InstalledTitleInfo | None:
+                emit(40, f"[ps5] Scanning PS5 drives for {TITLE_ID}...")
+                return detect_installed_title(host, port)
+
+            def _done(info: InstalledTitleInfo | None) -> None:
+                self._set_busy(False)
+                self._installed_info = info
+                if info is not None:
+                    self._storage_root = info.storage_root
+                    idx = self.storage_combo.findData(self._storage_root)
+                    if idx >= 0:
+                        self.storage_combo.setCurrentIndex(idx)
+                    self._log(
+                        f"[ps5] Auto-detected existing {info.title_id} at {info.title_root} "
+                        f"(appmeta={'yes' if info.has_appmeta else 'no'}, ffpkg={'yes' if info.has_ffpkg else 'no'})."
+                    )
+                elif not silent:
+                    self._log(f"[ps5] {TITLE_ID} not found on connected PS5 drives.")
+                self._apply_lang()
+                self._refresh_tree()
+
+            self._worker = TaskWorker(_do_detect)
+            self._worker.progress.connect(self._on_progress)
+            self._worker.finished_ok.connect(_done)
+            self._worker.cancelled.connect(self._on_build_cancelled)
+            self._worker.failed.connect(self._on_task_failed)
+            self._worker.start()
+
+        def _on_push_art_to_ps5(self) -> None:
+            self._push_incremental_update(update_eboot=False, update_artwork=True, update_ini=False)
+
+        def _on_push_update(self) -> None:
+            self._push_incremental_update(
+                update_eboot=self.chk_upd_eboot.isChecked(),
+                update_artwork=self.chk_upd_art.isChecked(),
+                update_ini=self.chk_upd_ini.isChecked(),
+            )
+
+        def _push_incremental_update(
+            self,
+            *,
+            update_eboot: bool,
+            update_artwork: bool,
+            update_ini: bool,
+        ) -> None:
+            if self._is_busy():
+                return
+            host = self.ip_edit.text().strip()
+            dry_run = self.chk_dry_run.isChecked()
+            if not dry_run and not host:
+                self._select_page(2)
+                QMessageBox.warning(self, TITLE_ID, UI_STRINGS[self._lang]["err_no_ip"])
+                return
+            title_dir = self._resolve_title_dir(is_win32=sys.platform == "win32")
+            port = int(self.port_spin.value())
+            storage_root = (
+                self._installed_info.storage_root
+                if self._installed_info is not None
+                else self._current_storage_root()
+            )
+            self._set_busy(True, label=f"Update {TITLE_ID}...")
+
+            def _do_upd(emit: Callable[[int, str], None]) -> Any:
+                target_root = storage_root
+                if not dry_run and self._installed_info is None:
+                    emit(15, f"[ps5] Auto-detecting {TITLE_ID} on {host}:{port}...")
+                    detected = detect_installed_title(host, port)
+                    if detected is not None:
+                        target_root = detected.storage_root
+                        emit(30, f"[ps5] Found {TITLE_ID} at {detected.title_root} — sending incremental update...")
+                return deploy_title_update(
+                    host,
+                    port,
+                    title_dir,
+                    storage_root=target_root,
+                    update_eboot=update_eboot,
+                    update_artwork=update_artwork,
+                    update_ini=update_ini,
+                    sync_appmeta=True,
+                    dry_run=dry_run,
+                    progress_cb=lambda m: emit(65, m),
+                )
+
+            self._worker = TaskWorker(_do_upd)
+            self._worker.progress.connect(self._on_progress)
+            self._worker.finished_ok.connect(self._on_deploy_done)
+            self._worker.cancelled.connect(self._on_build_cancelled)
+            self._worker.failed.connect(self._on_task_failed)
+            self._worker.start()
+
+        def _on_refresh_saves(self) -> None:
+            if self._is_busy():
+                return
+            host = self.ip_edit.text().strip()
+            if not host:
+                self._select_page(2)
+                QMessageBox.warning(self, TITLE_ID, UI_STRINGS[self._lang]["err_no_ip"])
+                return
+            port = int(self.port_spin.value())
+            storage_root = self._current_storage_root()
+            self._set_busy(True, "Scanning PS5 save profiles...")
+            self._worker = TaskWorker(
+                lambda _emit: list_remote_save_profiles(host, port, storage_root=storage_root)
+            )
+            self._worker.progress.connect(self._on_progress)
+            self._worker.finished_ok.connect(self._on_refresh_saves_done)
+            self._worker.cancelled.connect(self._on_build_cancelled)
+            self._worker.failed.connect(self._on_task_failed)
+            self._worker.start()
+
+        def _on_refresh_saves_done(self, profiles: Any) -> None:
+            self._set_busy(False)
+            storage_root = self._current_storage_root()
+            self.saves_profile_combo.clear()
+            if not profiles:
+                self.saves_profile_combo.addItem("default (empty)", "default")
+                self._log(f"[saves] No existing saves found under {storage_root}/{DATA_SLUG}/saves/.")
+                return
+            for p in profiles:
+                self.saves_profile_combo.addItem(p.label(), p.name)
+            self._log(f"[saves] Detected {len(profiles)} save profile(s) on PS5.")
+
+        def _on_export_save(self) -> None:
+            if self._is_busy():
+                return
+            host = self.ip_edit.text().strip()
+            if not host:
+                self._select_page(2)
+                QMessageBox.warning(self, TITLE_ID, UI_STRINGS[self._lang]["err_no_ip"])
+                return
+            profile = str(self.saves_profile_combo.currentData() or "default")
+            safe_prof = profile.replace("(", "").replace(")", "")
+            default_zip = str(Path.home() / f"{DATA_SLUG}-{safe_prof}-save.zip")
+            out_file, _ = QFileDialog.getSaveFileName(
+                self, UI_STRINGS[self._lang]["btn_export_save"], default_zip, "ZIP Archive (*.zip)"
+            )
+            if not out_file:
+                return
+            port = int(self.port_spin.value())
+            storage_root = self._current_storage_root()
+            self._set_busy(True, f"Exporting PS5 save ({profile})...")
+            self._worker = TaskWorker(
+                lambda emit: export_saves_from_ps5(
+                    host,
+                    port,
+                    Path(out_file),
+                    profile=profile,
+                    storage_root=storage_root,
+                    progress_cb=lambda m: emit(50, m),
+                )
+            )
+            self._worker.progress.connect(self._on_progress)
+            self._worker.finished_ok.connect(
+                lambda r: (self._set_busy(False), self._log(f"[ok] Save exported -> {r['out_path']} ({r['files']} files)"))
+            )
+            self._worker.cancelled.connect(self._on_build_cancelled)
+            self._worker.failed.connect(self._on_task_failed)
+            self._worker.start()
+
+        def _do_import_save(self, src_path: Path) -> None:
+            if self._is_busy():
+                return
+            host = self.ip_edit.text().strip()
+            if not host:
+                self._select_page(2)
+                QMessageBox.warning(self, TITLE_ID, UI_STRINGS[self._lang]["err_no_ip"])
+                return
+            ans = QMessageBox.question(
+                self,
+                TITLE_ID,
+                UI_STRINGS[self._lang]["saves_confirm_import"],
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+            profile = str(self.saves_profile_combo.currentData() or "default")
+            port = int(self.port_spin.value())
+            storage_root = self._current_storage_root()
+            self._set_busy(True, f"Importing save -> PS5 ({profile})...")
+            self._worker = TaskWorker(
+                lambda emit: import_saves_to_ps5(
+                    host,
+                    port,
+                    src_path,
+                    profile=profile,
+                    storage_root=storage_root,
+                    progress_cb=lambda m: emit(50, m),
+                )
+            )
+            self._worker.progress.connect(self._on_progress)
+            self._worker.finished_ok.connect(
+                lambda r: (
+                    self._set_busy(False),
+                    self._log(
+                        f"[ok] Save imported -> {r['remote_dir']} ({r['files']} files"
+                        + (f", backup: {r['backup_zip']})" if r.get("backup_zip") else ")")
+                    ),
+                )
+            )
+            self._worker.cancelled.connect(self._on_build_cancelled)
+            self._worker.failed.connect(self._on_task_failed)
+            self._worker.start()
+
+        def _on_import_save_zip(self) -> None:
+            zip_file, _ = QFileDialog.getOpenFileName(
+                self, UI_STRINGS[self._lang]["btn_import_save_zip"], str(Path.home()), "ZIP Archive (*.zip)"
+            )
+            if zip_file:
+                self._do_import_save(Path(zip_file))
+
+        def _on_import_save_dir(self) -> None:
+            folder = QFileDialog.getExistingDirectory(
+                self, UI_STRINGS[self._lang]["btn_import_save_dir"], str(Path.home())
+            )
+            if folder:
+                self._do_import_save(Path(folder))
+
+        def _toggle_upd_card(self) -> None:
+            self._upd_expanded = not self._upd_expanded
+            self._upd_body.setVisible(self._upd_expanded)
+            t = UI_STRINGS[self._lang]
+            self.btn_toggle_upd.setText(f"{'▾' if self._upd_expanded else '▸'}  {t['card_update_title']}")
+
+        def _toggle_saves_card(self) -> None:
+            self._saves_expanded = not self._saves_expanded
+            self._saves_body.setVisible(self._saves_expanded)
+            t = UI_STRINGS[self._lang]
+            self.btn_toggle_saves.setText(f"{'▾' if self._saves_expanded else '▸'}  {t['card_saves_title']}")
+
+        def _toggle_bug_card(self) -> None:
+            self._bug_expanded = not self._bug_expanded
+            self._bug_body.setVisible(self._bug_expanded)
+            t = UI_STRINGS[self._lang]
+            self.btn_toggle_bug.setText(f"{'▾' if self._bug_expanded else '▸'}  {t['card_bug_title']}")
+
+        def _refresh_bug_imgs_label(self) -> None:
+            t = UI_STRINGS[self._lang]
+            if not self._bug_images:
+                self.lbl_bug_imgs.setText(t["lbl_bug_no_imgs"])
+            else:
+                names = ", ".join(p.name for p in self._bug_images[:3])
+                if len(self._bug_images) > 3:
+                    names += f" (+{len(self._bug_images) - 3})"
+                self.lbl_bug_imgs.setText(f"{t['lbl_bug_imgs_count'].format(n=len(self._bug_images))}: {names}")
+
+        def _on_bug_add_imgs(self) -> None:
+            files, _ = QFileDialog.getOpenFileNames(
+                self,
+                UI_STRINGS[self._lang]["btn_bug_add_imgs"],
+                str(Path.home()),
+                "Images (*.png *.jpg *.jpeg *.webp)",
+            )
+            if files:
+                existing = {p.resolve() for p in self._bug_images}
+                for f in files:
+                    p = Path(f)
+                    if p.is_file() and p.resolve() not in existing:
+                        self._bug_images.append(p)
+                        existing.add(p.resolve())
+                self._refresh_bug_imgs_label()
+
+        def _on_bug_clear_imgs(self) -> None:
+            self._bug_images.clear()
+            self._refresh_bug_imgs_label()
+
+        def _on_create_bug_report(self, *, open_github: bool) -> None:
+            if self._is_busy():
+                return
+            host = self.ip_edit.text().strip()
+            port = int(self.port_spin.value())
+            storage_root = self._current_storage_root()
+            title_dir = self._resolve_title_dir(is_win32=sys.platform == "win32")
+            out_dir = title_dir / "bug_reports"
+            title = self.bug_title_edit.text().strip()
+            description = self.bug_desc_edit.toPlainText().strip()
+            screenshots = list(self._bug_images)
+            console_text = self.log_box.toPlainText()
+            deploy_mode = "ffpkg" if self.chk_ffpkg.isChecked() else "loose"
+            resolution = f"{self.res_combo.currentText()} @ {int(self.fps_combo.currentData() or 60)}Hz"
+            frame_gen = self.fg_combo.currentText()
+
+            self._set_busy(True, "Collecting PS5 logs & building diagnostic .zip...")
+            self._worker = TaskWorker(
+                lambda emit: create_bug_report_bundle(
+                    out_dir=out_dir,
+                    title=title,
+                    description=description,
+                    images=screenshots,
+                    ps5_host=host or None,
+                    ps5_port=port,
+                    storage_root=storage_root,
+                    builder_log_text=console_text,
+                    config_summary={
+                        "Deploy Mode": deploy_mode,
+                        "Resolution": resolution,
+                        "FrameGen": frame_gen,
+                    },
+                    progress_cb=lambda m: emit(50, m),
+                )
+            )
+            self._worker.progress.connect(self._on_progress)
+            self._worker.finished_ok.connect(
+                lambda res: self._on_bug_report_done(res, open_github=open_github)
+            )
+            self._worker.cancelled.connect(self._on_build_cancelled)
+            self._worker.failed.connect(self._on_task_failed)
+            self._worker.start()
+
+        def _on_bug_report_done(self, result: Any, *, open_github: bool) -> None:
+            self._set_busy(False)
+            zip_path = result.zip_path
+            self._log(
+                f"[bug] Bundle ready: {zip_path} "
+                f"(ps5_logs={len(result.collected_logs)}, screenshots={len(result.attached_images)})"
+            )
+            open_folder_in_file_manager(zip_path.parent)
+            if open_github:
+                if open_url_in_browser(result.issue_url):
+                    self._log(f"[bug] Opened GitHub Issue in browser -> {result.issue_url[:96]}...")
+                else:
+                    QDesktopServices.openUrl(QUrl(result.issue_url))
+            QMessageBox.information(
+                self,
+                TITLE_ID,
+                UI_STRINGS[self._lang]["bug_done_msg"].format(
+                    zip_path=str(zip_path),
+                    logs=len(result.collected_logs),
+                    imgs=len(result.attached_images),
+                ),
+            )
+
         def _on_build(self, *, deploy_after: bool) -> None:
             if self._is_busy():
                 return
@@ -2000,7 +2678,7 @@ def _build_qt_classes() -> tuple[type[Any], type[Any]]:
                 return
             cover_txt = self.cover_edit.text().strip()
             logo_txt = self.logo_edit.text().strip()
-            if not (cover_txt and Path(cover_txt).is_file() and logo_txt and Path(logo_txt).is_file()):
+            if not (cover_txt and Path(cover_txt).is_file()):
                 self._select_page(1)
                 self._log(f"[warn] {UI_STRINGS[self._lang]['err_need_cover_logo']}")
                 QMessageBox.warning(self, TITLE_ID, UI_STRINGS[self._lang]["err_need_cover_logo"])
@@ -2028,7 +2706,13 @@ def _build_qt_classes() -> tuple[type[Any], type[Any]]:
             port = int(self.port_spin.value())
             force = self.chk_force.isChecked()
             dry_run = self.chk_dry_run.isChecked()
-            artwork_opts = ArtworkOptions(cover_image=Path(cover_txt), logo_image=Path(logo_txt))
+            logo_path = Path(logo_txt) if (logo_txt and Path(logo_txt).is_file()) else None
+            artwork_opts = ArtworkOptions(
+                cover_image=Path(cover_txt),
+                logo_image=logo_path,
+                overlay_logo_on_icon=self.chk_logo_icon.isChecked(),
+                overlay_logo_on_pic0=self.chk_logo_pic0.isChecked(),
+            )
             self._set_busy(True, label="PS5 Build...")
             cancel_req = self._cancel_req
 
@@ -2058,8 +2742,10 @@ def _build_qt_classes() -> tuple[type[Any], type[Any]]:
                         include_prompts=include_prompts,
                         prompts_layout=layout,
                         include_shaders=include_shaders,
-                        cover_image=Path(cover_txt),
-                        logo_image=Path(logo_txt),
+                        cover_image=artwork_opts.cover_image,
+                        logo_image=artwork_opts.logo_image,
+                        overlay_logo_on_icon=artwork_opts.overlay_logo_on_icon,
+                        overlay_logo_on_pic0=artwork_opts.overlay_logo_on_pic0,
                         pack_ffpkg=False,
                         progress_cb=lambda pct, m: emit(int(pct * scale), m),
                         cancel_request=cancel_req,
