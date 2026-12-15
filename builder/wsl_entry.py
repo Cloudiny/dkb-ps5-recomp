@@ -158,7 +158,8 @@ def dispatch(action: str, options: dict[str, Any]) -> Any:
     if "Microsoft.NETCore.App" not in runtimes:
         raise RuntimeError("Offline Linux image is missing .NET runtime.")
 
-    sdk = options.get("sdk_dir") or installed_sdk()
+    universal_sdk = os.environ.get("PS5_UNIVERSAL_SDK_DIR", "").strip()
+    sdk = options.get("sdk_dir") or (Path(universal_sdk) if universal_sdk else None) or installed_sdk()
     if sdk is None:
         raise RuntimeError("Bundled PS5 SDK is missing. Extract the entire release ZIP.")
     options["sdk_dir"] = sdk

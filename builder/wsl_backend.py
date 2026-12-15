@@ -20,10 +20,10 @@ from builder.build_cancel import CANCELLED_PREFIX, BuildCancelled
 
 RESULT = "DKB_RESULT "
 PROGRESS = "DKB_PROGRESS "
-DISTRO = "PS5DkbBuilder-v2"
-USER = "dkb"
-MARKER = "dkb-builder-image-v2"
-MARKER_PATH = "/etc/dkb-builder-image"
+DISTRO = os.environ.get("PS5_UNIVERSAL_WSL_DISTRO", "").strip() or "PS5DkbBuilder-v2"
+USER = os.environ.get("PS5_UNIVERSAL_WSL_USER", "").strip() or "dkb"
+MARKER = os.environ.get("PS5_UNIVERSAL_WSL_MARKER", "").strip() or "dkb-builder-image-v2"
+MARKER_PATH = os.environ.get("PS5_UNIVERSAL_WSL_MARKER_PATH", "").strip() or "/etc/dkb-builder-image"
 ROOTFS = "wsl-rootfs.tar"
 
 _WSL_UNC_RE = re.compile(r"^[\\/]{2}(wsl\$|wsl\.localhost)[\\/]([^\\/]+)", re.IGNORECASE)

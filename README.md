@@ -54,7 +54,9 @@ git clone https://github.com/Cloudiny/dkb-ps5-recomp.git && cd dkb-ps5-recomp
 ```
 
 - **Portable (`--bundle-sdk`) vs. Lightweight AppImage:** Without `--bundle-sdk`, `PS5DkbBuilder` locates `third_party/ps5-sdk/` in the cloned repository directory alongside `out/`. Passing **`--bundle-sdk`** embeds the entire PS5 SDK inside the `.AppImage` so the binary works standalone anywhere, even after deleting the source checkout (`[Bundled]` in the Builder UI).
-- **Prebuilt Releases (`v0.4.2`):** Download either `PS5DkbBuilder-v0.4.2-linux-x64.AppImage` (Linux x64) or `PS5DkbBuilder-v0.4.2-windows-x64.zip` (Windows 10/11 x64 portable GUI) from the [Releases](https://github.com/Cloudiny/dkb-ps5-recomp/releases) page.
+- **Prebuilt Releases (`v0.4.2`):**
+  - **Windows 10 / 11 (Universal Hub):** Download and launch **[`PS5RecompHub` (`Cloudiny/ps5-recomp-windows`)](https://github.com/Cloudiny/ps5-recomp-windows/releases)** — one shared offline WSL2 + `ps5-kit-v1` hub for all Cloudiny PS5 ports. Select **`PPSA99200` — Donkey Kong Bananza** and click **Launch →** (automatically downloads and SHA-256-verifies this repository's `.AppImage`).
+  - **Linux (`x86_64`):** Download `PS5DkbBuilder-v0.4.2-linux-x64.AppImage` from the [Releases](https://github.com/Cloudiny/dkb-ps5-recomp/releases) page (or launch it through [`PS5RecompHub`](https://github.com/Cloudiny/ps5-recomp-windows/releases)).
 
 ---
 
@@ -196,12 +198,12 @@ The `PS5DkbBuilder` desktop GUI follows the clean **3-Page PS5 Builder architect
 - **Startup `PS5ConnectDialog`:** Prompts on launch to connect to your PS5 over `ftpsrv` (`Connect Now`) and auto-detects mounted PS5 storage drives (`/data`, `/mnt/ext1`, `/mnt/ext0`, `/mnt/usb0`), or lets you work offline (`Continue Offline`). Pass `--no-modal` (or set `DKB_GUI_NO_MODAL=1`) to skip the startup dialog.
 - **Decrypted-Only GUI Policy:** The GUI accepts **only decrypted game inputs** (an extracted `exefs/` + `romfs/` folder or unencrypted `.nup` / `.nx` / archive) and intentionally provides **no `prod.keys` field** and **rejects encrypted `.xci`/`.nsp` files**. (CLI `--keys` remains available separately for `builder.cli` users.)
 - **Page 1 — `1. Build & Shaders`:** Select your decrypted game source, **PS5 Homebrew SDK (`ps5-kit`)** folder, and output folder; configure resolution (`1920x1080` or `2560x1440`), refresh rate (`60 Hz` / `120 Hz`), optional **AMD FSR 3.1 2x Frame Generation**, DualSense button prompts + layout (`western` / `nintendo`), offline `shader-cache.pack`, and **All-in-One UFS2 `.ffpkg` for ShadowMountPlus** (enabled by default).
-- **Page 2 — `2. PS5 Layout & Art`:** Supply your own local **Cover** and **Logo** images (or fetch a cover from URL) — automatically cropped and encoded to exact PS5 specs (`512x512` `icon0.png` + `4K DX10 BC7` `pic0.dds` / `pic1.dds`, with zero manual sliders and zero bundled artwork). Both Cover and Logo are required before starting a GUI build. Includes a live monospace **Exact PS5 Folder Structure** preview synced to `.ffpkg` vs. loose-folder mode.
-- **Page 3 — `3. Deploy to PS5`:** Configure PS5 IP, FTP port (`2121`), detected PS5 storage target, Dry Run, and Force Re-upload. Uploads either `<storage>/homebrew/PPSA99200.ffpkg` (via `deploy_ffpkg()`) or the loose bundle (via `deploy_full_title()`) while strictly protecting `saves/user_<uid>/`.
+- **Page 2 — `2. PS5 Layout & Art`:** Supply your own local **Cover** image (or fetch a cover from URL) — automatically cropped and encoded to exact PS5 specs (`512x512` 24-bit RGB `icon0.png` + `4K DX10 BC7` `pic0.dds` / `pic1.dds`, with zero bundled artwork). Logo overlays are optional and controlled by opt-in checkboxes. Includes a live monospace **Exact PS5 Folder Structure** preview synced to `.ffpkg` vs. loose-folder mode.
+- **Page 3 — `3. Deploy to PS5`:** Configure PS5 IP, FTP port (`2121`), detected PS5 storage target, Dry Run, and Force Re-upload. Includes auto-detection of existing `PPSA99200` installs, fast incremental updates (`eboot.bin`, `sce_sys/` artwork mirrored to `/user/appmeta/PPSA99200/`, `dkb.ini`), the **Save Game Manager** (Import/Export per-user saves with automatic local backup), and the **Built-in PS5 Log Extractor & GitHub Issue Helper** (100% read-only FTP log capture with automatic IP/username sanitization).
 
-### Windows 10/11 Setup & Usage (`PS5DkbBuilder-v0.4.2-windows-x64.zip`)
+### Windows 10/11 Setup & Usage via Universal Hub (`PS5RecompHub`)
 
-The Windows release archive is a **self-contained offline bundle** — it already includes the Windows GUI (`PS5DkbBuilder.exe`), Python 3.14 + PyQt6, `UFS2Tool.dll`, a private Ubuntu 24.04 WSL2 Linux environment (`wsl-rootfs.tar`), and the open-source PS5 Homebrew SDK (`ps5-kit-v1.tar.zst`).
+Per-game Windows builder ZIPs are deprecated in favor of the single shared offline hub **[`Cloudiny/ps5-recomp-windows`](https://github.com/Cloudiny/ps5-recomp-windows)** (`PS5RecompHub`). This port ships **one lightweight Linux `.AppImage`** (`~12 MB`) that powers **both Linux and Windows 10/11** with 100% feature parity.
 
 #### Prerequisites (Windows 10 2004+ or Windows 11 64-bit)
 1. Enable **WSL2** (one-time setup — no Ubuntu Store app is required):
@@ -214,18 +216,15 @@ The Windows release archive is a **self-contained offline bundle** — it alread
 2. Make sure virtualization (Intel VT-x / AMD-V) is enabled in your PC BIOS/UEFI and you have **>= 30 GB** of free disk space on your local drive.
 
 #### Step-by-Step Usage
-1. Download **`PS5DkbBuilder-v0.4.2-windows-x64.zip`** (and optionally verify it against `PS5DkbBuilder-v0.4.2-windows-x64.zip.sha256` using `certutil -hashfile PS5DkbBuilder-v0.4.2-windows-x64.zip SHA256`).
-2. **Extract the entire ZIP archive** to a short local folder without special characters (for example `C:\PS5DkbBuilder\`). Do **not** run the `.exe` directly from inside the ZIP preview.
-3. Double-click **`PS5DkbBuilder.exe`**.
-   - On launch, you can connect to your PS5 (`ftpsrv` on port `2121`) to auto-detect your PS5 storage drive (`/mnt/ext1`, `/data`, `/mnt/usb0`), or click **Continue Offline**.
-4. Select your **decrypted** *Donkey Kong Bananza* folder on **Page 1**, pick your **Cover** and **Logo** images on **Page 2**, and click **Build PS5** (or **Build + Deploy to PS5**).
-   - On the first build or **Verify Kit**, `PS5DkbBuilder` automatically imports its own isolated private WSL2 distribution (`PS5DkbBuilder-v2` under `%LOCALAPPDATA%\PS5DkbBuilder\wsl`) and unpacks the bundled `ps5-kit-v1` SDK. **It never modifies, exports, or touches any personal Ubuntu, Docker, or Podman WSL distributions.**
-   - All compilation, offline shader translation, 4K BC7 artwork conversion, and `.ffpkg` UFS2 packing run inside the private WSL2 worker with live progress and a **Cancel** button, while FTP deployment runs natively on Windows.
+1. Download and extract **[`PS5RecompHub`](https://github.com/Cloudiny/ps5-recomp-windows/releases)** once (bundles the shared `PS5RecompHub-v2` Ubuntu 24.04 WSL2 distro, verified `ps5-kit-v1` SDK, and embedded Windows Python/PyQt6).
+2. Launch **`PS5RecompHub.exe`**, select **`PPSA99200` — Donkey Kong Bananza**, and click **Launch →**.
+   - `PS5RecompHub` automatically downloads and SHA-256-verifies this repository's `PS5DkbBuilder-*-linux-x64.AppImage`, extracts it inside `PS5RecompHub-v2`, and opens the native `PS5DkbBuilder` GUI on Windows.
+3. Select your **decrypted** *Donkey Kong Bananza* folder on **Page 1**, pick your **Cover** image on **Page 2**, and click **Build PS5** (or **Build + Deploy to PS5**).
+   - All compilation, offline shader translation, 4K BC7 artwork conversion, and `.ffpkg` UFS2 packing run inside the isolated `PS5RecompHub-v2` WSL2 worker with live progress and a **Cancel** button, while FTP deployment runs natively on Windows. **It never modifies, exports, or touches any personal Ubuntu, Docker, or Podman WSL distributions.**
 
 #### Windows Troubleshooting
-- **`The offline WSL filesystem is missing. Extract the complete release ZIP.`**: Make sure you downloaded the full official release ZIP (which includes `wsl/wsl-rootfs.tar`) and extracted **all** folders (`PS5DkbBuilder.exe`, `runtime/`, `project/`, `wsl/`, `sdk/`) together into one directory.
 - **WSL2 fails to start (`0x80370102` / virtualization error)**: Enable Intel VT-x / AMD-V in BIOS and run `wsl --update` in an Administrator PowerShell.
-- **Building the Windows offline ZIP from source**: See [`docs/windows-offline-release.md`](docs/windows-offline-release.md).
+- **Hub issues & setup details**: See [`Cloudiny/ps5-recomp-windows`](https://github.com/Cloudiny/ps5-recomp-windows).
 
 ### Packaging Modes: All-in-One `.ffpkg` (Recommended) vs. Loose-Folder Install
 
