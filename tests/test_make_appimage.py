@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import struct
@@ -64,7 +65,7 @@ def test_stage_appdir_hygiene_and_desktop(tmp_path: Path) -> None:
     assert "DKB_APPIMAGE_ROOT" in apprun_text
     assert "PYTHONDONTWRITEBYTECODE=1" in apprun_text
     assert "builder.cli" in apprun_text
-    assert "builder.gui" in apprun_text
+    assert "builder.gui" not in apprun_text
 
     desktop = appdir / "PS5DkbBuilder.desktop"
     assert desktop.is_file()
@@ -82,17 +83,24 @@ def test_stage_appdir_hygiene_and_desktop(tmp_path: Path) -> None:
     for expected in (
         share_root / "builder" / "__init__.py",
         share_root / "builder" / "cli.py",
-        share_root / "builder" / "gui.py",
         share_root / "builder" / "artwork.py",
         share_root / "builder" / "ftp_deploy.py",
         share_root / "scripts" / "build_dkb_ps5.py",
         share_root / "scripts" / "prepare_ps5_shaders.py",
         share_root / "ps5" / "dkb_platform_ps5.c",
+        share_root / "port_config.json",
         share_root / "docs" / "ps5_vk_caps.json",
         share_root / "LICENSE",
         share_root / "README.md",
     ):
         assert expected.is_file(), f"Missing staged file in AppDir: {expected}"
+
+    assert not (share_root / "builder" / "gui.py").exists(), "Headless AppDir must omit builder/gui.py"
+    cfg = json.loads((share_root / "port_config.json").read_text(encoding="utf-8"))
+    assert cfg["has_gui"] is False
+    assert cfg["headless"] is True
+    assert cfg["supports_framegen"] is True
+    assert cfg["title_id"] == "PPSA99200"
 
     assert not (share_root / "third_party" / "ps5-sdk").exists()
 
@@ -374,3 +382,77 @@ def test_built_appimage_self_check_and_squashfs_hygiene() -> None:
     )
     assert "PPSA99200" in res_check.stdout
     assert "ps5_vk_caps.json" in res_check.stdout
+
+
+def test_wsl_entry_forwards_eboot_only_and_skips_heavy_stages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from builder import cli, ffpkg, game_source, wsl_entry
+
+    title_dir = tmp_path / "out" / "PPSA99200"
+    game_dir = tmp_path / "dump"
+    game_dir.mkdir(parents=True)
+    sdk_dir = tmp_path / "sdk"
+    sdk_dir.mkdir()
+    marker = tmp_path / "marker"
+    marker.write_text(wsl_entry.MARKER + "\n", encoding="ascii")
+    calls: dict[str, object] = {}
+
+    monkeypatch.delenv("DKB_PS5_SDK_SRC", raising=False)
+    monkeypatch.delenv("DKB_WORK_ROOT", raising=False)
+    monkeypatch.delenv("PORT_WORK_ROOT", raising=False)
+    monkeypatch.setattr(wsl_entry.platform, "release", lambda: "5.15.153.1-microsoft-standard-WSL2")
+    monkeypatch.setattr(wsl_entry.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(wsl_entry, "convert", lambda _flag, p: str(p))
+    monkeypatch.setattr(wsl_entry, "IMAGE_MARKER_PATH", marker)
+    monkeypatch.setattr(wsl_entry.shutil, "which", lambda _name: "/usr/bin/true")
+    monkeypatch.setattr(wsl_entry.subprocess, "check_output", lambda *_a, **_kw: "Microsoft.NETCore.App 8.0.0\n")
+    monkeypatch.setattr(wsl_entry, "installed_sdk", lambda: sdk_dir)
+    monkeypatch.setattr(wsl_entry, "verify_ps5_sdk", lambda _sdk: None)
+    monkeypatch.setattr(game_source, "resolve_game_source", lambda raw, **_kw: Path(raw))
+
+    def _fake_run_build_pipeline(**kwargs):
+        calls["build_kwargs"] = kwargs
+        eboot = title_dir / "eboot.bin"
+        eboot.parent.mkdir(parents=True, exist_ok=True)
+        eboot.write_bytes(b"ELF")
+        return eboot
+
+    monkeypatch.setattr(cli, "run_build_pipeline", _fake_run_build_pipeline)
+    monkeypatch.setattr(
+        ffpkg,
+        "build_ffpkg",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("build_ffpkg must not run with eboot_only=True")),
+    )
+
+    out = wsl_entry.dispatch(
+        "build",
+        {
+            "title_dir": str(title_dir),
+            "game_dir": str(game_dir),
+            "eboot_only": True,
+            "include_shaders": True,
+            "include_prompts": True,
+            "pack_ffpkg": True,
+        },
+    )
+    assert out.endswith("eboot.bin")
+    bw = calls["build_kwargs"]
+    assert bw["eboot_only"] is True
+    assert bw["include_shaders"] is False
+    assert bw["include_prompts"] is False
+
+
+def test_ftp_size_quiet_treats_zero_as_missing() -> None:
+    from builder.ftp_deploy import _ftp_size_quiet
+
+    class _FakeFtpZero:
+        def size(self, _path: str) -> int:
+            return 0
+
+    class _FakeFtpReal:
+        def size(self, _path: str) -> int:
+            return 12345
+
+    assert _ftp_size_quiet(_FakeFtpZero(), "/mnt/ext1/homebrew/PPSA99200.ffpkg") is None
+    assert _ftp_size_quiet(_FakeFtpReal(), "/mnt/ext1/homebrew/PPSA99200/eboot.bin") == 12345

@@ -145,6 +145,9 @@ void vk_exec_resolve_targets(VkExec *ex);
 
 typedef struct {
     int active;
+    uint64_t frame;
+    uint32_t teardown_gen;
+    uint32_t scene_gen;
     uint64_t scene_addr;
     uint64_t post_epoch;
     VkImage scene_image;
@@ -160,6 +163,8 @@ typedef struct {
 } VkPreTonemapInfo;
 const VkPreTonemapInfo *vk_exec_pre_tonemap(const VkExec *ex);
 int vk_exec_pre_tonemap_armed(void);
+void vk_exec_pre_tonemap_note_ui(void);
+void vk_exec_pre_tonemap_exit_log(void);
 void vk_exec_draw_reset_dof2(void);
 void vk_exec_draw_replay_dof2(VkExec *ex);
 void vk_exec_draw_fallback_dof2(VkExec *ex);
@@ -367,3 +372,7 @@ void vk_exec_draw_binds_dirty(VkExec *ex);
 // read (vk_exec_draw_slice_view) while the replay thread copies twins for later passes.
 int vk_exec_draw_twins_copy(struct VkExec *ex, const uint32_t *ids, int n, uint32_t *gone);
 void vk_exec_draw_twins_snap(struct VkExec *ex, int snap, int copied);
+
+// Pre-filter for pre_dlss_scan (vk_exec.c): 0 if prog is known not to be a compute upscaler candidate (no CS stage or
+// its cached compute pipeline bindings do not match 1 sampled texture at slot 0 and 1 written image at slot 1).
+int vk_exec_draw_cs_upscaler_candidate(const prog_t *prog);

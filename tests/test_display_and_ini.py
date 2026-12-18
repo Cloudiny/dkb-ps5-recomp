@@ -258,7 +258,10 @@ def test_gen_ps5_dkb_ini_variants_are_valid_for_cfg_c(
     assert kv["GPL"] == "0"
     assert kv["PIPE_SYNC"] == "0"
     assert kv["FEEDBACK"] == "restart"
-    assert kv["REPLAY_THREADS"] == "0"
+    assert kv["REPLAY_THREADS"] == "3"
+    assert kv["ZSTD_NATIVE"] == "1"
+    assert kv["DRAW_DISTANCE"] == "75"
+    assert kv["SMAA"] == "fxaa"
     assert kv["ASTC_BC"] == "1"
     assert kv["ASTC_BC1"] == "1"
     assert kv["VK_SUBGROUP_PIN"] == "1"
@@ -432,6 +435,9 @@ def test_ps5_default_ini_is_1440p_no_splash_and_menu_has_no_pc_controls() -> Non
         '"DKB_FSR3_SHARPNESS"',
         '"DKB_LOD_BIAS"',
         '"DKB_REPLAY_THREADS"',
+        '"DKB_DRAW_DISTANCE"',
+        '"DKB_SMAA"',
+        '"DKB_ZSTD_NATIVE"',
         '"DKB_FOV"',
         '"DKB_COOP"',
         '"DKB_GYRO_CALIBRATION"',
@@ -445,7 +451,10 @@ def test_ps5_default_ini_is_1440p_no_splash_and_menu_has_no_pc_controls() -> Non
         'cfg_set("DKB_FSR3_SHADING_CHANGE", "100")',
         'cfg_set("DKB_LOD_BIAS", "amd")',
         'cfg_set("DKB_MUTEX_SPIN", "0")',
-        'cfg_set("DKB_REPLAY_THREADS", "0")',
+        'cfg_set("DKB_REPLAY_THREADS", "3")',
+        'cfg_set("DKB_DRAW_DISTANCE", "75")',
+        'cfg_set("DKB_SMAA", "fxaa")',
+        'cfg_set("DKB_ZSTD_NATIVE", "1")',
     ):
         assert token in menu_cpp, f"Missing expected v0.6.0 menu token in dkb_menu_ps5.cpp: {token}"
 

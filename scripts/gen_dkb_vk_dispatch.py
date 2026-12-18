@@ -102,10 +102,13 @@ def collect_needed_vk_symbols(
     """Collect all Vulkan symbols referenced by runtime sources, VMA, and WSI essentials."""
     needed: set[str] = set(ESSENTIAL_VK_SYMBOLS)
     scan_files: list[Path] = []
+    excluded = {"vk_dlssg.cpp", "vk_xess.c", "vk_fsr4fi.c"}
     if runtime_dir.is_dir():
-        scan_files.extend(sorted(runtime_dir.glob("vk_*.c")))
         scan_files.extend(
-            p for p in sorted(runtime_dir.glob("vk_*.cpp")) if p.name != "vk_dlssg.cpp"
+            p for p in sorted(runtime_dir.glob("vk_*.c")) if p.name not in excluded
+        )
+        scan_files.extend(
+            p for p in sorted(runtime_dir.glob("vk_*.cpp")) if p.name not in excluded
         )
         ui_dir = runtime_dir / "ui"
         if ui_dir.is_dir():

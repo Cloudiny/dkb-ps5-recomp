@@ -8,6 +8,7 @@
 #include <time.h>
 
 #include "cfg.h"
+#include "fsr4fi_plan.h"
 #include "host.h"
 #include "vk.h"
 #include "vk_dlssg.h"
@@ -259,6 +260,17 @@ static int create_instance(void) {
                                .flags = flags,
                                .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext,
                                .enabledLayerCount = validate ? 1 : 0, .ppEnabledLayerNames = layers};
+#ifndef _WIN32
+    {   // RADV offers what the FSR 4 passes' shaders declare only with this option (fsr4fi_plan.h)
+        char now[256];   // plat_getenv leaves it empty for a longer value, which would then be overwritten
+        now[0] = 0;
+        plat_getenv("radv_cooperative_matrix2_nv", now, sizeof now);
+        if (fsr4fi_sets_radv_option(vk_fsr4fi_wants_cooperative_matrix(), now) &&
+            plat_setenv("radv_cooperative_matrix2_nv", "true"))
+            rt_log("vk: frame_gen_by = fsr4: radv_cooperative_matrix2_nv=true set for this run, so that RADV lists "
+                   "VK_NV_cooperative_matrix2 (other drivers do not read it)");
+    }
+#endif
     rdoc_init();
     VkResult r = vkCreateInstance(&ci, NULL, &g_vk.instance);
     if (r != VK_SUCCESS) { rt_log("vk: vkCreateInstance failed (%d); is a Vulkan 1.3 driver installed?", (int)r); return 0; }
@@ -462,8 +474,24 @@ typedef struct {
     VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pei;
     VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT lrs;
     VkPhysicalDeviceDescriptorBufferFeaturesEXT dbuf;
+    VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mdt;
+#ifdef VK_KHR_cooperative_matrix
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop;
+#endif
+#ifdef VK_NV_cooperative_matrix2
+    VkPhysicalDeviceCooperativeMatrix2FeaturesNV coop2;
+#endif
+#ifdef VK_EXT_shader_float8
+    VkPhysicalDeviceShaderFloat8FeaturesEXT float8;
+#endif
+#ifdef VK_EXT_shader_image_atomic_int64
+    VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT image_int64;
+#endif
 #ifdef VK_AMD_anti_lag
     VkPhysicalDeviceAntiLagFeaturesAMD antilag;
+#endif
+#ifdef VK_NV_low_latency2
+    VkPhysicalDevicePresentIdFeaturesKHR present_id;
 #endif
 } FeatureChain;
 
@@ -472,7 +500,7 @@ static int create_device(void) {
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, NULL);
     VkExtensionProperties *ep = calloc(ne ? ne : 1, sizeof *ep);
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, ep);
-    enum { EXT_MAX = 51 };   // the last slot stays free for FSR 4's optional compute derivatives
+    enum { EXT_MAX = 55 };   // the last slot stays free for FSR 4's optional compute derivatives
     const char *ext[EXT_MAX];
     uint32_t n_ext = 0;
     for (size_t i = 0; i < sizeof k_required_ext / sizeof *k_required_ext; i++) ext[n_ext++] = k_required_ext[i];
@@ -541,6 +569,45 @@ static int create_device(void) {
         }
         else vk_fsr4_descriptor_buffer(0);
     }
+    // Intel XeSS (vk_xess.c, upscaler = xess) asks for mutable descriptor types; enabled wherever the device has them,
+    // so the upscaler can be chosen while the game runs (nothing of ours uses them). Windows only, as XeSS is.
+#ifdef _WIN32
+    if (has_ext(ep, ne, VK_EXT_MUTABLE_DESCRIPTOR_TYPE_EXTENSION_NAME)) {
+        ext[n_ext++] = VK_EXT_MUTABLE_DESCRIPTOR_TYPE_EXTENSION_NAME;
+        CHAIN(mdt, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT);
+    }
+#endif
+    // frame_gen_by = fsr4 as the game starts (vk_fsr4fi.c): the passes of AMD's frame generation multiply cooperative
+    // matrices, so the extension and its feature are enabled, and only then: nothing else here uses them. The three
+    // after it are what the pack's shaders may also declare (conversions between matrix types, 8-bit float matrices, a
+    // 64-bit integer image); each is enabled where the driver has it, and vk_fsr4fi.c refuses a pack whose shaders
+    // declare one the device was made without (fsr4fi_has below).
+    int has_coop = 0;
+#ifdef VK_KHR_cooperative_matrix
+    if (vk_fsr4fi_wants_cooperative_matrix() && has_ext(ep, ne, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) {
+        has_coop = 1;
+        ext[n_ext++] = VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
+        CHAIN(coop, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR);
+#ifdef VK_NV_cooperative_matrix2
+        if (has_ext(ep, ne, VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME)) {
+            ext[n_ext++] = VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME;
+            CHAIN(coop2, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_2_FEATURES_NV);
+        }
+#endif
+#ifdef VK_EXT_shader_float8
+        if (has_ext(ep, ne, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME)) {
+            ext[n_ext++] = VK_EXT_SHADER_FLOAT8_EXTENSION_NAME;
+            CHAIN(float8, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT);
+        }
+#endif
+#ifdef VK_EXT_shader_image_atomic_int64
+        if (has_ext(ep, ne, VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME)) {
+            ext[n_ext++] = VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME;
+            CHAIN(image_int64, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT);
+        }
+#endif
+    }
+#endif
     if (has_ext(ep, ne, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) { g_vk.has_memory_budget = 1; ext[n_ext++] = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME; }
     if (vk_hdr_wanted() && has_ext(ep, ne, VK_EXT_HDR_METADATA_EXTENSION_NAME)) {   // the display's peak (vk_hdr_metadata)
         g_vk.has_hdr_metadata = 1;
@@ -575,6 +642,16 @@ static int create_device(void) {
         CHAIN(antilag, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD);
     }
 #endif
+#ifdef VK_NV_low_latency2
+    // NVIDIA Reflex (vk_reflex.c): the same, with the present ids it marks each present by.
+    int has_reflex_ext = n_ext < 44 && has_ext(ep, ne, VK_NV_LOW_LATENCY_2_EXTENSION_NAME) &&
+                         has_ext(ep, ne, VK_KHR_PRESENT_ID_EXTENSION_NAME);
+    if (has_reflex_ext) {
+        ext[n_ext++] = VK_NV_LOW_LATENCY_2_EXTENSION_NAME;
+        ext[n_ext++] = VK_KHR_PRESENT_ID_EXTENSION_NAME;
+        CHAIN(present_id, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR);
+    }
+#endif
     // Graphics pipeline library: chained last so it can be dropped again when vk_caps_gpl declines it.
     void **gpl_link = NULL;
     if (has_ext(ep, ne, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) && has_ext(ep, ne, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME)) {
@@ -588,6 +665,10 @@ static int create_device(void) {
     vkGetPhysicalDeviceFeatures2(g_vk.phys, &c->f2);
 #ifdef VK_AMD_anti_lag
     g_vk.has_anti_lag = has_antilag_ext && c->antilag.antiLag;
+#endif
+#ifdef VK_NV_low_latency2
+    g_vk.has_low_latency2 = has_reflex_ext && c->present_id.presentId;
+    vk_reflex_device_created();   // the state of an earlier device is dropped
 #endif
     vk_caps_driver(g_vk.phys);
     vk_caps_features(&c->f2.features);
@@ -651,6 +732,33 @@ static int create_device(void) {
     if (g_vk.has_address_binding_report && !c->abr.reportAddressBinding) g_vk.has_address_binding_report = 0;
     if (g_vk.has_pipeline_exec_info && !c->pei.pipelineExecutableInfo) g_vk.has_pipeline_exec_info = 0;
     g_vk.has_buffer_device_address = c->f12.bufferDeviceAddress;
+    g_vk.has_cooperative_matrix = 0;
+#ifdef VK_KHR_cooperative_matrix
+    g_vk.has_cooperative_matrix = has_coop && c->coop.cooperativeMatrix;
+#endif
+    (void)has_coop;
+    // What the FSR 4 passes' shaders may need (vk.h fsr4fi_has): the chain enables everything the driver filled in, so
+    // a feature is on when it is set here. The extension structures are zero unless they were chained above.
+    memset(&g_vk.fsr4fi_has, 0, sizeof g_vk.fsr4fi_has);
+    g_vk.fsr4fi_has.vulkan_memory_model = !!c->f12.vulkanMemoryModel;
+    g_vk.fsr4fi_has.float16 = !!c->f12.shaderFloat16;
+    g_vk.fsr4fi_has.int8 = !!c->f12.shaderInt8;
+    g_vk.fsr4fi_has.int64 = !!h->shaderInt64;
+    g_vk.fsr4fi_has.variable_pointers_storage_buffer = !!c->f11.variablePointersStorageBuffer;
+    g_vk.fsr4fi_has.variable_pointers = !!c->f11.variablePointers;
+    g_vk.fsr4fi_has.write_without_format = !!h->shaderStorageImageWriteWithoutFormat;
+    g_vk.fsr4fi_has.buffer_int64_atomics = !!c->f12.shaderBufferInt64Atomics;
+    g_vk.fsr4fi_has.shared_int64_atomics = !!c->f12.shaderSharedInt64Atomics;
+#ifdef VK_EXT_shader_image_atomic_int64
+    g_vk.fsr4fi_has.image_int64_atomics = !!c->image_int64.shaderImageInt64Atomics;
+#endif
+#ifdef VK_NV_cooperative_matrix2
+    g_vk.fsr4fi_has.coop_conversions = !!c->coop2.cooperativeMatrixConversions;
+    g_vk.fsr4fi_has.coop_flexible = !!c->coop2.cooperativeMatrixFlexibleDimensions;
+#endif
+#ifdef VK_EXT_shader_float8
+    g_vk.fsr4fi_has.float8_coop = !!c->float8.shaderFloat8CooperativeMatrix;
+#endif
     g_vk.has_astc_ldr = h->textureCompressionASTC_LDR;
     {
         const char *e = cfg_get("DKB_FEEDBACK");
@@ -737,13 +845,16 @@ static long g_errors_total;     // outlives the device so the probe can print it
 
 static void destroy_all(void) {
     vk_present_release();
+    vk_reflex_release();   // its semaphore goes with the device, once the present side is gone
     if (g_vk.device) vkDeviceWaitIdle(g_vk.device);
     if (g_vk.device) vk_clear_shutdown(g_vk.device);
     if (g_vk.device) vk_dlss_release();
     if (g_vk.device) vk_sidecar_release();
+    if (g_vk.device) vk_gtao_release();   // DKB_AO's passes (vk_gtao.c)
     if (g_vk.device) vk_fsr_destroy();   // the window scaling's passes, which FSR 3.1's RCAS shares (vk_fsr.c)
     if (g_vk.device) vk_fsr3_release();
     if (g_vk.device) vk_fsr4_release();
+    if (g_vk.device) vk_xess_release();
     if (g_vk.device) vk_objmv_release();   // DKB_OBJMV's motion pass
     if (g_vk.device) vk_astc_release();
     if (g_vk.device) vk_crumbs_release();
@@ -801,14 +912,17 @@ static const char *fault_address_type(VkDeviceFaultAddressTypeEXT t) {
 }
 
 // The query runs once per process. Threads that hit the loss at the same time wait on the lock until it is logged, so
-// none of them reaches its rt_fatal and ends the process before the report is written.
+// none of them reaches its rt_fatal and ends the process before the report is written. VK_ERROR_UNKNOWN is reported
+// the same way: AMD's Windows driver returns it from vkQueueSubmit2 once it has reset a hung GPU (#776, an RX 580 on
+// 26.12.1), so without it the breadcrumbs that name the hung submission were never logged.
 void vk_device_fault_report(VkResult r) {
     static PlatMutex lock = PLAT_MUTEX_INIT;
     static int done;
-    if (r != VK_ERROR_DEVICE_LOST) return;
+    if (r != VK_ERROR_DEVICE_LOST && r != VK_ERROR_UNKNOWN) return;
     plat_mutex_lock(&lock);
     if (done) { plat_mutex_unlock(&lock); return; }
     done = 1;
+    if (r == VK_ERROR_UNKNOWN) rt_log("vk: the driver returned VK_ERROR_UNKNOWN; reported as a lost device");
     vk_crumbs_report();
     VkCtx *c = vk_ctx();
     if (c && c->vma) {   // how full each heap was: a fault under memory pressure reads differently

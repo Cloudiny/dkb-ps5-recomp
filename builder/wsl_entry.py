@@ -172,12 +172,18 @@ def dispatch(action: str, options: dict[str, Any]) -> Any:
 
     os.environ["PYTHONUNBUFFERED"] = "1"
     title_dir: Path = options["title_dir"]
+    if str(title_dir).startswith("/mnt/") and not os.environ.get("DKB_WORK_ROOT"):
+        ext4_work = Path.home() / ".cache" / "dkb-ps5-work"
+        ext4_work.mkdir(parents=True, exist_ok=True)
+        os.environ["DKB_WORK_ROOT"] = str(ext4_work)
+        os.environ["PORT_WORK_ROOT"] = str(ext4_work)
     raw_game = options.get("game_dir") or options.get("game_input")
     shaders_dir: Path | None = options.get("shaders_dir") or options.get("shader_cache_dir")
     prompts_dir: Path | None = options.get("prompts_dir")
     storage_root = str(options.get("storage_root", "/data"))
     include_shaders = bool(options.get("include_shaders", True))
     include_prompts = bool(options.get("include_prompts", True))
+    eboot_only = bool(options.get("eboot_only", False))
     out_ffpkg = options.get("out_ffpkg") or options.get("ffpkg_out")
 
     def _log_build(line: str) -> None:
@@ -216,7 +222,7 @@ def dispatch(action: str, options: dict[str, Any]) -> Any:
         )
         return convert("-w", pkg_path)
 
-    _emit_progress(15, "[2/7] Running DKB PS5 build pipeline...")
+    _emit_progress(15, f"[2/7] Running DKB PS5 build pipeline{' (Fast Update eboot_only)' if eboot_only else ''}...")
     eboot = cli.run_build_pipeline(
         game_dir=resolved_game,
         title_dir=title_dir,
@@ -224,18 +230,19 @@ def dispatch(action: str, options: dict[str, Any]) -> Any:
         hz=int(options.get("hz", 60)),
         frame_gen=str(options.get("frame_gen", "off")),
         storage_root=storage_root,
-        include_prompts=include_prompts,
+        include_prompts=include_prompts and not eboot_only,
         prompts_layout=str(options.get("prompts_layout", "western")),
         prompts_dir=prompts_dir,
-        include_shaders=include_shaders,
+        include_shaders=include_shaders and not eboot_only,
         shaders_dir=shaders_dir,
         jobs=options.get("jobs"),
         artwork_options=_artwork_options_from_dict(options),
         keys_path=options.get("keys_path"),
+        eboot_only=eboot_only,
         log_cb=_log_build,
     )
 
-    if options.get("pack_ffpkg"):
+    if options.get("pack_ffpkg") and not eboot_only:
         _emit_progress(88, "[7/7] Packing All-in-One UFS2 PPSA99200.ffpkg for ShadowMountPlus...")
         pkg_path = ffpkg.build_ffpkg(
             title_dir,

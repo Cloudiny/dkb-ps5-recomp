@@ -23,6 +23,10 @@
 # antilag = 1 at start (so on RADV, turning it on needs a restart), unless you set ENABLE_LAYER_MESA_ANTI_LAG or
 # DISABLE_LAYER_MESA_ANTI_LAG yourself. Elsewhere changes while the game runs take effect at once.
 # antilag = 0
+# NVIDIA Reflex (off by default): on an NVIDIA GPU whose driver has VK_NV_low_latency2, the driver starts each frame as
+# late as it can, for less delay from input to the screen; 1 is on, 2 is on + boost. The row appears in Display > Frame
+# rate only where the device has it. Not used with frame generation. Changes while the game runs take effect at once.
+# reflex = 0
 
 [performance]
 # The keys of this section and of [diagnostics] are for testing and troubleshooting, and take effect at the next start.
@@ -196,7 +200,8 @@
 # dlss, fsr3 and fsr4 below replace it. bilinear is also the older spelling of window_filter = linear, honoured only
 # while window_filter is not set. Changes while the game runs take effect at once.
 # upscaler = dlss (experimental, NVIDIA RTX only, read at start) also replaces the game's own upscaler with NVIDIA DLSS
-# and leaves the window to window_filter; it needs nvngx_dlss.dll next to dkb.exe (docs/dkb-dlss.md) and falls back to the
+# and leaves the window to window_filter; it needs the DLSS model next to the game (nvngx_dlss.dll on Windows,
+# libnvidia-ngx-dlss.so.<version> on Linux, docs/dkb-dlss.md) and falls back to the
 # game's upscaler, with a "dlss:" line in the log, when anything is missing.
 # upscaler = fsr3 (experimental, any GPU with push descriptors and extended storage formats, read each frame) does the same
 # with AMD FSR 3.1's temporal upscaler, from the same jitter, scene depth and camera motion DLSS gets; frames without a scene
@@ -252,6 +257,9 @@
 # dlss_mode = auto
 # Run DLSS on the linear HDR scene buffer before bloom and tonemapping (0 = legacy post-tonemap, 1 = pre-tonemap HDR).
 # dlss_pre_tonemap = 0
+# Which DLSS model upscales: auto (K, and L in Ultra Performance), j, k, l or m. J and K are DLSS 4's transformers, L and M
+# DLSS 4.5's; M is sharper but costs about three times the GPU time of K. Applies at the next upscale.
+# dlss_preset = auto
 # Depth of field timing when dlss_pre_tonemap = 1 (pre = run at render resolution before DLSS, post = defer after DLSS).
 # dlss_pre_tonemap_dof = pre
 # A set of defaults for a class of PC (output_res, scene_res, upscaler, astc_bc, fps_limit, frame_gen): custom (nothing
@@ -271,6 +279,13 @@
 # the window (window_filter) and before the menu is drawn, so the game's HUD is smoothed as well. Changes while the game
 # runs take effect at once.
 # smaa = off
+# Bananza only: the HUD's counters (gold, chips, items, return balloons, life and adrenaline bottles, cannon barrels), its
+# objective line and its hearts: shown (the default), dynamic (faded out, back for 4 s when a counter's number changes, 8 s
+# when the objective's text changes, 4 s after damage and while health is low) or hidden. Changes while the game runs take
+# effect at once; cutscenes and photo mode still hide the HUD.
+# hud_counters = shown
+# hud_objective = shown
+# hud_hearts = shown
 # CRT filter on the finished picture, the game's HUD included, after scaling and SMAA and before the menu: off (the
 # default), lottes_grille (Timothy Lottes' aperture grille), lottes_tv (the same, curved, with a shadow mask), hyllian
 # (Hyllian Fast) or zfast (zfast CRT). crt_lines is its virtual screen's lines: 240 (the default), 480 or 720, at most
@@ -291,8 +306,9 @@
 # frame_gen = off
 # What makes the frames of frame_gen = 2x (experimental): builtin, the default, from the picture alone; fsr3, AMD FSR 3.1's
 # frame interpolation, which also uses the scene's depth and motion; dlss (Windows only), NVIDIA's DLSS Frame Generation
-# from the same inputs, on an RTX 40 or newer (NGX decides)
-# (docs/dkb-framegen.md). fsr3 and dlss run only while a temporal upscaler (upscaler =
+# from the same inputs, on an RTX 40 or newer (NGX decides); fsr4, AMD's machine-learning frame generation from a pack
+# made from your own copy of AMD's library (by the Linux setup, or by hand with tools/fsr4fi), which takes effect after
+# a restart (docs/dkb-framegen.md). fsr3 and dlss run only while a temporal upscaler (upscaler =
 # dlss, fsr3 or fsr4) draws the 3D below the output size, at 2x, with the display's refresh over twice the game's rate; a
 # frame they cannot make (no depth or motion, a camera cut, the first frame after a gap) gets the built-in one, and the other
 # frame_gen values always use the built-in one, as does the game's own HDR picture (hdr_native), which neither
@@ -300,6 +316,10 @@
 # scene. Changes while the game runs take effect at once.
 # The menu's Frame generation made by row shows while frame_gen is 2x.
 # frame_gen_by = builtin
+# The pack folder of frame_gen_by = fsr4 ("~" expands): what the Linux setup made (a plan for each of its sizes) or
+# what tools/fsr4fi/mkpack.py wrote for your output size. Empty, the default, is the folder fsr4fi-pack beside the
+# executable, where setup makes it. Read once, when the first 2x frame is made, for that frame's output size.
+# fsr4fi_pack =
 # Picture shape when the window's shape differs from the game resolution's (a 16:9 picture in a 21:9 fullscreen
 # window): fit, the default, keeps the shape, with black bars at the sides or above and below, so a 16:9 game in a wider
 # window is no longer stretched as it used to be; stretch fills the window. Changes while the game runs take effect at
@@ -343,8 +363,8 @@
 # lang = en-US
 # System mode reported to the game: docked or handheld.
 # operation_mode = docked
-# Language of the settings menu and the overlay: en, ru, zh-Hans or pt-BR. Default: the system language, Chinese,
-# Russian or Portuguese, English if it is none of them.
+# Language of the settings menu and the overlay: en, ru, zh-Hans, pt-BR or it. Default: the system language, Chinese,
+# Russian, Portuguese or Italian, English if it is none of them.
 # menu_lang = en
 # Show a short hint about the settings menu (F1, or Minus + Plus on a controller) for 15 seconds at start-up: 0 or 1.
 # menu_hint = 1
@@ -363,6 +383,9 @@
 # audio_period = 0
 # Volume in percent (0 to 100), on top of the game's own. Changes while the game runs take effect at once.
 # volume = 100
+# Music volume in percent (0 to 100), under the volume above: 0 turns the music off and keeps the effects and
+# voices. Bananza only, live.
+# music_volume = 100
 # Speakers: auto (5.1 when the default output device has six or more channels, stereo otherwise), stereo or 5.1. The
 # game is told the same channel count and mixes for it. Falls back to stereo if the device refuses 5.1. Takes effect
 # at the next start.
@@ -413,10 +436,14 @@
 # rumble_triggers = 0
 # HD rumble (Switch Pro Controller / Joy-Con): auto uses it on genuine pads, off (the default) sends plain rumble; several third-party Switch Pro pads broke with it (#363, #383).
 # rumble_hd = off
-# Detailed haptics through RenHDrum (DualSense, Switch Pro, Xbox pads) on Windows: auto uses renhdrum.dll when it sits next to dkb.exe (RenHDrum 0.7.0;
-# setup downloads it), off (the default) never loads it. Off by default because it reaches every pad, third-party ones too.
+# Detailed haptics through RenHDrum (DualSense, Switch Pro, Xbox pads) on Windows and Linux: auto uses its library
+# (renhdrum.dll, librenhdrum.so on Linux) when it sits next to the game (setup downloads RenHDrum 0.7.2), off (the
+# default) never loads it. Off by default because it reaches every pad, third-party ones too.
 # It sends HD packets to any 057E:2009 pad regardless of rumble_hd; a third-party Switch Pro pad that drops with rumble_hd = auto will do the same, set renhdrum = off.
 # renhdrum = off
+# DualSense controller speaker volume for RenHDrum's detailed haptics (0..100, live; default 60). 0 mutes the
+# controller speaker while keeping haptic vibration and adaptive triggers.
+# renhdrum_speaker = 60
 # Switch 2 controllers (Pro Controller 2, Joy-Con 2) over Bluetooth LE, with HD rumble: 1 on, 0 off, 2 on and logs
 # every advertising Bluetooth device once (for a report when one is not found). Hold Sync on a controller with the game
 # open to pair it with this PC; after that any button reconnects it. Do not pair it in the system's Bluetooth settings.
@@ -448,6 +475,8 @@
 # Gamepad stick dead zone in percent of full deflection (0 to 50). Raise it for a stick that drifts: inside the circle
 # the stick reads centred, and the rest of its travel is scaled to start there.
 # stick_deadzone = 8
+# How far ZL and ZR must be pressed, in percent of their travel (5 to 95), to count as the Switch's digital buttons.
+# trigger_threshold = 50
 # Mouse camera sensitivity (0 to 10; 0 = no mouse camera and no cursor capture).
 # mouse_sens = 1
 # Write the input of this run to a file that replays as a script (docs/controls.md, "Scripted input"). Default: off.
@@ -469,6 +498,10 @@
 # bind_B = pad:east, key:lshift
 # bind_X = pad:west, key:space
 # bind_Y = pad:north, key:mouse_l
+# On the 3D map screen: bind_map_<button> lines (same syntax) apply only while the map is open; a button without one keeps
+# its bind_ binding there. Built in on the map, added to the normal binding: A + mouse_l, X + mouse_m, ZL + wheel_down,
+# ZR + wheel_up. A bind_map_ line for that button replaces the built-in key (and the normal keys); add pad:default to keep
+# the pad buttons. Example: bind_map_A = key:mouse_l, pad:default
 
 [files]
 # Folder with RomFS mod files that replace or add game files (docs/dkb-testing.md, "Mods"). Default: the mods folder next
@@ -482,6 +515,9 @@
 # The extracted RomFS folder the game reads in place of romfs/romfs.bin. The setup writes it when "Use the RomFS where it
 # is" is ticked (--romfs-in-place); the folder must then stay where it is. Default: unset, the packed romfs.bin.
 # romfs_dir =
+# The map (romfs/romfs-nup.bin) of the .nup files the game reads its RomFS from in place. The setup
+# writes it when --romfs-in-place is given with --nup; the .nup files must then stay where they are. Default: unset.
+# romfs_nup =
 # amiibo (docs/amiibo.md): the tag file at the game's NFC reader, a dump of your own figure (.bin, or a Flipper Zero
 # .nfc). The menu's Amiibo tab (F1) sets it from the files of the amiibo folder. Default: unset, no NFC reader.
 # amiibo =

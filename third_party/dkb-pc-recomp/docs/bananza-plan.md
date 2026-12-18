@@ -115,58 +115,103 @@ Issues: [#2] [#3] [#4] [#5] [#7] [#8] [#9]; the whole list is the
 
 ## F6 — Stability (in progress)
 
-- [ ] Guest crashes with a report: #642 (a call into the heap from main+0x85e0ac), #573 and #562 (exit code 71), #574
-  (a short cutscene), #497 (throwing objects), #411 (EmeraldRush), #126 (the Lagoon to Hilltop tunnel).
-- [ ] GPU memory write failure (#499) and stalls of about 5 s with the main thread held in a host function (#575).
-- [ ] Device loss and hangs on AMD, Intel and some NVIDIA cards (#3), each with its log.
+- [ ] Guest crashes with a report and no reproduction yet: #126 (the Lagoon to Hilltop tunnel), #642 and #573 (one
+  player, two spots in the same game update loop reading an object that was already freed).
+- [x] #411 (Emerald Rush record merge above 240 fps): the real-time step ceiling stops at 240 fps; the challenge plays
+  at a steady 240 fps here at 640x360 (2bd6ad43). Waiting for the reporters' confirmation.
+- [ ] GPU hangs on drivers nobody here has: AMD, Intel and other NVIDIA cards (#3), Adreno X1 on Windows on ARM (#691,
+  64-lane subgroups).
 - [x] Validation errors from a depth-compare sampler on an R32_SFLOAT view used by a draw: draws now sample a depth twin, as compute passes did (2201ec6). The first level runs with 0 validation errors.
 
 ## F7 — Performance (in progress)
 
-- [ ] Heavy scenes: drops while smashing (#582), the Hilltop Layer bound by the replay (#570, #141), NDC (#518).
-- [ ] Slow motion and a frame rate stuck at 30 when a frame runs over (#404, #315).
-- [ ] Weak PCs: a GTX 1050 Ti with an i5 4590 (#640, #606, #572) and Intel GPUs (#498).
+- [ ] CPUs with 4 to 6 threads (#141, #652, #657). The Hilltop Layer on a 5700X held to 4 logical processors runs at
+  55 fps, against 37 to 41 in November, and its slow windows are now the game's own CPU work, not the replay
+  ([docs/dkb-lowend.md](dkb-lowend.md)).
 - [x] `DKB_REPLAY_THREADS` default chosen by core count (4 from 8 logical processors).
 - [x] `DKB_HEAP_LAZY` on by default on Windows.
 
 ## F8 — Image (in progress)
 
-- [ ] Stray particles, sparks and orange droplets (#571, #524, #485).
-- [ ] Surfaces: missing soil in the Groove Layer (#533), the Forbidden Layer map (#558), a broken rock model (#448),
-  colour distortion (#450).
-- [ ] Temporal upscalers: an FSR 3.1 artifact (#580) and per-object motion vectors by default (#584, `objmv = 2`).
+- [ ] Stray particles, sparks and orange droplets on RADV (#524, #571): the particle compute shaders, clean on NVIDIA
+  and in an emulator on the same Steam Deck.
+- [ ] Surfaces: the Forbidden Layer map (#558), a broken rock model (#448).
+- [ ] Whole-screen cyan or orange haze for a moment on an RTX 3060 Laptop (#450); the reporter's 0.6.0 recording is
+  clean here, a `mirror_staged = 0` A/B is asked.
 
 ## F9 — Platforms (in progress)
 
-- [ ] Handhelds: device profiles beside the Steam Deck's (`runtime/cfg.c`) for the ROG Ally and Ally X, Legion Go and
-  Go S and MSI Claw, found from the firmware's product name on Windows and Linux, with defaults from testers' numbers.
-- [ ] Audio: a high-frequency buzz in some scenes (#576).
-- [ ] Apple silicon: a native Metal back end (#151, pull request #628).
-- [ ] Reading `.nup` files at run time without `romfs.bin` (#545).
+- [x] Handhelds: device profiles beside the Steam Deck's for the ROG Ally and Ally X, Legion Go and Go S and MSI Claw,
+  found from the firmware's product name (0.6.0).
+- [ ] Apple silicon: the native Metal back end (#151, `DKB_GPU=metal`, first steps in 0.6.0); MoltenVK stays the
+  default until it matches it.
+- [x] Reading the RomFS straight from the `.nup` files, with no `romfs.bin` (#545, `--romfs-in-place` with a `.nup`).
+- [x] Setup on Linux when the temporary folder's path has a space (#702).
+- [ ] More game languages in the settings menu (#677).
 
-## F10 — Mods and debugging (0.6.0)
+## F10 — Mods and debugging (done in 0.6.0)
 
-- [ ] A mod manager in F1: one folder per mod in `mods/`, enabled, disabled and ordered in the menu, conflicts shown;
-  loose files directly in `mods/` keep working.
-- [ ] Mods in the layout Switch emulators and Atmosphère use (`romfs/`, `exefs/`, zip).
-- [ ] Code patches (`.pchtxt`, IPS) applied to the ExeFS before the lifter runs, with a rebuild when they change.
-- [ ] A bug report zip from F1: logs, crash report, stall dump, `dkb.ini`, system details, the last input recording;
-  no game content and no user paths.
-- [ ] Recording a whole repro: the input with its `wait file` lines and the save it started from, as a scenario.
-- [ ] A debug page in F1 (`debug_menu = 1`): live counters and the debug switches that are environment variables now.
-- [ ] Batches of scenarios (`tools/scenario.py --suite`) with a report against the last baseline, run before a release.
+- [x] A mod manager in F1, Switch-layout mods, code patches (`.pchtxt`, IPS) applied before the lifter runs.
+- [x] A bug report zip from F1, repro recording as a scenario, a debug page in F1, scenario batches with a baseline.
 
-**0.6.0:** handheld profiles with testers' numbers on at least two devices, the mod manager with Switch-layout mods and
-working code patches, the bug report, repro recording and scenario batches, and no known crash left without a
-diagnosis.
+0.6.0 was released on 7 December 2026.
+
+## 0.7.0 (released 12 December)
+
+Picture options (ambient occlusion, FXAA, XeSS, draw distance, high-resolution and far shadows, Minimal HUD #704),
+upscalers (the DLSS model #727, DLSS on 3.2.0 at `dlss_mode = auto`, DLSS on Linux #715, AMD's FSR 4 frame generation
+on Linux #713 and #714), NVIDIA Reflex, the "Match monitor" limit and 59.94 Hz pacing, music volume, the regional and
+Thai game languages (#677), the DualSense speaker volume (#729), the RomFS read from `.nup` files (#545), and the
+setup fixes for Linux (#702, #712) and macOS (#695, #708). The release notes credit each pull request.
+
+Measured and left as it is: on 4 logical processors the Hilltop's limit is the game's own main loop and job workers;
+the recorder thread on or off and the job workers' short sleeps spun, yielded or put on the OS timer all land at 55.6
+to 56.8 fps (#141). The dynamic HUD of #704 has no safe per-frame point on the HUD's thread yet.
+
+## 0.7.1 (released 17 December)
+
+A patch on 0.7.0: the dynamic HUD (#704), the trigger threshold (#743), the vibration sliders on RenHDrum (#747),
+RecompLauncher's Play (#756), the add-on content as a folder, Italian in setup, the Groove Layer flicker (#744),
+ultrawide ambient occlusion (#759), RADV's unwritten colour components (#524), the MoltenVK batching crash (#708) and
+the Steam Deck's uv and .NET fetch. Patch releases 0.7.x follow as fixes land; 0.8.0 waits on the owner. 1.0.0 is the
+game played from start to end.
+
+## 0.7.2 (released 17 December)
+
+A patch on 0.7.1 about updates and the launcher: the setup keeps its work folder beside the install and compiles only
+what changed (an update went from 682 s to 52-58 s on a 5700X), the launcher asks before each update and checks every
+6 hours, a Settings page for dkb.ini and the DLC folder in the setup form (#778), the Italian menu, and log lines for
+the audio output device (#762) and AMD's GPU resets (#776).
+
+## 0.8.0
+
+The open crashes (#126, #642, #573, #707) from the players' recordings, the AMD particles (#524, #571), the #450 haze
+from the reporter's constant blocks, the dynamic HUD (#704), RomFS reads that wait on a short system (#706: read ahead
+off the game's thread, or keep the small files it rereads in memory) and the next Metal steps (#151).
 
 ## Later
 
-- NVN 2 calls the host accepts and does not record yet (`runtime/nvn_api_nvn2.c`, `NVN2_NOT_RECORDED`): mesh shaders,
-  variable-rate shading, ray tracing, device command buffers. Each one is logged on its first call (#6).
-- `upscaler = dlss` (docs/dkb-dlss.md) exists. The game does not use DLSS and has no velocity target, so the option
-  makes its own inputs. Still missing: per-object motion vectors (animated characters can smear), DLSS where the game
-  renders at the output size and skips its upscaler, and FSR 3.
+- NVN 2 calls the host accepts and does not record (`runtime/nvn_api_nvn2.c`, `NVN2_NOT_RECORDED`): mesh shaders,
+  variable-rate shading, ray tracing, device command buffers. None of 658 runs since 0.6.0 (every layer) called one;
+  each is still logged on its first call (#6, closed).
+- `upscaler = dlss` (docs/dkb-dlss.md) makes its own inputs, per-object motion vectors (`objmv`) and FSR 3.1 exist.
+  Still missing: DLSS where the game renders at the output size and skips its upscaler.
+- Draw distance and shadow quality: done. The decoration's `FarClipDistance` is RomFS data
+  (`ClusteredRendering/ModelSettings.alsarc.zs`, nxnative's finding), so `draw_distance` rebuilds that archive at start
+  (romfs.c draw_overlay); the clipping and model LOD parameters looked at before decide nothing. The sun's shadow map
+  is sized at 1.0.0 main+0x71cbc from a base of 2048 times the dynamic resolution's ratio; `shadow_high` doubles the base
+  (patch set shadowhi). The Env `.bgsdw` parameters are the cloud shadow's and the shadow pass costs 0.1 ms, so there is
+  no lower setting worth having. The reach is `shadow_far` (patch set shadowfar): the far end of each view's cascade
+  split list, filled from the settings' +0x1ae8 (350 m) in three functions, is doubled. Forcing that list's entries
+  showed it decides where shadows stop; the RomFS copies of the values (`gsys.bgmsconf`) and the Env `ShadowPrePass`
+  far fade do not. Still open: the far
+  LOD of the voxel terrain itself. XeSS is in (`upscaler = xess`).
+- Read and adapt Longshot 4.0's Rust code (Team MagicBean, GPL-3.0, https://git.magicbean.dev/MagicBeanDev/Longshot,
+  released 6 December 2026). Its new builder, `longshot-builder`, lifts, compiles and packs the game files: a build after
+  a small change takes 5 to 10 s, fresh builds are 3.5x faster, and the output fell from 26 GB to 1.6 GB. Its game-side
+  core and mod API moved to Rust too, with TypeScript mods that reload while the game runs (experimental). Here,
+  regenerating one version's C takes about 100 s before the compile. First step: a `refs/` checkout and a reading of
+  how the builder makes rebuilds incremental; whether what we take stays Rust or becomes C and Python is decided after.
 
 ## Alongside
 

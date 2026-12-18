@@ -246,7 +246,10 @@ class InstalledTitleInfo:
 def _ftp_size_quiet(ftp: Any, path: str) -> int | None:
     try:
         sz = ftp.size(path)
-        return int(sz) if sz is not None else None
+        if sz is None:
+            return None
+        val = int(sz)
+        return val if val > 0 else None
     except Exception:  # noqa: BLE001
         return None
 

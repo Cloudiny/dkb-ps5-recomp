@@ -33,8 +33,8 @@ from installer.runner import Context  # noqa: E402
 from installer.steps import all_steps  # noqa: E402
 from installer.guilogic import (Catalog, DONE, FAILED, Form, GAME_EXE, Model, PENDING, Process, RUNNING,  # noqa: E402
                                 SKIPPED, UI_LANGUAGES, amount, describe_event, needs_legacy_warm, parse_line,
-                                parse_warm_progress, run_precompile,
-                                windows_ui_language)
+                                parse_warm_progress, run_precompile, Settings, next_check_ms, should_ask,
+                                windows_ui_language, ini_changes, ini_values)
 
 INSTALLED = ROOT / 'build' / 'install-test'
 FIXTURE = ROOT / 'build' / 'inst-gui' / 'e2e-install'
@@ -233,6 +233,17 @@ class FormTest(unittest.TestCase):
         values.update(kw)
         return Form(**values)
 
+    def test_dlc_folder_becomes_dlc_option(self):
+        dlc = self.dir / 'dlc'
+        dlc.mkdir()
+        form = self.form(game='bananza', nup=str(self.dir / 'base.nsp'), dlc=str(dlc))
+        cmd = form.command('py')
+        self.assertEqual(cmd[cmd.index('--dlc') + 1], str(dlc))
+        self.assertEqual(form.problems(), [])
+        self.assertNotIn('--dlc', self.form(game='bananza', nup=str(self.dir / 'base.nsp')).command('py'))
+        self.assertEqual(self.form(game='bananza', nup=str(self.dir / 'base.nsp'), dlc=str(self.dir / 'no')).problems(),
+                         ['dkb.need_dlc'])
+
     def test_complete_form(self):
         self.assertEqual(self.form().problems(), [])
 
@@ -290,6 +301,32 @@ class FormTest(unittest.TestCase):
     def _mkdir(path):
         path.mkdir(parents=True, exist_ok=True)
         return path
+
+
+class IniSettingsTest(unittest.TestCase):
+    def test_values_prefer_the_active_line_over_the_default(self):
+        values = ini_values('[display]\n# window_mode = fullscreen\nupscaler = fsr4\n')
+        self.assertEqual(values['upscaler'], 'fsr4')
+        self.assertEqual(values['window_mode'], 'windowed')   # only commented: the example's default
+        self.assertEqual(ini_values('')['fps_limit'], '60')
+
+    def test_changes_write_only_the_changed_keys(self):
+        text = '[display]\n# output_res = 1920x1080\nupscaler = fsr3\n[audio]\n# volume = 100\n'
+        old = ini_values(text)
+        new = {**old, 'upscaler': 'dlss', 'volume': '50', 'aspect': 'fit', 'fps_limit': ''}
+        out = ini_changes(text, old, new)
+        self.assertIn('upscaler = dlss\n', out)
+        self.assertNotIn('fsr3', out)
+        self.assertIn('[audio]\nvolume = 50\n', out)       # added to its section
+        self.assertIn('# output_res = 1920x1080', out)       # untouched keys stay commented
+        self.assertNotIn('aspect', out)
+        self.assertNotIn('fps_limit', out)
+        self.assertEqual(ini_changes(text, old, old), text.rstrip('\n') + '\n')
+
+    def test_a_missing_section_is_created(self):
+        old = ini_values('')
+        out = ini_changes('', old, {**old, 'rumble': '0'})
+        self.assertEqual(out, '[input]\nrumble = 0\n')
 
 
 class CatalogTest(unittest.TestCase):
@@ -366,6 +403,154 @@ class CancelTest(unittest.TestCase):
             p.kill()
 
 
+class RenhdrumBoxTest(unittest.TestCase):
+    """The setup window's Download RenHDrum box where setup fetches RenHDrum."""
+
+    def setUp(self):
+        try:
+            import tkinter as tk
+            self.root = tk.Tk()
+        except Exception as e:   # no tkinter, or no display
+            self.skipTest(f'no Tk: {e}')
+        self.root.withdraw()
+        self.addCleanup(self.root.destroy)
+
+    def test_cleared_box_turns_the_download_off(self):
+        from unittest.mock import patch
+        from installer import gui
+        with patch.object(gui.bananza, 'renhdrum_platform', return_value=True):
+            app = gui.App(self.root, 'en', layouts.find(None), game='bananza')
+            self.assertTrue(hasattr(app, 'renhdrum_box'))
+            app.renhdrum_var.set(False)
+            self.assertEqual(app.renhdrum_choice(), 'off')
+            app.renhdrum_var.set(True)
+            self.assertEqual(app.renhdrum_choice(), 'on')
+
+    def test_no_box_elsewhere(self):
+        from unittest.mock import patch
+        from installer import gui
+        with patch.object(gui.bananza, 'renhdrum_platform', return_value=False):
+            app = gui.App(self.root, 'en', layouts.find(None), game='bananza')
+            self.assertFalse(hasattr(app, 'renhdrum_box'))
+            self.assertEqual(app.renhdrum_choice(), '')
+
+
+class Fsr4fiBoxTest(unittest.TestCase):
+    """The setup window's FSR 4 frame generation pack box (Linux): it is ticked only by "I accept" in the license
+    window, and the form's command line carries the choice. The license text comes from a stand-in for AMD's
+    repository (installer/fsr4.py license_text)."""
+
+    def setUp(self):
+        try:
+            import tkinter as tk
+            self.root = tk.Tk()
+        except Exception as e:   # no tkinter, or no display
+            self.skipTest(f'no Tk: {e}')
+        self.root.withdraw()
+        self.addCleanup(self.root.destroy)
+
+    def app(self, platform=True, license_text=None, recorded=None):
+        from unittest.mock import patch
+        from installer import gui
+        text = license_text if license_text is not None else (lambda: 'THE LICENSE TEXT')
+        for p in (patch.object(gui.bananza, 'fsr4fi_platform', return_value=platform),
+                  patch.object(gui.fsr4, 'license_text', side_effect=text),
+                  patch.object(gui.Form, 'installed_state',
+                               return_value={'fsr4fi': recorded} if recorded else None)):
+            p.start()
+            self.addCleanup(p.stop)
+        return gui.App(self.root, 'en', layouts.find(None), game='bananza')
+
+    def walk(self, widget):
+        yield widget
+        for child in widget.winfo_children():
+            yield from self.walk(child)
+
+    def license_window(self):
+        """(the license window, its buttons by text, its text widget), once the fetch has been shown."""
+        import tkinter as tk
+        wins = [w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel)]
+        self.assertEqual(len(wins), 1, 'one license window')
+        win = wins[0]
+        text = next(w for w in self.walk(win) if isinstance(w, tk.Text))
+        for _ in range(100):   # the fetch runs on a thread; show() polls every 100 ms
+            self.root.update()
+            if 'Fetching the license' not in text.get('1.0', 'end'):
+                break
+            time.sleep(0.05)
+        buttons = {str(w.cget('text')): w for w in self.walk(win) if w.winfo_class() == 'TButton'}
+        return win, buttons, text
+
+    def test_ticked_only_by_accept(self):
+        app = self.app()
+        self.assertTrue(hasattr(app, 'fsr4fi_box'))
+        self.assertEqual(app.fsr4fi_choice(), '')
+        app.fsr4fi_box.invoke()               # the user ticks the box
+        self.assertFalse(app.fsr4fi_var.get())   # not ticked yet: the license comes first
+        self.assertEqual(app.fsr4fi_choice(), '')
+        win, buttons, text = self.license_window()
+        self.assertEqual(set(buttons), {'I accept', 'Decline'})
+        self.assertIn('THE LICENSE TEXT', text.get('1.0', 'end'))
+        self.assertEqual(str(buttons['I accept'].cget('state')), 'normal')
+        buttons['I accept'].invoke()
+        self.root.update()
+        self.assertFalse(win.winfo_exists())
+        self.assertTrue(app.fsr4fi_var.get() and app.fsr4fi_accepted)
+        self.assertEqual(app.fsr4fi_choice(), 'accept')
+        cmd = app.form().command('python')
+        self.assertEqual(cmd[cmd.index('--fsr4fi') + 1], 'accept')
+        app.fsr4fi_box.invoke()               # unticked again, never recorded: nothing to turn off
+        self.assertEqual(app.fsr4fi_choice(), '')
+        self.assertNotIn('--fsr4fi', app.form().command('python'))
+        app.fsr4fi_box.invoke()               # ticked again: accepted in this window already, no second prompt
+        self.assertEqual(app.fsr4fi_choice(), 'accept')
+        import tkinter as tk
+        self.assertFalse([w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel)])
+
+    def test_decline_leaves_it_off(self):
+        app = self.app()
+        app.fsr4fi_box.invoke()
+        win, buttons, _ = self.license_window()
+        buttons['Decline'].invoke()
+        self.root.update()
+        self.assertFalse(win.winfo_exists())
+        self.assertFalse(app.fsr4fi_var.get() or app.fsr4fi_accepted)
+        self.assertEqual(app.fsr4fi_choice(), '')
+        self.assertNotIn('--fsr4fi', app.form().command('python'))
+
+    def test_no_accept_without_the_license(self):
+        from installer import fsr4
+
+        def fails():
+            raise fsr4.FetchError('docs/license.md', 'no route to host')
+        app = self.app(license_text=fails)
+        app.fsr4fi_box.invoke()
+        win, buttons, text = self.license_window()
+        self.assertIn('no route to host', text.get('1.0', 'end'))
+        self.assertEqual(str(buttons['I accept'].cget('state')), 'disabled')
+        buttons['I accept'].invoke()          # a disabled button does nothing
+        self.root.update()
+        self.assertFalse(app.fsr4fi_var.get() or app.fsr4fi_accepted)
+        buttons['Decline'].invoke()
+        self.assertEqual(app.fsr4fi_choice(), '')
+
+    def test_recorded_install(self):
+        from installer import fsr4
+        app = self.app(recorded=fsr4.TAG)
+        app.refresh_form()                    # the box shows what the install recorded
+        self.assertTrue(app.fsr4fi_var.get())
+        self.assertEqual(app.fsr4fi_choice(), '')       # ticked and recorded: no new prompt, the record is kept
+        app.fsr4fi_box.invoke()               # unticked: stop making the pack
+        self.assertEqual(app.fsr4fi_choice(), 'off')
+        cmd = app.form().command('python')
+        self.assertEqual(cmd[cmd.index('--fsr4fi') + 1], 'off')
+
+    def test_no_box_elsewhere(self):
+        app = self.app(platform=False)
+        self.assertFalse(hasattr(app, 'fsr4fi_box'))
+        self.assertEqual(app.fsr4fi_choice(), '')
+
+
 class LauncherWindowTest(unittest.TestCase):
     """The launcher's window (installer/gui.py App with a Launcher): closing it during an update, and its worker
     reaching a window that is gone."""
@@ -390,6 +575,20 @@ class LauncherWindowTest(unittest.TestCase):
             self.root.destroy()
         except Exception:
             pass
+
+    def test_settings_page_saves_only_changes(self):
+        app = self.app
+        dest = Path(self.work.name) / 'DKB'
+        dest.mkdir()
+        app.settings.dest = str(dest)
+        app.show_settings()
+        self.assertEqual(app.screen, 'settings')
+        self.assertEqual(app.ini_vars['upscaler'].get(), 'fsr')
+        app.ini_vars['upscaler'].set('dlss')
+        app.save_settings()
+        text = (dest / 'dkb.ini').read_text(encoding='utf-8')
+        self.assertIn('upscaler = dlss', text)
+        self.assertNotIn('\nvolume =', text)
 
     def test_close_during_an_update_asks_then_stops_it(self):
         from unittest.mock import patch
@@ -704,6 +903,28 @@ class PrecompileTest(unittest.TestCase):
         self.assertEqual(env['DKB_TOOLS_VERSION'], '0.5.4')
         self.assertEqual(env['PATH'], os.environ['PATH'])
         self.assertNotIn('DKB_TOOLS_VERSION', play_env(None))
+
+    def test_next_check_ms(self):
+        self.assertEqual(next_check_ms(False), 6 * 3600 * 1000)
+        self.assertEqual(next_check_ms(True), 15 * 60 * 1000)
+
+    def test_should_ask(self):
+        offer = SimpleNamespace(tag='0.8.0', direction=1)
+        self.assertTrue(should_ask(offer, True, '', ''))
+        self.assertFalse(should_ask(offer, True, '0.8.0', ''))     # skipped
+        self.assertFalse(should_ask(offer, True, '', '0.8.0'))     # already asked in this window
+        self.assertFalse(should_ask(offer, False, '', ''))         # not installable
+        self.assertFalse(should_ask(None, True, '', ''))
+        self.assertFalse(should_ask(SimpleNamespace(tag='0.7.0', direction=0), True, '', ''))
+        self.assertFalse(should_ask(SimpleNamespace(tag='0.6.0', direction=-1), True, '', ''))
+        self.assertTrue(should_ask(offer, True, '0.7.9', '0.7.9'))   # a new tag after a skip asks again
+
+    def test_settings_skip_tag_round_trip(self):
+        with tempfile.TemporaryDirectory() as d:
+            Settings(dest='D:\\G', skip_tag='0.8.0').save(d)
+            self.assertEqual(Settings.load(d).skip_tag, '0.8.0')
+            (Path(d) / 'launcher.json').write_text(json.dumps({'skip_tag': 5}), encoding='utf-8')
+            self.assertEqual(Settings.load(d).skip_tag, '')
 
 
 if __name__ == '__main__':

@@ -52,10 +52,12 @@ void rt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void vk_queue_lock(void);
 void vk_queue_unlock(void);
 int vk_antilag_available(void);   // vk_antilag.c: the device can run AMD Anti-Lag 2; its row is shown only then
+int vk_reflex_available(void);    // vk_reflex.c: the device can run NVIDIA Reflex; its row is shown only then
 int vk_splash_up(void);           // vk_splash.c: the start-up screen is up
 void gfx_fit_rect(int cw, int ch, int dw, int dh, int out[4]);
 int res_sizes(unsigned out[2], unsigned scene[2]);
 double frame_step_limit_hz(void);
+double frame_step_match_hz(void);
 int frame_step_realtime(void);
 int rt_patch_set(const char *name);
 extern const int rt_game_version;
@@ -363,7 +365,7 @@ static int vk_up(const MenuTarget *t) {
 static const ImWchar kRanges[] = {0x0020, 0x00FF, 0x0400, 0x052F, 0x2010, 0x2027, 0};
 static const struct { const char *lang; UiTextId name; } kCjk[] = {
     {"ja", UI_MENU_LANGNAME_JA}, {"ko", UI_MENU_LANGNAME_KO}, {"zh-Hans", UI_MENU_LANGNAME_ZH_HANS},
-    {"zh-Hant", UI_MENU_LANGNAME_ZH_HANT},
+    {"zh-Hant", UI_MENU_LANGNAME_ZH_HANT}, {"th", UI_MENU_LANGNAME_TH},
 };
 
 static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
@@ -680,11 +682,13 @@ static void row_gpu(void) {
 // comes with update 3.2.0 only, so it is listed on that build alone.
 static void row_game_lang(void) {
     static const struct { const char *code; UiTextId name; int update_only; } langs[] = {
-        {"en-US", UI_MENU_LANGNAME_EN, 0}, {"ja", UI_MENU_LANGNAME_JA, 0}, {"fr", UI_MENU_LANGNAME_FR, 0},
+        {"en-US", UI_MENU_LANGNAME_EN, 0}, {"en-GB", UI_MENU_LANGNAME_EN_GB, 0}, {"ja", UI_MENU_LANGNAME_JA, 0},
+        {"fr", UI_MENU_LANGNAME_FR, 0}, {"fr-CA", UI_MENU_LANGNAME_FR_CA, 0},
         {"de", UI_MENU_LANGNAME_DE, 0}, {"it", UI_MENU_LANGNAME_IT, 0}, {"es", UI_MENU_LANGNAME_ES, 0},
+        {"es-419", UI_MENU_LANGNAME_ES_419, 0},
         {"nl", UI_MENU_LANGNAME_NL, 0}, {"ru", UI_MENU_LANGNAME_RU, 0},
         {"zh-Hans", UI_MENU_LANGNAME_ZH_HANS, 0}, {"zh-Hant", UI_MENU_LANGNAME_ZH_HANT, 0},
-        {"ko", UI_MENU_LANGNAME_KO, 0}, {"pt-BR", UI_MENU_LANGNAME_PT_BR, 0}, {"pl", UI_MENU_LANGNAME_PL, 1},
+        {"ko", UI_MENU_LANGNAME_KO, 0}, {"pt-BR", UI_MENU_LANGNAME_PT_BR, 0}, {"pl", UI_MENU_LANGNAME_PL, 1}, {"th", UI_MENU_LANGNAME_TH, 1},
     };
     enum { MAXN = sizeof langs / sizeof *langs + 1 };
     const int has_update = !strcmp(rt_game_target, "dkb458752");
@@ -698,27 +702,32 @@ static void row_game_lang(void) {
         if (langs[k].update_only && !has_update) continue;
         vals[n] = langs[k].code;
         names[n] = menu_text(langs[k].name);
-        if (*now && !strcmp(ui_text_lang(now), ui_text_lang(vals[n]))) cur = n;   // en-GB is English too
+        if (*now && !strcmp(now, vals[n])) cur = n;
         n++;
     }
+    // A code without a row of its own (zh-CN, an old en-GB set before the regional rows) shows as its language's row.
+    for (int k = 1; *now && cur < 0 && k < n; k++)
+        if (!strcmp(ui_text_lang(now), ui_text_lang(vals[k]))) cur = k;
     opt_choice_list("DKB_LANG", UI_MENU_GAME_LANG, vals, names, n, UI_MENU_GAME_LANG_DESC, cur);
 }
 
 // The frame limit (frame_rate.c): unset, the older fps60 = 0 still means 30. The monitor choice shows the rate it gives.
 static void row_fps_limit() {
     // 40 and 45: the Steam Deck's screen runs at 40 to 60 Hz (the OLED to 90); 40 divides 40 and 120 Hz evenly
-    static const char *const vals[] = {"30", "40", "45", "60", "90", "120", "144", "display", "unlimited"};
+    static const char *const vals[] = {"30", "40", "45", "60", "90", "120", "144", "display", "match", "unlimited"};
     static const UiTextId ids[] = {UI_MENU_FPS_30, UI_MENU_FPS_40,  UI_MENU_FPS_45,  UI_MENU_FPS_60,
                                    UI_MENU_FPS_90, UI_MENU_FPS_120, UI_MENU_FPS_144, UI_MENU_FPS_DISPLAY,
-                                   UI_MENU_FPS_UNLIMITED};
+                                   UI_MENU_FPS_MATCH, UI_MENU_FPS_UNLIMITED};
     enum { N = sizeof vals / sizeof *vals };
     const char *names[N];
     for (int i = 0; i < N; i++) names[i] = menu_text(ids[i]);
-    static char display[64];
+    static char display[64], match[64];
     double hz = gfx_window_refresh_hz();
     if (hz > 0) {
         snprintf(display, sizeof display, menu_text(UI_MENU_FPS_DISPLAY_HZ), hz);
-        names[N - 2] = display;
+        names[N - 3] = display;
+        snprintf(match, sizeof match, menu_text(UI_MENU_FPS_MATCH_HZ), frame_step_match_hz());
+        names[N - 2] = match;
     }
     if (!rt_game_version && !frame_step_realtime()) opt_disable_next(UI_MENU_FPS_NEEDS_REALTIME);   // Bananza follows the game's own timing
     const char *set = cfg_get("DKB_FPS_LIMIT"), *old = cfg_get("DKB_FPS60");
@@ -750,8 +759,12 @@ static const char *present_note(void) {
 // Frame generation (vk_framegen.c, Bananza only): off, Auto (a frame for each of the display's refreshes) or a fixed
 // 2x to 8x, live; the names follow the order of cfg.c's list of values. It makes no frames in VSync (fifo) mode, which
 // the note under the value says while both are chosen. "Made by" (frame_gen_by: vk_fsr3fi.c, vk_dlssg.cpp) is shown at
-// 2x only, the one multiplier AMD's interpolation and NVIDIA's DLSS Frame Generation make frames for; its note says what
-// they need while one is chosen. NVIDIA's is offered on Windows only, where its D3D12 route exists.
+// 2x only, the one multiplier AMD's interpolation and NVIDIA's DLSS Frame Generation make frames for; its note says
+// what they need while one is chosen. NVIDIA's is offered on Windows only, where its D3D12 route exists. AMD's
+// machine-learning frame generation (fsr4, vk_fsr4fi.c) is offered off Windows only, where DKB's setup makes its pack
+// (installer/fsr4fi.py): there the row is a list of its own values, since dlss stands before fsr4 in cfg.c's. On
+// Windows fsr4 is last in cfg.c's values, so the three names still match the first three, and set in dkb.ini the row
+// shows the raw value "fsr4", as the PRESET row does with lowspec; a step left or right from it picks Built-in.
 static void rows_frame_gen(void) {
     static const UiTextId names[] = {UI_MENU_OFF, UI_MENU_AUTO, UI_MENU_FRAME_GEN_2X, UI_MENU_FRAME_GEN_3X,
                                      UI_MENU_FRAME_GEN_4X, UI_MENU_FRAME_GEN_5X, UI_MENU_FRAME_GEN_6X,
@@ -761,14 +774,25 @@ static void rows_frame_gen(void) {
     opt_choice("DKB_FRAME_GEN", UI_MENU_FRAME_GEN, names, 9, UI_MENU_FRAME_GEN_DESC,
                idle ? menu_text(UI_MENU_FRAME_GEN_VSYNC) : nullptr);
     if (!strcmp(mode, "2x")) {
-        static const UiTextId by[] = {UI_MENU_FRAME_GEN_BUILTIN, UI_MENU_FRAME_GEN_FSR3, UI_MENU_FRAME_GEN_DLSS};
+        const char *needs =
+            strcmp(cfg_value("DKB_FRAME_GEN_BY"), "builtin") ? menu_text(UI_MENU_FRAME_GEN_BY_NEEDS) : nullptr;
 #ifdef _WIN32
+        static const UiTextId by[] = {UI_MENU_FRAME_GEN_BUILTIN, UI_MENU_FRAME_GEN_FSR3, UI_MENU_FRAME_GEN_DLSS};
+        opt_choice("DKB_FRAME_GEN_BY", UI_MENU_FRAME_GEN_BY, by, 3, UI_MENU_FRAME_GEN_BY_DESC, needs);
+#else
+        // NVIDIA's route is D3D12 (vk_dlssg.cpp), so dlss is left out; set in dkb.ini the row shows it as "dlss".
+        // fsr4 only on Linux, the one system setup makes its pack on (installer/fsr4fi.py platform).
+        static const char *const by_values[] = {"builtin", "fsr3", "fsr4"};
+        const char *by_names[] = {menu_text(UI_MENU_FRAME_GEN_BUILTIN), menu_text(UI_MENU_FRAME_GEN_FSR3),
+                                  menu_text(UI_MENU_FRAME_GEN_FSR4)};
+#ifdef __linux__
         const int n_by = 3;
 #else
-        const int n_by = 2;   // NVIDIA's route is D3D12 (vk_dlssg.cpp)
+        const int n_by = 2;
 #endif
-        opt_choice("DKB_FRAME_GEN_BY", UI_MENU_FRAME_GEN_BY, by, n_by, UI_MENU_FRAME_GEN_BY_DESC,
-                   strcmp(cfg_value("DKB_FRAME_GEN_BY"), "builtin") ? menu_text(UI_MENU_FRAME_GEN_BY_NEEDS) : nullptr);
+        opt_choice_list("DKB_FRAME_GEN_BY", UI_MENU_FRAME_GEN_BY, by_values, by_names, n_by, UI_MENU_FRAME_GEN_BY_DESC,
+                        -1, needs);
+#endif
     }
 }
 
@@ -824,7 +848,10 @@ static void rows_render_options(const MenuTarget &target) {
 #if CFG_HAS_DLSS
         {"dlss", UI_MENU_UPSCALER_DLSS},
 #endif
-        {"fsr3", UI_MENU_UPSCALER_FSR3}, {"fsr4", UI_MENU_UPSCALER_FSR4}
+        {"fsr3", UI_MENU_UPSCALER_FSR3}, {"fsr4", UI_MENU_UPSCALER_FSR4},
+#ifdef _WIN32
+        {"xess", UI_MENU_UPSCALER_XESS},
+#endif
     };
     enum { N = sizeof choices / sizeof *choices };
     const char *up_vals[N], *up_names[N];
@@ -845,7 +872,7 @@ static void rows_render_options(const MenuTarget &target) {
     // 2880x1620 virtual display on a 1440p or 1080p screen, it hid DLSS from the players of issues #152 and #306.
     if (no_upscale && rt_game_version) opt_disable_next(UI_MENU_NO_UPSCALING);
     opt_choice_list("DKB_UPSCALER", UI_MENU_UPSCALER, up_vals, up_names, N, UI_MENU_UPSCALER_DESC, up_cur,
-                    unavailable ? menu_text(UI_MENU_DLSS_WINDOWS_ONLY) : nullptr);
+                    unavailable ? menu_text(UI_MENU_DLSS_NOT_IN_BUILD) : nullptr);
     if (!rt_game_version && rt_patch_set("dkbscene") >= 0 && up_cur > 0) {   // dkb_wide.c dkb_scene_ratio
         static const UiTextId modes[] = {UI_MENU_AUTO, UI_MENU_DLSS_MODE_DLAA, UI_MENU_DLSS_MODE_QUALITY,
                                          UI_MENU_DLSS_MODE_BALANCED, UI_MENU_DLSS_MODE_PERFORMANCE,
@@ -854,6 +881,8 @@ static void rows_render_options(const MenuTarget &target) {
     }
 #if CFG_HAS_DLSS
     if (!rt_game_version && !strcmp(requested, "dlss")) {
+        const char *pv[] = {"auto", "j", "k", "l", "m"}, *pn[] = {menu_text(UI_MENU_AUTO), "J", "K", "L", "M"};
+        opt_choice_list("DKB_DLSS_PRESET", UI_MENU_DLSS_PRESET, pv, pn, 5, UI_MENU_DLSS_PRESET_DESC);
         opt_toggle("DKB_DLSS_PRE_TONEMAP", UI_MENU_DLSS_PRE_TONEMAP, UI_MENU_DLSS_PRE_TONEMAP_DESC);
         if (cfg_bool("DKB_DLSS_PRE_TONEMAP")) {
             static const UiTextId dof[] = {UI_MENU_DLSS_PRE_TONEMAP_DOF_PRE, UI_MENU_DLSS_PRE_TONEMAP_DOF_POST};
@@ -889,12 +918,29 @@ static void rows_render_options(const MenuTarget &target) {
     const bool no_sharpen = sized && !wf_sharpens(filter, native_hdr, target.image_w, target.image_h, fitted[2], fitted[3]);
     opt_slider("DKB_SHARPNESS", UI_MENU_SHARPNESS, 0, 100, UI_MENU_SHARPNESS_DESC, 5, "%.0f %%",
                no_sharpen ? menu_text(UI_MENU_SHARPNESS_NO_EFFECT) : nullptr);
-    if (!rt_game_version) {   // the mip bias of a temporal upscale (vk_texture.c make_sampler), read at start
+    if (!rt_game_version) {   // the mip bias of a temporal upscale (vk_texture.c make_sampler), live
         static const UiTextId bias[] = {UI_MENU_OFF, UI_MENU_AUTO, UI_MENU_LOD_BIAS_AMD};
         opt_choice("DKB_LOD_BIAS", UI_MENU_LOD_BIAS, bias, 3, UI_MENU_LOD_BIAS_DESC);
     }
-    static const UiTextId smaa[] = {UI_MENU_OFF, UI_MENU_SMAA_LOW, UI_MENU_SMAA_MEDIUM, UI_MENU_SMAA_HIGH};
-    opt_choice("DKB_SMAA", UI_MENU_SMAA, smaa, 4, UI_MENU_SMAA_DESC);
+    static const UiTextId smaa[] = {UI_MENU_OFF, UI_MENU_SMAA_LOW, UI_MENU_SMAA_MEDIUM, UI_MENU_SMAA_HIGH,
+                                    UI_MENU_SMAA_FXAA};
+    opt_choice("DKB_SMAA", UI_MENU_SMAA, smaa, 5, UI_MENU_SMAA_DESC);
+    static const UiTextId ao[] = {UI_MENU_OFF, UI_MENU_SMAA_MEDIUM, UI_MENU_SMAA_HIGH};
+    opt_choice("DKB_AO", UI_MENU_AO, ao, 3, UI_MENU_AO_DESC);
+    if (!rt_game_version) {   // romfs.c draw_overlay, at the next start
+        static const char *const dd[] = {"50", "75", "100", "150", "200"};
+        static const char *const dn[] = {"50 %", "75 %", "100 %", "150 %", "200 %"};
+        opt_choice_list("DKB_DRAW_DISTANCE", UI_MENU_DRAW_DISTANCE, dd, dn, 5, UI_MENU_DRAW_DISTANCE_DESC);
+        opt_toggle("DKB_SHADOW_HIGH", UI_MENU_SHADOW_HIGH, UI_MENU_SHADOW_HIGH_DESC);   // patch set shadowhi, at the next start
+        opt_toggle("DKB_SHADOW_FAR", UI_MENU_SHADOW_FAR, UI_MENU_SHADOW_FAR_DESC);      // patch set shadowfar, at the next start
+        opt_toggle("DKB_HUD_MINIMAL", UI_MENU_HUD_MINIMAL, UI_MENU_HUD_MINIMAL_DESC);   // patch set hudmin, at the next start
+        static const UiTextId hud[] = {UI_MENU_HUD_SHOWN, UI_MENU_HUD_DYNAMIC, UI_MENU_HUD_HIDDEN};
+        if (rt_patch_set("hudpanes") >= 0) {   // generated code older than the patch set has no pane callback
+            opt_choice("DKB_HUD_COUNTERS", UI_MENU_HUD_COUNTERS, hud, 3, UI_MENU_HUD_COUNTERS_DESC);      // dkb_hud.c, live
+            opt_choice("DKB_HUD_OBJECTIVE", UI_MENU_HUD_OBJECTIVE, hud, 3, UI_MENU_HUD_OBJECTIVE_DESC);   // dkb_hud.c, live
+            opt_choice("DKB_HUD_HEARTS", UI_MENU_HUD_HEARTS, hud, 3, UI_MENU_HUD_HEARTS_DESC);            // dkb_hud.c, live
+        }
+    }
     // CRT filter and CRT lines after SMAA, the order of the present chain (vk_crt.c); the game's own HDR picture
     // bypasses them (SDR shaders), which the note says
     static const UiTextId crt[] = {UI_MENU_OFF, UI_MENU_CRT_LOTTES_GRILLE, UI_MENU_CRT_LOTTES_TV, UI_MENU_CRT_HYLLIAN,
@@ -971,6 +1017,10 @@ static void tab_display(float scale) {
         row_fps_limit();
         opt_toggle("DKB_REALTIME", UI_MENU_DKB_REALTIME, UI_MENU_DKB_REALTIME_DESC);
         if (vk_antilag_available()) opt_toggle("DKB_ANTILAG", UI_MENU_ANTILAG, UI_MENU_ANTILAG_DESC);   // vk_antilag.c
+        if (vk_reflex_available()) {   // vk_reflex.c
+            static const UiTextId reflex[] = {UI_MENU_OFF, UI_MENU_REFLEX_ON, UI_MENU_REFLEX_BOOST};
+            opt_choice("DKB_REFLEX", UI_MENU_REFLEX, reflex, 3, UI_MENU_REFLEX_DESC);
+        }
         rows_frame_gen();
     }
     if (!rt_game_version && settings_section(UI_MENU_ULTRAWIDE, "ultrawide")) {
@@ -1057,6 +1107,7 @@ static void tab_game(float scale) {
 static void tab_sound(float scale) {
     opt_begin("##sound", scale);
     opt_slider("DKB_VOLUME", UI_MENU_VOLUME, 0, 100, UI_MENU_VOLUME_DESC, 5, "%.0f %%");
+    opt_slider("DKB_MUSIC_VOLUME", UI_MENU_MUSIC_VOLUME, 0, 100, UI_MENU_MUSIC_VOLUME_DESC, 5, "%.0f %%");   // audio_mixer.c music_mix
     static const UiTextId channels[] = {UI_MENU_CHANNELS_AUTO, UI_MENU_CHANNELS_STEREO, UI_MENU_CHANNELS_51};
     opt_choice("DKB_AUDIO_CHANNELS", UI_MENU_AUDIO_CHANNELS, channels, 3, UI_MENU_AUDIO_CHANNELS_DESC);
     opt_end();
@@ -1219,10 +1270,13 @@ static void rows_controller(void) {
     opt_slider("DKB_RUMBLE_STRENGTH", UI_MENU_RUMBLE_STRENGTH, 0, 300, UI_MENU_RUMBLE_STRENGTH_DESC, 10, "%.0f %%");
     opt_slider("DKB_RUMBLE_CURVE", UI_MENU_RUMBLE_CURVE, 0.2f, 1.5f, UI_MENU_RUMBLE_CURVE_DESC, 0.05f, "%.2f");
     opt_toggle("DKB_RUMBLE_TRIGGERS", UI_MENU_RUMBLE_TRIGGERS, UI_MENU_RUMBLE_TRIGGERS_DESC);
-#ifdef _WIN32
-    {   // input.c loads renhdrum.dll once at startup (input_init), so the change applies at the next start
+#if defined(_WIN32) || defined(__linux__)
+    {   // input.c loads the RenHDrum library once at startup (input_init), so the change applies at the next start
         static const UiTextId names[] = {UI_MENU_AUTO, UI_MENU_OFF};
         opt_choice("DKB_RENHDRUM", UI_MENU_RENHDRUM, names, 2, UI_MENU_RENHDRUM_DESC);
+        if (strcmp(cfg_value("DKB_RENHDRUM"), "off") != 0)
+            opt_slider("DKB_RENHDRUM_SPEAKER", UI_MENU_RENHDRUM_SPEAKER, 0, 100, UI_MENU_RENHDRUM_SPEAKER_DESC, 5,
+                       "%.0f %%");
     }
 #endif
     opt_toggle("DKB_SWITCH2", UI_MENU_SWITCH2, UI_MENU_SWITCH2_DESC);   // switch2.c, at the next start
@@ -1231,6 +1285,7 @@ static void rows_controller(void) {
         opt_choice("DKB_PAD_LIBUSB", UI_MENU_PAD_LIBUSB, names, 3, UI_MENU_PAD_LIBUSB_DESC);
     }
     opt_slider("DKB_STICK_DEADZONE", UI_MENU_STICK_DEADZONE, 0, 50, UI_MENU_STICK_DEADZONE_DESC, 1, "%.0f %%");
+    opt_slider("DKB_TRIGGER_THRESHOLD", UI_MENU_TRIGGER_THRESHOLD, 5, 95, UI_MENU_TRIGGER_THRESHOLD_DESC, 1, "%.0f %%");
     opt_toggle("DKB_PAD_SHORTCUTS", UI_MENU_PAD_SHORTCUTS, UI_MENU_PAD_SHORTCUTS_DESC);
     opt_toggle("DKB_PAD_FULLSCREEN_HOLD", UI_MENU_PAD_FULLSCREEN_HOLD, UI_MENU_PAD_FULLSCREEN_HOLD_DESC);
     opt_toggle("DKB_PAD_BACKGROUND", UI_MENU_PAD_BACKGROUND, UI_MENU_PAD_BACKGROUND_DESC);
@@ -1265,8 +1320,8 @@ static void tab_menu(float scale) {
     opt_begin("##menu", scale);
     static const UiTextId langs[] = {UI_MENU_MENU_LANG_AUTO, UI_MENU_LANGNAME_EN, UI_MENU_LANGNAME_RU,
                                      UI_MENU_LANGNAME_ZH_HANS,
-                                     UI_MENU_LANGNAME_PT_BR};
-    opt_choice("DKB_MENU_LANG", UI_MENU_MENU_LANG, langs, 5, UI_MENU_MENU_LANG_DESC);
+                                     UI_MENU_LANGNAME_PT_BR, UI_MENU_LANGNAME_IT};
+    opt_choice("DKB_MENU_LANG", UI_MENU_MENU_LANG, langs, 6, UI_MENU_MENU_LANG_DESC);
     static const UiTextId themes[] = {UI_MENU_THEME_DK, UI_MENU_THEME_CLASSIC};
     opt_choice("DKB_MENU_THEME", UI_MENU_THEME, themes, 2, UI_MENU_THEME_DESC);
     opt_toggle("DKB_MENU_HINT", UI_MENU_HINT, UI_MENU_HINT_DESC);

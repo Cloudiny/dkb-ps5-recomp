@@ -28,6 +28,7 @@ from . import exefs_patch
 from . import ini
 from . import dlss
 from . import fsr4
+from . import fsr4fi
 from . import renhdrum
 from .events import LauncherReporter, Reporter, render
 from .runner import Context, InstallError, Step, run_steps
@@ -636,11 +637,17 @@ def preflight(layout, options, dest, temp, rep):
     if nup_arg:
         if source_missing:
             raise InstallError('dkb.need_nup')
+        if getattr(options, 'romfs_in_place', False) and any(p.suffix.lower() == '.nx' for p in nup_arg):
+            raise InstallError('dkb.in_place_nx', path=', '.join(map(str, nup_arg)))   # an .nx keeps files in blocks
         rep.progress('check', 'dkb_base')
         game, hashes, files, aoc_source_sha256 = nup_source(layout, nup_arg, select)
         inputs, sources = tuple(nup_arg), {'nup': str(nup_arg[0]), 'nup_package': select}
         if len(nup_arg) > 1:   # one file keeps the state it always had
             sources['nup_extra'] = [str(p) for p in nup_arg[1:]]
+        # In place: the game reads the files out of the .nup files (romfs_nup, runtime/romfs.c) and nothing is packed.
+        # A resume from the recorded files keeps the choice; naming the files again without the option packs a copy.
+        if getattr(options, 'romfs_in_place', False) or (use_recorded_source and recorded.get('romfs_in_place')):
+            sources['romfs_in_place'] = True
     else:
         if not exefs_arg or not romfs_arg:
             raise InstallError('dkb.need_folders')
@@ -834,6 +841,30 @@ def nuget_needs_fallback(temp):
     return os.name != 'nt' and any(c.isspace() for c in str(temp / 'nuget'))
 
 
+def space_free_tmpdir(posix=os.name != 'nt'):
+    """A new folder without a space for TMPDIR, or None when the system temporary folder has no space. MSBuild's Exec
+    task writes its command to <TMPDIR>/<name>.exec.cmd and runs it unquoted on POSIX, so NativeAOT's check for clang
+    fails when that path has a space, as RecompLauncher's .recomplauncher-tmp inside "Recomp Library" does (#702)."""
+    if not posix or not any(c.isspace() for c in tempfile.gettempdir()):
+        return None
+    root = nuget_fallback_root(posix)
+    return Path(tempfile.mkdtemp(prefix='dkb-tmp-', dir=root)) if root else None
+
+
+def homebrew_link_dirs(darwin=sys.platform == 'darwin', prefixes=(Path('/opt/homebrew'), Path('/usr/local'))):
+    """Homebrew's library folders that hold OpenSSL and Brotli, on macOS. Homebrew's dotnet@10 builds NativeAOT to link
+    with -lssl -lcrypto -lbrotlienc -lbrotlidec -lbrotlicommon (Microsoft's own .NET does not), and its openssl@3 is
+    keg-only, so neither clang nor ld64 finds those libraries unless LIBRARY_PATH names the folders (#708)."""
+    if not darwin:
+        return []
+    dirs = []
+    for prefix in prefixes:
+        for d, lib in ((prefix / 'opt' / 'openssl@3' / 'lib', 'libssl.dylib'), (prefix / 'lib', 'libbrotlienc.dylib')):
+            if (d / lib).exists() and d not in dirs:
+                dirs.append(d)
+    return dirs
+
+
 def nuget_fallback_root(posix=os.name != 'nt'):
     """The first folder without a space that we can write to, for NuGet's packages when the setup's own folder has a
     space: the system temporary folder, then a per-user cache folder, then (POSIX) /var/tmp or (Windows) the drive root.
@@ -924,8 +955,8 @@ class Check(Step):
         need = ctx.info['romfs_size'] + (3 << 30) + (temp_need if same_disk else 0)
         ctx.reporter.emit('space', dest=str(ctx.dest), need=need, free=free, temp=str(ctx.temp),
                           temp_need=temp_need, temp_free=temp_free, same_disk=same_disk)
-        # Name the disk that is short: the temporary folder defaults to the setup folder (layout.temp), not the install
-        # folder, so a player who only moves the install folder to a roomier disk still fails on the setup's disk.
+        # Name the disk that is short: the temporary folder is beside the install folder unless --temp names another,
+        # which can be on another disk.
         gib = lambda n: round(n / (1 << 30), 1)
         if free < need:
             raise InstallError('dkb.space', path=str(ctx.dest), need=gib(need), free=gib(free))
@@ -980,7 +1011,7 @@ class Data(Step):
         parts = [ctx.info['hashes'], ctx.info['romfs_id'], ctx.info['pipeline'],
                  sha256(ctx.layout.tools / 'dkb_pack_romfs.py')]
         if ctx.info['in_place']:
-            parts.append(['romfs_in_place', ctx.info['sources']['romfs']])
+            parts.append(['romfs_in_place', ctx.info['sources'].get('romfs', 'nup')])
         if 'nup' in ctx.info['sources']:   # folder installs keep the key they had before .nup input existed
             parts += [sha256(ctx.layout.tools / 'extract_nup.py'), ctx.info['sources']['nup_package']]
             files = [ctx.info['sources']['nup'], *ctx.info['sources'].get('nup_extra', ())]
@@ -996,6 +1027,8 @@ class Data(Step):
             return False
         try:
             expected_exefs(ctx.layout, ctx.dest / 'exefs', ctx.info['game'])
+            if 'map_sha256' in record:
+                return self.map_current(ctx, record)
             if 'loose' in record:
                 if ctx.info.get('dest_in_place_cached'):
                     # preflight already checked the index fingerprint and every indexed file's existence and size
@@ -1012,6 +1045,8 @@ class Data(Step):
         if not ctx.verify and (ctx.info.get('dest_source_cached') or ctx.info.get('dest_in_place_cached')):
             # A release update may keep a current checkpoint; --verify deliberately bypasses this fast path.
             return self.current(ctx, record)
+        if 'map_sha256' in record:
+            return self.map_current(ctx, record)
         if 'loose' in record:
             try:
                 files = ctx.info['files']
@@ -1042,7 +1077,8 @@ class Data(Step):
             # below against the preflight list taken from the same records.
             romfs = Path(sources['nup'])
             run_tool(ctx, self.id, [ctx.layout.python, ctx.layout.tools / 'extract_nup.py', romfs,
-                                     *sources.get('nup_extra', ()), '--select', sources['nup_package'], '--pack', '--aoc', '--out', stage])
+                                     *sources.get('nup_extra', ()), '--select', sources['nup_package'],
+                                     '--map' if ctx.info['in_place'] else '--pack', '--aoc', '--out', stage])
         else:
             exefs = Path(sources['exefs'])
             for name in ctx.info['hashes']:
@@ -1057,8 +1093,10 @@ class Data(Step):
             ctx.keys[self.id] = self.key(ctx)
         expected_exefs(ctx.layout, stage / 'exefs', ctx.info['game'])
         if ctx.info['in_place']:
-            return self.in_place(ctx, stage, romfs)
+            return self.in_place_nup(ctx, stage) if 'nup' in sources else self.in_place(ctx, stage, romfs)
         set_romfs_dir(ctx, None)
+        ensure_plain(ctx.dest / 'romfs' / 'romfs-nup.bin')
+        (ctx.dest / 'romfs' / 'romfs-nup.bin').unlink(missing_ok=True)   # the map of an earlier in-place install
         if ctx.info['packed']:
             for name in ('romfs.bin', 'index.json'):
                 copy_file(romfs / name, stage / 'romfs' / name)
@@ -1103,6 +1141,50 @@ class Data(Step):
                 'romfs_file_count': len(manifest['files']), 'romfs_index_schema': ROMFS_INDEX_SCHEMA,
                 'romfs_data_format': ctx.info['romfs_data_format']}
 
+    def map_current(self, ctx, record):
+        """The installed map of a RomFS read from the .nup files: the ExeFS, the index and the map are the recorded ones
+        and the index names the .nup files this run uses. Their contents were checked when the map was written, and the
+        game checks each container's table of contents when it starts."""
+        try:
+            romfs = ctx.dest / 'romfs'
+            manifest = json.loads((romfs / 'index.json').read_text(encoding='utf-8'))
+            sources = ctx.info['sources']
+            nup = [str(Path(p).resolve()) for p in (sources['nup'], *sources.get('nup_extra', ()))]
+            return (sha256(romfs / 'index.json') == record['index_sha256'] and
+                    sha256(romfs / 'romfs-nup.bin') == record['map_sha256'] and
+                    manifest.get('nup') == nup and all(Path(p).is_file() for p in nup) and
+                    not (romfs / 'romfs.bin').exists())
+        except (OSError, InstallError, KeyError, ValueError):
+            return False
+
+    def in_place_nup(self, ctx, stage):
+        """Install the index.json and romfs-nup.bin tools/extract_nup.py --map wrote, after checking that they list the
+        files of the preflight; romfs_nup in dkb.ini points the game at the map and the installed romfs.bin, if any, is
+        removed. The add-on folders come from the same run as in the packed install."""
+        romfs = stage / 'romfs'
+        manifest = json.loads((romfs / 'index.json').read_text(encoding='utf-8'))
+        files = ctx.info['files']
+        sources = ctx.info['sources']
+        if ([(e['path'], e['size']) for e in manifest['files']] != [(e['path'], e['size']) for e in files] or
+                manifest.get('nup') != [str(Path(p).resolve()) for p in (sources['nup'], *sources.get('nup_extra', ()))]):
+            raise InstallError('dkb.input_changed', path=sources['nup'])
+        for name in ctx.info['hashes']:
+            copy_file(stage / 'exefs' / name, ctx.dest / 'exefs' / name)
+        for name in ('index.json', 'romfs-nup.bin'):
+            copy_file(romfs / name, ctx.dest / 'romfs' / name)
+        for folder in sorted((stage / 'aoc').glob('aoc-*')):
+            try:
+                for name in ('romfs.bin', 'aoc-index.bin'):
+                    copy_file(folder / name, ctx.dest / folder.name / name)
+            except (InstallError, OSError) as e:
+                ctx.reporter.log(f'{self.id}: add-on content {folder.name} not installed: {e}')
+        ensure_plain(ctx.dest / 'romfs' / 'romfs.bin')
+        (ctx.dest / 'romfs' / 'romfs.bin').unlink(missing_ok=True)
+        installed = ctx.dest / 'romfs' / 'romfs-nup.bin'
+        set_romfs_dir(ctx, None, str(installed.resolve()))
+        return {'sha256': ctx.info['romfs_id'], 'romfs_file_count': len(files),
+                'romfs_index_schema': ROMFS_INDEX_SCHEMA, 'romfs_data_format': ctx.info['romfs_data_format'],
+                'index_sha256': sha256(ctx.dest / 'romfs' / 'index.json'), 'map_sha256': sha256(installed)}
 
     def verify_in_place(self, ctx):
         """Check the installed ExeFS and both parts of the packed RomFS before reusing them."""
@@ -1139,19 +1221,78 @@ class Data(Step):
         copy_file(stage / 'romfs' / 'index.json', ctx.dest / 'romfs' / 'index.json')
         ensure_plain(ctx.dest / 'romfs' / 'romfs.bin')
         (ctx.dest / 'romfs' / 'romfs.bin').unlink(missing_ok=True)
-        set_romfs_dir(ctx, str(romfs))
+        ensure_plain(ctx.dest / 'romfs' / 'romfs-nup.bin')
+        (ctx.dest / 'romfs' / 'romfs-nup.bin').unlink(missing_ok=True)
+        set_romfs_dir(ctx, str(romfs), None)
         return {'loose': str(romfs), 'sha256': ctx.info['romfs_id'],
                 'romfs_file_count': len(ctx.info['files']), 'romfs_index_schema': ROMFS_INDEX_SCHEMA,
                 'romfs_data_format': ctx.info['romfs_data_format'],
                 'index_sha256': sha256(ctx.dest / 'romfs' / 'index.json')}
-def set_romfs_dir(ctx, folder):
-    """romfs_dir in dkb.ini: the folder the game reads in place, or None to remove the key (the packed image)."""
+def set_romfs_dir(ctx, folder, nup=None):
+    """romfs_dir and romfs_nup in dkb.ini: the folder, or the map of .nup files, the game reads in place; None removes
+    the key. Neither is set for the packed image, and one mode never leaves the other's key behind."""
     for name in ('dkb.ini', 'dkb.ini.tmp', 'totk.ini'):
         ensure_plain(ctx.dest / name)
-    if folder or (ctx.dest / 'dkb.ini').is_file() or (ctx.dest / 'totk.ini').is_file():
+    if folder or nup or (ctx.dest / 'dkb.ini').is_file() or (ctx.dest / 'totk.ini').is_file():
         ctx.dest.mkdir(parents=True, exist_ok=True)
         ini.write(ctx.dest, None, ctx.layout.ini_example, 'dkb.ini', fallback='totk.ini',
-                  change=lambda text: ini.set_value(text, 'romfs_dir', folder, 'files'))
+                  change=lambda text: ini.set_value(ini.set_value(text, 'romfs_dir', folder, 'files'),
+                                                    'romfs_nup', nup, 'files'))
+
+
+class AocFolder(Step):
+    """Add-on content (DLC) given as an extracted folder with --dlc <folder> (cli.py dlc_folder gives each folder's RomFS
+    root and its index): packed like the game's RomFS by tools/dkb_pack_romfs.py, indexed by tools/romfs_index.py and
+    installed as aoc-<index>/romfs.bin and aoc-index.bin, the folder runtime/aoc_romfs.c reads. Only part of a run that
+    got the folder; a later setup without --dlc leaves the installed aoc-<index> folders alone. A .nup DLC is not this
+    step's: Data extracts it with the game."""
+    id = 'dkb_aoc_folder'
+
+    def folders(self, ctx):
+        return getattr(ctx.options, 'dlc_dirs', None) or ()
+
+    def enabled(self, ctx):
+        return bool(self.folders(ctx))
+
+    def key(self, ctx):
+        parts = [sha256(ctx.layout.tools / 'dkb_pack_romfs.py'), sha256(ctx.layout.tools / 'romfs_index.py')]
+        for root, index, _ in self.folders(ctx):
+            files = [(p.relative_to(root).as_posix(), p.stat().st_size, p.stat().st_mtime_ns) for p in tree_files(root)]
+            parts.append([index, files])
+        return digest(*parts)
+
+    def current(self, ctx, record):   # sizes only here; verify hashes them
+        try:
+            return all((ctx.dest / f'aoc-{i}' / name).stat().st_size == record['aoc'][str(i)][name]['size']
+                       for _, i, _ in self.folders(ctx) for name in ('romfs.bin', 'aoc-index.bin'))
+        except (KeyError, OSError):
+            return False
+
+    def verify(self, ctx, record):
+        try:
+            return all(sha256(ctx.dest / f'aoc-{i}' / name) == record['aoc'][str(i)][name]['sha256']
+                       for _, i, _ in self.folders(ctx) for name in ('romfs.bin', 'aoc-index.bin'))
+        except (KeyError, OSError):
+            return False
+
+    def run(self, ctx):
+        result = {}
+        for root, index, why in self.folders(ctx):
+            stage = ctx.temp / 'aoc-folder' / f'aoc-{index}'
+            owned_dir(ctx, stage)
+            run_tool(ctx, self.id, [ctx.layout.python, ctx.layout.tools / 'dkb_pack_romfs.py', '--dir', root,
+                                     '--out', stage], name=f'{self.id}-pack-{index}')
+            run_tool(ctx, self.id, [ctx.layout.python, ctx.layout.tools / 'romfs_index.py', '--romfs', stage,
+                                     '--out', stage / 'index'], name=f'{self.id}-index-{index}')
+            copy_file(stage / 'index' / 'romfs-index.bin', stage / 'aoc-index.bin')
+            count = len(json.loads((stage / 'index.json').read_text(encoding='utf-8'))['files'])
+            result[str(index)] = {}
+            for name in ('romfs.bin', 'aoc-index.bin'):
+                copy_file(stage / name, ctx.dest / f'aoc-{index}' / name)
+                installed = ctx.dest / f'aoc-{index}' / name
+                result[str(index)][name] = {'size': installed.stat().st_size, 'sha256': sha256(installed)}
+            ctx.reporter.log(f'aoc: index {index}: {count} files (folder {root}; index from {why})')
+        return {'aoc': result}
 
 
 class Translator(Step):
@@ -1188,15 +1329,27 @@ class Translator(Step):
                    'DOTNET_ADD_GLOBAL_TOOLS_TO_PATH': 'false', 'DOTNET_SKIP_FIRST_TIME_EXPERIENCE': '1',
                    'DOTNET_NOLOGO': '1', 'DOTNET_CLI_TELEMETRY_OPTOUT': '1'}
             command = [ctx.layout.python, ctx.layout.tools / 'build_xlate.py', '--out', out]
-            if os.name != 'nt':
+            # Linux links with the folder's clang and lld. macOS keeps NativeAOT's default, Apple's clang and ld64:
+            # --llvm asks for lld, which Homebrew's llvm no longer carries (#695).
+            if os.name != 'nt' and sys.platform != 'darwin':
                 command += ['--llvm', ctx.layout.llvm]
                 if ctx.layout.sysroot:
                     command += ['--sysroot', ctx.layout.sysroot]
+            brew = homebrew_link_dirs()
+            if brew:
+                env['LIBRARY_PATH'] = os.pathsep.join([*map(str, brew), *filter(None, [os.environ.get('LIBRARY_PATH')])])
+                ctx.reporter.log(f'translator: the linker also searches {", ".join(map(str, brew))} (Homebrew\'s .NET)')
+            tmp = space_free_tmpdir()
+            if tmp:
+                ctx.reporter.log(f'translator: the temporary folder has a space, so MSBuild uses {tmp}')
+                env['TMPDIR'] = str(tmp)
             try:
                 run_tool(ctx, self.id, command, env)
             finally:
                 if nuget.parent != ctx.temp:
                     shutil.rmtree(nuget, ignore_errors=True)
+                if tmp:
+                    shutil.rmtree(tmp, ignore_errors=True)
             source = out / ('dkb_xlate' + EXE)
         if source.with_suffix('.id').read_text(encoding='ascii').strip() != ctx.info['identity']:
             raise InstallError('dkb.translator_mismatch')
@@ -1278,7 +1431,7 @@ class Compile(Step):
                 ctx.layout.tools / 'data' / f'expected-{game}.json', '--gen', ctx.temp / 'gen', '--out', out,
                 '--modules', 'main,sdk', '--exefs', ctx.dest / 'exefs', '--romfs', ctx.dest / 'romfs',
                 '--profile', ctx.dest / 'profile', '--runtime', ctx.layout.runtime, '--toolchain', ctx.layout.llvm,
-                '--ninja', ctx.layout.ninja, '--jobs', ctx.options.jobs, '--full-build']
+                '--ninja', ctx.layout.ninja, '--jobs', ctx.options.jobs, '--full-build', '--stage-runtime']
         lib = prebuilt_runtime(ctx.layout)
         if lib:
             args += ['--runtime-lib', lib]
@@ -1388,14 +1541,14 @@ class WideLayouts(Step):
 
 
 def bind_lines(ctx):
-    """The bind_ lines of the install's dkb.ini (not bind_skip, which is no key binding), sorted: what the keyboard prompts
-    are made from. Nothing when there is no dkb.ini (the default keys)."""
+    """The bind_ lines of the install's dkb.ini, in order because later bindings can override earlier ones.
+    Ignore bind_skip, which is no key binding. No dkb.ini means the default keys."""
     try:
         text = (ctx.dest / 'dkb.ini').read_text(encoding='utf-8-sig', errors='replace')
     except OSError:
         return []
-    return sorted(line.strip() for line in text.splitlines()
-                  if line.strip().lower().startswith('bind_') and not line.strip().lower().startswith('bind_skip'))
+    return [line for line in map(str.strip, text.splitlines())
+            if line.lower().startswith('bind_') and not line.lower().startswith('bind_skip')]
 
 
 class PadPrompts(Step):
@@ -1462,6 +1615,28 @@ def fsr4_platform():
     return os.name == 'nt'
 
 
+def fsr4fi_platform():
+    """Where setup makes the FSR 4 frame generation pack: installer/fsr4fi.py platform()."""
+    return fsr4fi.platform()
+
+
+def fsr4fi_choice(state, choice, reporter):
+    """state['fsr4fi'] from --fsr4fi: accept records fsr4.TAG (the user accepted AMD's license of that release), off
+    drops it, no option keeps it, unless it names another release, whose license is then to be accepted again."""
+    if choice == 'accept':
+        state['fsr4fi'] = fsr4.TAG
+    elif choice == 'off':
+        state.pop('fsr4fi', None)
+    elif state.get('fsr4fi') not in (None, fsr4.TAG):
+        state.pop('fsr4fi', None)
+        reporter.warning('warn.dkb_fsr4fi_new_release', release=fsr4.TAG)
+
+
+def renhdrum_platform():
+    """Where setup fetches RenHDrum's library: Windows and Linux."""
+    return os.name == 'nt' or sys.platform.startswith('linux')
+
+
 class Fsr4(Step):
     """AMD FSR 4's Vulkan libraries next to dkb.exe (installer/fsr4.py), only when the user asked for them and accepted
     AMD's license of the pinned release: --fsr4 accept (the window asks first), recorded as state['fsr4'] = that release
@@ -1503,9 +1678,116 @@ class Fsr4(Step):
         return {'files': True, 'tag': fsr4.TAG}
 
 
+class Fsr4fi(Step):
+    """The FSR 4 frame generation pack beside the game (installer/fsr4fi.py), on Linux, only when the user asked for it
+    and accepted AMD's license of the pinned release: --fsr4fi accept (the window asks first), recorded as
+    state['fsr4fi'] = that release so a later setup keeps it. AMD's DLL file is fetched into the work folder (nothing
+    loads it) and tools/fsr4fi/static.py makes the pack from it and its description in tools/fsr4fi/desc/.
+
+    --fsr4fi off stops; the pack stays, and so does the record of the files setup made, so a later accept takes the
+    folder as setup's own again. Each failure (the download, spirv-as or spirv-dis missing, no description, a pack the
+    description refuses, a folder setup did not make) is a warning of its own and setup goes on: the game then uses its
+    built-in interpolation, and the step is not current, so the next setup tries again. A refused pack leaves the old
+    one as it was (static.py writes beside it and renames).
+
+    A pack --fsr4fi-pack made before setup installed the folder carries its record in the pack (fsr4fi.MARK): the step
+    goes by it when its own record lists no files (fsr4fi.record_for), so it takes that pack as its own."""
+    id = 'dkb_fsr4fi'
+
+    def key(self, ctx):
+        if not ctx.state.get('fsr4fi'):
+            return digest('fsr4fi', 'off')
+        return digest('fsr4fi', ctx.state['fsr4fi'], fsr4.FG_FILE[3], fsr4fi.description_digest(ctx.layout.tools))
+
+    def current(self, ctx, record):
+        if not ctx.state.get('fsr4fi') or not fsr4fi_platform():
+            return True
+        files = record.get('files')
+        if record.get('pack') is not True or not isinstance(files, dict):
+            return False
+        try:   # sizes only here; verify hashes them. The names are the description's: its digest is in the key.
+            return (ctx.dest / fsr4.LICENSE[1]).stat().st_size == fsr4.LICENSE[2] and all(
+                (ctx.dest / fsr4fi.PACK / name).stat().st_size == size for name, size in files.items())
+        except OSError:
+            return False
+
+    def verify(self, ctx, record):
+        if not ctx.state.get('fsr4fi') or not fsr4fi_platform():
+            return True
+        desc = fsr4fi.load_description(ctx.layout.tools)
+        try:
+            license_ok = sha256(ctx.dest / fsr4.LICENSE[1]) == fsr4.LICENSE[3]
+        except OSError:
+            license_ok = False
+        return (record.get('pack') is True and desc is not None and license_ok
+                and fsr4fi.matches(ctx.layout.tools, ctx.dest / fsr4fi.PACK, desc))
+
+    def run(self, ctx):
+        old = fsr4fi.record_for(ctx.dest, ctx.record(self.id) or {})   # with no files of its own: the mark's
+        kept = {k: old[k] for k in fsr4fi.KEPT if k in old}   # who made the folder, from what
+        if not ctx.state.get('fsr4fi'):
+            return {'pack': False, **kept}
+        if not fsr4fi_platform():
+            ctx.reporter.log('fsr4fi: setup makes the frame generation pack on Linux only; nothing done')
+            return {'pack': False, **kept}
+        pack = ctx.dest / fsr4fi.PACK
+        if fsr4fi.owner(pack, old) == 'hand':
+            ctx.reporter.warning('warn.dkb_fsr4fi_foreign', path=str(pack))
+            return {'pack': False, **kept}
+        tools = ctx.layout.tools
+        desc = fsr4fi.load_description(tools)
+        if desc is None:
+            ctx.reporter.warning('warn.dkb_fsr4fi_description', release=fsr4.TAG,
+                                 path=str(fsr4fi.description_path(tools)))
+            return {'pack': False, **kept}
+        static = fsr4fi.static(tools)
+        # spirv-as and spirv-dis: the setup's own bin when it has them, else PATH. The AppImage carries them
+        # (tools/make_release_linux.py build_spirv_tools); the source package asks for the spirv-tools package
+        # (tools/release/setup.sh --check).
+        bin_dir = ctx.layout.root / 'bin'
+        bin_dir = str(bin_dir) if bin_dir.is_dir() else None
+        try:   # before the download: without the tools the file is of no use
+            static.find_tools(bin_dir)
+        except static.ToolsMissing as error:
+            ctx.reporter.warning('warn.dkb_fsr4fi_tools', missing=' '.join(error.missing), folder=bin_dir or '-')
+            return {'pack': False, **kept}
+        work = ctx.temp / fsr4fi.WORK
+        for path in (work / fsr4.LICENSE[1], work / fsr4.FG_FILE[1], ctx.dest / fsr4.LICENSE[1]):
+            ensure_plain(path)
+            ensure_plain(path.with_name(path.name + '.part'))
+        for name in (fsr4fi.PACK, fsr4fi.PACK + '.tmp', fsr4fi.PACK + '.old'):
+            ensure_plain(ctx.dest / name)
+        total = fsr4.fg_total_bytes()
+        ctx.reporter.progress(self.id, 'dkb_fetch', 0, total, 'bytes', force=True)
+        try:   # a file already in the work folder with the pinned hash is kept
+            dll = fsr4.fetch_fg(work, lambda done: ctx.reporter.progress(self.id, 'dkb_fetch', done, total, 'bytes'))
+        except fsr4.FetchError as error:
+            ctx.reporter.warning('warn.dkb_fsr4fi_fetch_failed', file=error.args[0], detail=error.args[1])
+            return {'pack': False, **kept}
+        ctx.reporter.progress(self.id, 'dkb_pack', force=True)
+        try:
+            report = static.make(str(dll), desc, str(pack), tools=bin_dir)
+        except static.ToolsMissing as error:
+            ctx.reporter.warning('warn.dkb_fsr4fi_tools', missing=' '.join(error.missing), folder=bin_dir or '-')
+            return {'pack': False, **kept}
+        except static.Refused as error:
+            ctx.reporter.warning('warn.dkb_fsr4fi_refused', detail=str(error))
+            return {'pack': False, **kept}
+        files = {name: (pack / name).stat().st_size for name in desc['pack']}
+        try:
+            fsr4fi.place_license(work, ctx.dest)
+        except fsr4.FetchError as error:
+            ctx.reporter.warning('warn.dkb_fsr4fi_fetch_failed', file=error.args[0], detail=error.args[1])
+            return {**kept, 'pack': False, 'files': files, 'made': fsr4fi.made(tools)}
+        ctx.reporter.log(f'fsr4fi: made {pack} for {" ".join(report["sizes"])}: {report["pipelines"]} pipelines')
+        return {**kept, 'pack': True, 'tag': fsr4.TAG, 'dll': fsr4.FG_FILE[3], 'sizes': report['sizes'],
+                'files': files, 'made': fsr4fi.made(tools)}
+
+
 class Dlss(Step):
-    """NVIDIA's nvngx_dlss.dll and nvngx_dlssg.dll next to dkb.exe (installer/dlss.py), only when the user asked for
-    them and accepted NVIDIA's license of the pinned release: --dlss accept (the window asks first), recorded as
+    """NVIDIA's DLSS files of this OS next to the game (installer/dlss.py: nvngx_dlss.dll and nvngx_dlssg.dll on
+    Windows, libnvidia-ngx-dlss.so.<version> on Linux), only when the user asked for them and accepted NVIDIA's license
+    of the pinned release: --dlss accept (the window asks first), recorded as
     state['dlss'] = that release so a later setup keeps them. --dlss off stops fetching them; files already there stay.
     A failed download warns and setup goes on; the next setup tries again. DLSS needs an NVIDIA RTX GPU; setup does not
     check for one."""
@@ -1515,7 +1797,7 @@ class Dlss(Step):
         return digest('dlss', ctx.state.get('dlss') or 'off')
 
     def current(self, ctx, record):
-        if not ctx.state.get('dlss') or not fsr4_platform():
+        if not ctx.state.get('dlss') or not dlss.supported():
             return True
         try:   # sizes only here; verify hashes them
             return record.get('files') is True and all(
@@ -1524,13 +1806,13 @@ class Dlss(Step):
             return False
 
     def verify(self, ctx, record):
-        return not ctx.state.get('dlss') or not fsr4_platform() or dlss.installed(ctx.dest)
+        return not ctx.state.get('dlss') or not dlss.supported() or dlss.installed(ctx.dest)
 
     def run(self, ctx):
         if not ctx.state.get('dlss'):
             return {'files': False}
-        if not fsr4_platform():
-            ctx.reporter.log('dlss: DLSS is for Windows only here; nothing fetched')
+        if not dlss.supported():
+            ctx.reporter.log('dlss: NVIDIA publishes DLSS for Windows and Linux only; nothing fetched')
             return {'files': False}
         for _, name, _, _ in (dlss.LICENSE, *dlss.FILES):
             ensure_plain(ctx.dest / name)
@@ -1546,7 +1828,7 @@ class Dlss(Step):
 
 
 class Renhdrum(Step):
-    """RenHDrum's renhdrum.dll and its license files next to dkb.exe (installer/renhdrum.py), on Windows. The library
+    """RenHDrum's library and its license files next to the game (installer/renhdrum.py), on Windows and Linux. It
     is MIT OR Apache-2.0, so nothing is asked; the game loads it only while renhdrum = auto (F1 > Controls). A failed
     download warns and setup goes on without it; the next setup tries again. --renhdrum off, recorded as
     state['renhdrum'] = 'off' so a later setup keeps it, fetches nothing and leaves files already there untouched."""
@@ -1556,7 +1838,7 @@ class Renhdrum(Step):
         return digest('renhdrum', renhdrum.TAG, ctx.state.get('renhdrum') or 'on')
 
     def current(self, ctx, record):
-        if not fsr4_platform() or ctx.state.get('renhdrum') == 'off':
+        if not renhdrum_platform() or ctx.state.get('renhdrum') == 'off':
             return True
         try:   # sizes only here; verify hashes them
             return record.get('files') is True and all(
@@ -1565,11 +1847,11 @@ class Renhdrum(Step):
             return False
 
     def verify(self, ctx, record):
-        return not fsr4_platform() or ctx.state.get('renhdrum') == 'off' or renhdrum.installed(ctx.dest)
+        return not renhdrum_platform() or ctx.state.get('renhdrum') == 'off' or renhdrum.installed(ctx.dest)
 
     def run(self, ctx):
-        if not fsr4_platform():
-            ctx.reporter.log('renhdrum: renhdrum.dll is for Windows only; nothing fetched')
+        if not renhdrum_platform():
+            ctx.reporter.log('renhdrum: no RenHDrum library for this platform; nothing fetched')
             return {'files': False}
         if ctx.state.get('renhdrum') == 'off':
             ctx.reporter.log('renhdrum: turned off; nothing fetched, files already there stay')
@@ -1618,9 +1900,10 @@ class Cleanup(Step):
     id, always = 'cleanup', True
 
     def run(self, ctx):
-        # Update 458752 keeps generated C and objects so a second install does not relift or recompile.
-        keep = ctx.info['game'] != GAME
-        for name in ('data', 'build/wide-overlays', 'xlate', 'dotnet-home', 'nuget') if keep else ('data', 'gen', 'build', 'xlate', 'dotnet-home', 'nuget'):
+        # The generated C and the objects stay (about 1.2 GB): the next update relifts and recompiles only what changed
+        # (Lift writes unchanged chunks without touching them, build_game.py --stage-runtime compares the runtime by
+        # content), where deleting them made every update relift and recompile everything.
+        for name in ('data', 'build/wide-overlays', 'xlate', 'dotnet-home', 'nuget'):
             p = ctx.temp / name
             if p.exists():
                 owned_dir(ctx, p)
@@ -1628,8 +1911,8 @@ class Cleanup(Step):
 
 
 def all_steps():
-    return [Check(), Data(), Translator(), Lift(), Compile(), Shaders(), WideLayouts(), PadPrompts(), Fsr4(), Dlss(),
-            Renhdrum(), Prepare(), Cleanup()]
+    return [Check(), Data(), AocFolder(), Translator(), Lift(), Compile(), Shaders(), WideLayouts(), PadPrompts(), Fsr4(), Fsr4fi(),
+            Dlss(), Renhdrum(), Prepare(), Cleanup()]
 
 
 def cancel(*_):
@@ -1648,8 +1931,12 @@ def write_owner(path, value):
 
 def nested_work(dest, temp, layout_temp):
     """True when the work folder goes inside dest: the AppImage's mount is read-only and its folder may sit on a
-    full disk, so with no --temp the install folder (on the player's chosen drive) holds it."""
-    return bool(os.environ.get('APPIMAGE')) and not temp and not layout_temp
+    full disk, so with no --temp the install folder (on the player's chosen drive) holds it. The same when dest's
+    parent exists but cannot be written, such as an install folder at the root of an SD card on a Steam Deck
+    (/run/media/deck/<card>, owned by root)."""
+    if temp or layout_temp:
+        return False
+    return bool(os.environ.get('APPIMAGE')) or (dest.parent.is_dir() and not os.access(dest.parent, os.W_OK))
 
 
 def fix_temp_env(temp):
@@ -1952,6 +2239,7 @@ def main(options):
         elif ctx.state.get('fsr4') not in (None, fsr4.TAG):
             ctx.state.pop('fsr4', None)   # accepted for another release: its license is to be accepted again
             rep.warning('warn.dkb_fsr4_new_release', release=fsr4.TAG)
+        fsr4fi_choice(ctx.state, getattr(options, 'fsr4fi', None), rep)   # accept: AMD's license of fsr4.TAG
         choice = getattr(options, 'dlss', None)   # accept: the user accepted NVIDIA's license of dlss.TAG
         if choice == 'accept':
             ctx.state['dlss'] = dlss.TAG

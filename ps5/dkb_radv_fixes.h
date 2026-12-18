@@ -17,7 +17,7 @@ extern "C" {
  * pipeline-keys.bin + boot prebuild run without exhausting PS5's 720 MiB FMEM (Issue #20). */
 #define DKB_RADV_PIPE_SYNC 0
 #define DKB_RADV_FEEDBACK_MODE "restart"
-#define DKB_RADV_REPLAY_THREADS 0
+#define DKB_RADV_REPLAY_THREADS 3
 #define DKB_RADV_ASTC_BC 1
 #define DKB_RADV_ASTC_BC1 1
 #define DKB_RADV_VK_SUBGROUP_PIN 1

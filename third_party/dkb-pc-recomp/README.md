@@ -28,13 +28,29 @@ As far as we know, no other static recompilation of a Switch 2 game is public.
 ## Status
 
 **Playable on recent NVIDIA cards, well past the first level.** Players report runs through layer -101, sublayer 200,
-the Glacier layer, Snow World (Layer 500), the Resort and the Tempest layer. The current release is 0.6.0
-(7 December): device profiles for Windows handhelds, a mod manager with code patches, one-click bug reports, keyboard
-button prompts and map keys, co-op motion, MoltenVK rendering on macOS, optional DLSS before tonemapping, no map
-stutter and fewer slow frames while breaking terrain. The [latest release](https://github.com/Lucas-blip-png/dkb-pc-recomp/releases/latest) carries
+the Glacier layer, Snow World (Layer 500), the Resort and the Tempest layer. The current release is 0.7.2
+(17 December), a patch on 0.7.0 about the launcher: updates that recompile only what changed (about a minute instead
+of ten), a launcher that asks before each update and has a Settings page, and the DLC folder in the setup window.
+0.7.1 (17 December) added a dynamic HUD, a trigger threshold and fixes for RecompLauncher, the Groove Layer, ultrawide
+ambient occlusion, macOS and the Steam Deck. 0.7.0 (12 December) brought ambient occlusion, FXAA, Intel XeSS, high-resolution and far shadows, a draw distance setting, a
+Minimal HUD, NVIDIA Reflex, a choice of DLSS model, DLSS on Linux, AMD's machine-learning frame generation on Linux,
+music volume, more game languages, and the RomFS read straight from your `.nup` files. The [latest release](https://github.com/Lucas-blip-png/dkb-pc-recomp/releases/latest) carries
 `DKB-Launcher.exe`, one small Windows file that installs the build tools, builds the game from your own dump (`.nup`,
 `.nx` or folders) and updates in place with one click. It also has the setup zip, a Linux AppImage, and a
 macOS preview: [docs/installer.md](docs/installer.md).
+
+New in 0.7.0:
+- Picture (F1 > Display, off by default): ambient occlusion (`ao`), FXAA (`smaa = fxaa`), Intel XeSS (`upscaler =
+  xess`), decoration draw distance (`draw_distance`), high-resolution shadows (`shadow_high`), far shadows
+  (`shadow_far`) and a Minimal HUD (`hud_minimal`, #704).
+- Upscalers: the DLSS model (`dlss_preset`, #727), DLSS on 3.2.0 at `dlss_mode = auto`, DLSS on Linux (#715) and AMD's
+  FSR 4 frame generation on Linux (#713, #714).
+- Frame rate: NVIDIA Reflex (`reflex`), a "Match monitor" limit, no dropped frame on 59.94 Hz monitors, and a 240 fps
+  ceiling for the real-time step (#411).
+- Sound, language and controls: music volume, English (UK), French (Canada), Spanish (Latin America) and Thai game
+  languages (#677), the DualSense speaker volume (#729) and RenHDrum on Linux (#699).
+- Setup: the RomFS read in place from `.nup` files (#545), Linux paths with a space (#702), Homebrew's .NET on macOS
+  (#695, #708), and Quit game closing at once on Intel (#3).
 
 New in 0.6.0:
 - Handhelds: device profiles for the Steam Deck, ROG Ally, Legion Go and MSI Claw families (`device_profile`).
@@ -101,34 +117,29 @@ New in 0.5.0:
 
 The full list, with credits, is in the release notes. What still fails:
 
-- GPU hangs under RADV on Linux (#99, #122, #198, #204), and a driver fault on Intel Arc (#3).
-- Guest crashes without a reproduction here (#126, #148), and a device loss on an RTX 5080 at B1000 (#336).
-- Hitches in the Resort and Tempest layers on 4 GB cards (#437; `preset = 1` or `astc_bc = 1`).
-- Heavy scenes stay around 40 to 45 fps on CPUs with 4 to 6 threads ([docs/dkb-lowend.md](docs/dkb-lowend.md)).
-- Text is soft above 1080p unless `scene_res = full` (#214).
+- Guest crashes without a reproduction here: #126 (Lagoon to Hilltop tunnel), #642, #573 and #707. An input recording
+  from F1 is the fastest way to send one.
+- Stray particles (sparks, orange droplets) in some places on AMD (#524, #571), and an orange haze in one frozen-layer
+  room on one laptop (#450).
+- CPUs with 4 to 6 threads: the Hilltop Layer averages about 56 fps on 4 threads of a 5700X, limited by the game's own
+  code rather than the replay (#141, [docs/dkb-lowend.md](docs/dkb-lowend.md)); `draw_distance` helps there.
 
 Earlier releases: 0.4.0 fixed the Snow World and Glacier device loss on NVIDIA and the AMD Windows device loss.
 0.4.1 added the FSR 3.1 and FSR 4 upscalers, frame generation, CRT and window filters, and Polish. 0.4.2 cut
 stalls in heavy scenes, on first runs and on CPUs with few threads.
 
-**Next: 0.6.0.** The next large release is about four things:
-- Handhelds: device profiles for the Steam Deck, ROG Ally and Ally X, Legion Go and Go S, MSI Claw and similar
-  machines, picked automatically, with settings and a menu that fit a small screen.
-- Mods: a mod manager in F1 (enable, disable and order mods, see conflicts), mods in the layout Switch emulators use
-  (`romfs/`, `exefs/`, zip), and code patches (`.pchtxt`, IPS) applied when setup builds the game.
-- Debugging and testing: a one-click bug report zip, recording a whole repro (input, waits and save), a debug page in
-  F1, and batches of scripted runs that compare builds.
-- The open crashes and slowdowns, alongside.
-
-Already in the `bananza` branch for it: the handheld profiles and the bug report zip, the mod manager with Switch-layout
-mods, zips and code patches, input recordings that replay as a whole scenario, the F1 Debug tab, keyboard button
-prompts (#637), a native Metal back end for Apple Silicon (`DKB_GPU=metal`, #628), the fullscreen setting applied
-again at start (#644) and `audio_period` for devices that crackle (#576).
+**Next: 0.8.0.** The next release is about:
+- The open crashes (#126, #642, #573, #707), with the input recordings players send.
+- AMD image problems: the stray particles (#524, #571).
+- A dynamic HUD (#704), now on `bananza`: the counters, the objective and the hearts each shown, hidden or shown only
+  for a few seconds after they change (`hud_counters`, `hud_objective`, `hud_hearts`, F1 > Display); and the handheld
+  numbers testers send (#671).
+- macOS: the next steps of the native Metal back end (#151) beside MoltenVK.
 
 Progress: [roadmap #10](https://github.com/Lucas-blip-png/dkb-pc-recomp/issues/10). If you own a handheld, the
 [tester guide](docs/tester-guide.md) says what to measure.
 
-RecompLauncher on Linux and macOS: [docs/recomp-launcher.md](docs/recomp-launcher.md). Progress, day by day: [docs/devlog.md](docs/devlog.md). Last updated: 3 December 2026.
+RecompLauncher on Linux and macOS: [docs/recomp-launcher.md](docs/recomp-launcher.md). Progress, day by day: [docs/devlog.md](docs/devlog.md). Last updated: 12 December 2026.
 
 | Phase | | State |
 | --- | --- | --- |
@@ -137,7 +148,7 @@ RecompLauncher on Linux and macOS: [docs/recomp-launcher.md](docs/recomp-launche
 | F2 NVN 2 | ✅ | 700 NVN 2 entry points answered; the game loop runs. 51 new command buffer calls (mesh shaders, VRS, DLSS, push constants…) are accepted but not recorded yet. |
 | F3 Shaders | ✅ | All 4,820 Ampere shader stages of the first 3D scene go through Eglantine's Ampere-to-Maxwell lowering and TotK Recomp's translator to SPIR-V. |
 | F4 Vulkan | ✅ | The title screen and the tutorial's 3D scene render. |
-| F5 Playable | ✅ | Controller, guide movies (VP9), push constants, installer and releases 0.1.0 to 0.4.0. |
+| F5 Playable | ✅ | Controller, guide movies (VP9), push constants, installer and releases 0.1.0 to 0.7.2. |
 | F6 Stability | 🚧 | Device lost on NVIDIA and AMD, RADV hangs and guest crashes in later areas. |
 | F7 Performance | 🚧 | A heavy scene runs at about 58 fps on `bananza`, with a stall of about 0.45 s on area loads. |
 | F8 Image | 🚧 | Missing effects, some textures and terrain details. |
@@ -252,7 +263,7 @@ and `dkb.ini` are kept. A tick box on that screen (or `DKB_NO_UPDATE_CHECK=1`) t
 is to GitHub's release API. The setup zip keeps working as before ([docs/installer.md](docs/installer.md), "Launcher
 and updates").
 
-**Which version of the game?** Base 1.0.0 and update 3.2.0 (title version 458752, the newest). The installer takes either a `.nup` file (the container Eglantine and Eden load; with the 3.2.0 update inside it builds 3.2.0; the base, the update and the DLC can also be separate `.nup` files, given together) or ExeFS and RomFS folders. Other updates are refused by their hashes. The 3.2.0 build installs and boots, and holds 60 fps for 150 s at the start on an RTX 5060 Ti, but nobody has played it yet. Add-on content (DLC) has a reader (an `aoc-<n>` folder beside the executable, [docs/dkb-testing.md](docs/dkb-testing.md)) checked against synthetic packs and a real one, but it has not been tried in the game.
+**Which version of the game?** Base 1.0.0 and update 3.2.0 (title version 458752, the newest). The installer takes either a `.nup` file (the container Eglantine and Eden load; with the 3.2.0 update inside it builds 3.2.0; the base, the update and the DLC can also be separate `.nup` files, given together) or ExeFS and RomFS folders (the DLC can also be a folder, `--dlc <folder>`). Other updates are refused by their hashes. The 3.2.0 build installs and boots, and holds 60 fps for 150 s at the start on an RTX 5060 Ti, but nobody has played it yet. Add-on content (DLC) has a reader (an `aoc-<n>` folder beside the executable, [docs/dkb-testing.md](docs/dkb-testing.md)) checked against synthetic packs and a real one, but it has not been tried in the game.
 
 **Linux?** Preview. The release page carries `DKB-Setup-<version>-linux-x86_64.tar.gz`: the sources and a setup script, not a
 binary. You install the system packages and it builds the game from your dump. The build from source is verified on AMD
@@ -260,7 +271,8 @@ and NVIDIA GPUs ([docs/installer.md](docs/installer.md), "Bananza Linux and macO
 
 **macOS?** Preview. `DKB-Setup-<version>-macos-arm64.zip` is the same kind of package. It builds and boots on Apple
 Silicon with MoltenVK: the game reaches the mode select ([docs/building.md](docs/building.md), "macOS"). It is not
-verified beyond that, and the destructible terrain is missing until the geometry stages have a vertex-stage replacement.
+verified much beyond that. Since 0.6.0 a compute pass stands in for the geometry stage Metal lacks, so the
+destructible terrain draws (#681), and a native Metal back end is in progress (`DKB_GPU=metal`, macOS 26, #151).
 
 **Why GPL?** The shader lowering comes from Eglantine (Eden Emulator Project), which is GPL. Files that came from TotK
 Recomp keep their MIT terms.

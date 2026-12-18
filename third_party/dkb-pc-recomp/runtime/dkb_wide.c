@@ -55,7 +55,8 @@ float dkb_dlss_mode_ratio(const char *mode) {
 // control settles at 1.5 under the recomp, and 3.2.0 draws its 3D image at two thirds of the display, so the display
 // divided by 1.5 / (2/3) = 2.25 draws the scene at about the size the game settles on, and the upscaler then writes the
 // whole display instead of two thirds that the game stretches by 1.5 (issue #649). It assumes the game's control does
-// not move under the recomp: measured on #649, 0 size changes after the first in four heavy runs.
+// not move under the recomp: measured on #649, 0 size changes after the first in four heavy runs, and 40 ms forced
+// into every frame time of the GPU stress checker the controller averages left the scene size alone at an 8K output.
 #define DKB_AUTO_TEMPORAL_RATIO 2.25f
 
 // DKB_SCENE_RES: "auto" leaves the game's dynamic resolution alone. "full" (ratio 1.0) or a ratio from 1.0 to 4.0
@@ -71,7 +72,7 @@ static float dkb_scene_ratio(void) {
     char tail;
     // dlss_mode names a ratio for the temporal upscalers, and applies only while scene_res is auto
     const char *up = cfg_value("DKB_UPSCALER");
-    int temporal = !strcmp(up, "dlss") || !strcmp(up, "fsr3") || !strcmp(up, "fsr4");
+    int temporal = !strcmp(up, "dlss") || !strcmp(up, "fsr3") || !strcmp(up, "fsr4") || !strcmp(up, "xess");
     if (!strcmp(value, "auto") && temporal && (ratio = dkb_dlss_mode_ratio(cfg_value("DKB_DLSS_MODE"))) != 0) {
         static int logged;
         if (!logged++) rt_log("Bananza resolution: dlss_mode = %s sets the 3D scene ratio %.3f (scene_res is auto)",
@@ -251,7 +252,7 @@ void dkb_native_aa_live(void) {
     if (native_set < 0) return;
     const char *up = cfg_value("DKB_UPSCALER");
     int want = scene_ratio_now > 0 && scene_ratio_now < 1.0005f &&
-               (!strcmp(up, "fsr4") || !strcmp(up, "fsr3") || !strcmp(up, "dlss"));
+               (!strcmp(up, "fsr4") || !strcmp(up, "fsr3") || !strcmp(up, "dlss") || !strcmp(up, "xess"));
     if (want == native_on) return;
     __atomic_store_n(&native_on, want, __ATOMIC_RELAXED);
     rt_patch_switch(native_set, want);

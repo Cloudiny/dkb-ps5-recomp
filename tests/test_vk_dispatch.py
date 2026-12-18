@@ -82,9 +82,10 @@ def _vulkan_core_prototypes() -> set[str]:
 def _expected_runtime_vk_symbols() -> set[str]:
     assert UPSTREAM_RUNTIME_DIR.is_dir(), f"Missing upstream runtime: {UPSTREAM_RUNTIME_DIR}"
     protos = _vulkan_core_prototypes()
+    excluded = {"vk_dlssg.cpp", "vk_xess.c", "vk_fsr4fi.c"}
     files: list[Path] = sorted(
-        list(UPSTREAM_RUNTIME_DIR.glob("vk_*.c"))
-        + list(UPSTREAM_RUNTIME_DIR.glob("vk_*.cpp"))
+        [p for p in UPSTREAM_RUNTIME_DIR.glob("vk_*.c") if p.name not in excluded]
+        + [p for p in UPSTREAM_RUNTIME_DIR.glob("vk_*.cpp") if p.name not in excluded]
         + list((UPSTREAM_RUNTIME_DIR / "ui").glob("*.cpp"))
         + [UPSTREAM_RUNTIME_DIR / "third_party" / "imgui" / "backends" / "imgui_impl_vulkan.cpp"]
     )

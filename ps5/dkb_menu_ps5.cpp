@@ -376,6 +376,9 @@ enum {
     PS5_UI_FSR3_SHARPNESS,
     PS5_UI_FSR3_SHARPNESS_DESC,
     PS5_UI_REPLAY_SAFE_DEFAULT,
+    PS5_UI_REPLAY_3_REC,
+    PS5_UI_ZSTD_NATIVE,
+    PS5_UI_ZSTD_NATIVE_DESC,
     PS5_UI_HUD_POS,
     PS5_UI_HUD_POS_DESC,
     PS5_UI_HUD_POS_TOP_CENTER,
@@ -383,6 +386,8 @@ enum {
     PS5_UI_HUD_POS_TOP_RIGHT,
     PS5_UI_HUD_POS_BOTTOM_LEFT,
     PS5_UI_HUD_POS_BOTTOM_RIGHT,
+    PS5_UI_FG_OFF_NOTE,
+    PS5_UI_FG_LIMIT_WARN,
 };
 
 /* ---- FPS HUD Position persistence (<dkb_ps5_data_root()>/ps5_hud_pos.txt) ---- */
@@ -503,7 +508,11 @@ static void row_ps5_fps_limit(void) {
         names[N - 1] = disp;
     }
     if (!rt_game_version && !frame_step_realtime()) opt_disable_next(UI_MENU_FPS_NEEDS_REALTIME);
-    opt_choice_list("DKB_FPS_LIMIT", UI_MENU_FPS_LIMIT, vals, names, N, UI_MENU_DKB_FPS_LIMIT_DESC);
+    bool is_60hz = hz <= 0.0 || hz < 90.0;
+    bool fg_on = strcmp(cfg_value("DKB_FRAME_GEN"), "off") != 0;
+    int lim_v = atoi(cfg_value("DKB_FPS_LIMIT"));
+    const char *note = (fg_on && is_60hz && lim_v != 30) ? menu_text((UiTextId)PS5_UI_FG_LIMIT_WARN) : nullptr;
+    opt_choice_list("DKB_FPS_LIMIT", UI_MENU_FPS_LIMIT, vals, names, N, UI_MENU_DKB_FPS_LIMIT_DESC, -1, note);
 }
 
 static void row_ps5_frame_gen(void) {
@@ -513,16 +522,30 @@ static void row_ps5_frame_gen(void) {
     int cur = strcmp(cur_v, "off") ? 1 : 0;
     double hz = gfx_window_refresh_hz();
     bool is_60hz = hz <= 0.0 || hz < 90.0;
-    const char *note = (cur == 1 && is_60hz) ? menu_text(UI_MENU_FRAME_GEN_VSYNC) : nullptr;
+    int lim_v = atoi(cfg_value("DKB_FPS_LIMIT"));
+    const char *note = nullptr;
+    if (cur == 0) {
+        note = menu_text((UiTextId)PS5_UI_FG_OFF_NOTE);
+    } else if (is_60hz && lim_v != 30) {
+        note = menu_text((UiTextId)PS5_UI_FG_LIMIT_WARN);
+    } else if (is_60hz) {
+        note = menu_text(UI_MENU_FRAME_GEN_VSYNC);
+    }
     if (opt_choice_list("DKB_FRAME_GEN", UI_MENU_FRAME_GEN, vals, names, 2, UI_MENU_FRAME_GEN_DESC, cur, note)) {
         const char *next = cfg_value("DKB_FRAME_GEN");
         if (strcmp(next, "off") != 0) {
             cfg_set("DKB_FRAME_GEN_BY", "fsr3");
+            cfg_set("DKB_VK_PRESENT", "mailbox");
             const char *lim = cfg_value("DKB_FPS_LIMIT");
-            int lim_v = atoi(lim);
+            int next_lim = atoi(lim);
             if (is_60hz) {
-                if (lim_v != 30) cfg_set("DKB_FPS_LIMIT", "30");
-            } else if (!*lim || !strcmp(lim, "display") || lim_v > 60) {
+                if (next_lim != 30) cfg_set("DKB_FPS_LIMIT", "30");
+            } else if (!*lim || !strcmp(lim, "display") || next_lim > 60) {
+                cfg_set("DKB_FPS_LIMIT", "60");
+            }
+            opt_save_soon();
+        } else {
+            if (atoi(cfg_value("DKB_FPS_LIMIT")) == 30) {
                 cfg_set("DKB_FPS_LIMIT", "60");
             }
             opt_save_soon();
@@ -576,15 +599,16 @@ static void tab_display(float scale) {
          * 2x AMD FSR 3.1 Frame Generation runs directly over FIFO via staged runtime pacing
          * (30->60 FPS @ 60 Hz or up to 60->120 FPS @ 120 Hz). */
         row_ps5_frame_gen();
-        static const char *const replay_vals[] = {"0", "2", "4"};
+        static const char *const replay_vals[] = {"0", "2", "3", "4"};
         const char *replay_names[] = {
             menu_text((UiTextId)PS5_UI_REPLAY_SAFE_DEFAULT),
-            "2 (Experimental)",
+            "2",
+            menu_text((UiTextId)PS5_UI_REPLAY_3_REC),
             "4 (Experimental)",
         };
         const char *rv = cfg_value("DKB_REPLAY_THREADS");
-        int r_cur = !strcmp(rv, "2") ? 1 : !strcmp(rv, "4") ? 2 : 0;
-        opt_choice_list("DKB_REPLAY_THREADS", UI_MENU_REPLAY_THREADS, replay_vals, replay_names, 3,
+        int r_cur = !strcmp(rv, "0") ? 0 : !strcmp(rv, "2") ? 1 : !strcmp(rv, "4") ? 3 : 2;
+        opt_choice_list("DKB_REPLAY_THREADS", UI_MENU_REPLAY_THREADS, replay_vals, replay_names, 4,
                         UI_MENU_REPLAY_THREADS_DESC, r_cur);
     }
     if (settings_section(UI_MENU_DISPLAY_OUTPUT, "display_output")) {
@@ -643,7 +667,24 @@ static void rows_ps5_render(void) {
     if (!rt_game_version) {
         static const UiTextId bias[] = {UI_MENU_OFF, UI_MENU_AUTO, UI_MENU_LOD_BIAS_AMD};
         opt_choice("DKB_LOD_BIAS", UI_MENU_LOD_BIAS, bias, 3, UI_MENU_LOD_BIAS_DESC);
+
+        static const char *const dd_vals[] = {"50", "60", "75", "85", "100"};
+        static const char *const dd_names[] = {"50 % (Max FPS)", "60 %", "75 % (Recommended)", "85 %", "100 % (Original)"};
+        opt_choice_list("DKB_DRAW_DISTANCE", UI_MENU_DRAW_DISTANCE, dd_vals, dd_names, 5,
+                        UI_MENU_DRAW_DISTANCE_DESC);
     }
+
+    static const char *const smaa_vals[] = {"fxaa", "low", "medium", "high", "off"};
+    const char *smaa_names[] = {
+        menu_text(UI_MENU_SMAA_FXAA),
+        menu_text(UI_MENU_SMAA_LOW),
+        menu_text(UI_MENU_SMAA_MEDIUM),
+        menu_text(UI_MENU_SMAA_HIGH),
+        menu_text(UI_MENU_OFF),
+    };
+    opt_choice_list("DKB_SMAA", UI_MENU_SMAA, smaa_vals, smaa_names, 5, UI_MENU_SMAA_DESC);
+
+    opt_toggle("DKB_ZSTD_NATIVE", (UiTextId)PS5_UI_ZSTD_NATIVE, (UiTextId)PS5_UI_ZSTD_NATIVE_DESC);
 
     if (rt_patch_set("fov") >= 0 || (!rt_game_version && rt_patch_set("dkbtall") >= 0)) {
         opt_slider("DKB_FOV", UI_MENU_FOV, 70, 140, UI_MENU_FOV_DESC, 5, "%.0f %%");
@@ -718,7 +759,9 @@ static void row_game_lang(void) {
         {"ru", UI_MENU_LANGNAME_RU, 0}, {"ja", UI_MENU_LANGNAME_JA, 0},
         {"ko", UI_MENU_LANGNAME_KO, 0}, {"zh-Hans", UI_MENU_LANGNAME_ZH_HANS, 0},
         {"zh-Hant", UI_MENU_LANGNAME_ZH_HANT, 0}, {"pt-BR", UI_MENU_LANGNAME_PT_BR, 0},
-        {"pl", UI_MENU_LANGNAME_PL, 1},
+        {"pl", UI_MENU_LANGNAME_PL, 1}, {"en-GB", UI_MENU_LANGNAME_EN_GB, 1},
+        {"fr-CA", UI_MENU_LANGNAME_FR_CA, 1}, {"es-419", UI_MENU_LANGNAME_ES_419, 1},
+        {"th", UI_MENU_LANGNAME_TH, 1},
     };
     enum { MAXN = (int)(sizeof langs / sizeof *langs) + 1 };
     const int has_update = !strcmp(rt_game_target, "dkb458752");
@@ -755,12 +798,16 @@ static void reset_ps5_recommended_defaults(void) {
     cfg_set("DKB_LOD_BIAS", "amd");
     cfg_set("DKB_WINDOW_FILTER", "fsr1");
     cfg_set("DKB_SHARPNESS", "80");
-    cfg_set("DKB_SMAA", "off");
+    cfg_set("DKB_SMAA", "fxaa");
+    cfg_set("DKB_DRAW_DISTANCE", "75");
+    cfg_set("DKB_ZSTD_NATIVE", "1");
     cfg_set("DKB_FOV", "100");
-    cfg_set("DKB_FRAME_GEN", "off");
-    cfg_set("DKB_FRAME_GEN_BY", "builtin");
-    cfg_set("DKB_VK_PRESENT", "fifo");
-    cfg_set("DKB_FPS_LIMIT", "60");
+    double hz = gfx_window_refresh_hz();
+    bool is_60hz = hz <= 0.0 || hz < 90.0;
+    cfg_set("DKB_FRAME_GEN", "2x");
+    cfg_set("DKB_FRAME_GEN_BY", "fsr3");
+    cfg_set("DKB_VK_PRESENT", "mailbox");
+    cfg_set("DKB_FPS_LIMIT", is_60hz ? "30" : "60");
     cfg_set("DKB_REALTIME", "1");
     cfg_set("DKB_HIGHFPS_FIX", "1");
     cfg_set("DKB_PERF_OVERLAY", "fps");
@@ -779,7 +826,7 @@ static void reset_ps5_recommended_defaults(void) {
     /* PS5 stability invariants */
     cfg_set("DKB_SPLASH", "0");
     cfg_set("DKB_ASYNC_PREEMPT", "0");
-    cfg_set("DKB_REPLAY_THREADS", "0");
+    cfg_set("DKB_REPLAY_THREADS", "3");
     cfg_set("DKB_MUTEX_SPIN", "0");
     cfg_set("DKB_GPL", "0");
     cfg_set("DKB_PIPE_SYNC", "0");

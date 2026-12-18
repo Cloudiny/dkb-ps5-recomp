@@ -38,7 +38,8 @@ static void par_flush(VkExec *ex) { (void)ex; }
 // Pre-tonemap DLSS: never armed here, so record_impl takes the plain walk.
 static struct { int armed; } pre_pt_plan __attribute__((unused));
 void vk_exec_draw_fallback_dof2(VkExec *ex) { (void)ex; abort(); }
-static void pre_dlss_reset(void) {}
+__attribute__((unused)) static void pre_dlss_reset(void) {}
+void vk_sampler_bias_sync(void) {}
 // DKB_FENCE_EARLY: never armed, so no split submission, tail or effect exists here.
 volatile int vk_fe_tail, vk_fe_collect;
 uint64_t vk_fe_first;
@@ -74,6 +75,18 @@ uint64_t kern_now_ns(void) { return now_ns; }
 uint64_t rt_ticks(void) { return clock_tick; }
 uint64_t rt_ns_to_ticks(uint64_t ns) { return ns/32; }
 void rt_log(const char *fmt,...) { (void)fmt; }
+// DKB_GPU_TIMESTAMPS (vk_exec_xfer.c ts_ready): the knob is off here, so the Vulkan calls behind it never run
+int rt_knob(const char *n,const char *d) { (void)n;(void)d; return 0; }
+int vk_sync_part_pair(void) { return -1; }
+void vk_sync_busy_clock_on(void) { abort(); }
+int vk_sync_busy_at(int pair,uint64_t g,uint64_t *ns) { (void)pair;(void)g;(void)ns; abort(); }
+VkCtx *vk_ctx(void) { abort(); }
+void rc_vkCmdWriteTimestamp(VkCommandBuffer cb,VkPipelineStageFlagBits st,VkQueryPool qp,uint32_t q) { (void)cb;(void)st;(void)qp;(void)q;abort(); }
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(VkPhysicalDevice d,VkPhysicalDeviceFeatures2 *f) { (void)d;(void)f;abort(); }
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice d,uint32_t *n,VkQueueFamilyProperties *p) { (void)d;(void)n;(void)p;abort(); }
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateQueryPool(VkDevice d,const VkQueryPoolCreateInfo *i,const VkAllocationCallbacks *a,VkQueryPool *p) { (void)d;(void)i;(void)a;(void)p;abort(); }
+VKAPI_ATTR void VKAPI_CALL vkResetQueryPool(VkDevice d,VkQueryPool p,uint32_t f,uint32_t n) { (void)d;(void)p;(void)f;(void)n;abort(); }
+VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(VkDevice d,VkQueryPool p,uint32_t f,uint32_t n,size_t sz,void *data,VkDeviceSize st,VkQueryResultFlags fl) { (void)d;(void)p;(void)f;(void)n;(void)sz;(void)data;(void)st;(void)fl;abort(); }
 void rt_fatal(const char *fmt,...) { (void)fmt;abort(); }
 void nvn_called(uint8_t *p,const char *n) { (void)p;(void)n; }
 int kern_core_away(void) { return 1; }

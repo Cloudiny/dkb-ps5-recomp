@@ -63,6 +63,8 @@ FOREIGN_FILES = frozenset(
         "switch2_win.c",
         "renhdrum_recomp_bridge.c",
         "vk_dlssg.cpp",
+        "vk_xess.c",
+        "vk_fsr4fi.c",
     }
 )
 
@@ -512,7 +514,7 @@ def build_runtime(
         *target_flags,
         "-march=znver2",
         "-ffp-contract=off",
-        "-O2",
+        "-O3",
         "-DNDEBUG",
         "-ffunction-sections",
         "-fdata-sections",
@@ -692,7 +694,7 @@ const char rt_default_profile[] = "/data/dkb-ps5/profile";
 const int rt_game_version = 0;
 const char rt_game_target[] = "dkb100";
 const char rt_game_display[] = "1.0.0";
-const char rt_port_version[] = "0.4.2-ps5";
+const char rt_port_version[] = "0.5.0-ps5";
 """
     write_if_changed(modules_c, modules_text)
 

@@ -7,7 +7,7 @@
 
 int dkb_display_probe_init(void) {
     const DkbRadvConfig cfg = dkb_radv_default_config();
-    if (cfg.async_preempt != 0 || cfg.gpl != 0 || cfg.replay_threads != 0) {
+    if (cfg.async_preempt != 0 || cfg.gpl != 0 || cfg.replay_threads < 0 || cfg.replay_threads > 4) {
         return 0;
     }
     if (cfg.astc_bc == 0 || cfg.astc_bc1 == 0 || cfg.vk_subgroup_pin == 0 || cfg.mutex_spin != 0) {

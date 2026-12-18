@@ -479,6 +479,7 @@ def run_build_pipeline(
     keys_path: Path | None = None,
     mods_dir: Path | None = None,
     obj_cache_dir: Path | None = None,
+    eboot_only: bool = False,
     log_cb=None,
 ) -> Path:
     """Invoke build_dkb_ps5.py --mode vulkan, offline PS5 shader prep, gen_ps5_dkb_ini.py, artwork, and prompts.
@@ -491,7 +492,11 @@ def run_build_pipeline(
             log_cb(msg)
 
     using_custom_title = title_dir.resolve() != default_title_dir().resolve()
-    sub_cwd = (title_dir / ".work") if using_custom_title else writable_work_root()
+    env_work = os.environ.get("DKB_WORK_ROOT", "").strip() or os.environ.get("PORT_WORK_ROOT", "").strip()
+    if env_work:
+        sub_cwd = Path(env_work).expanduser()
+    else:
+        sub_cwd = (title_dir / ".work") if using_custom_title else writable_work_root()
     sub_cwd.mkdir(parents=True, exist_ok=True)
     resolved_prompts_dir = (
         prompts_dir
@@ -535,7 +540,7 @@ def run_build_pipeline(
         str(effective_game_dir),
         "--mode",
         "vulkan",
-        "--pack-romfs",
+        "--no-pack-romfs" if eboot_only else "--pack-romfs",
         "--storage",
         norm_storage,
         "--out-dir",
@@ -552,7 +557,7 @@ def run_build_pipeline(
     xlate_id_hex: str | None = None
     packed_romfs_dir = title_dir / "game" / "romfs"
     staged_exefs_dir = title_dir / "game" / "exefs"
-    if include_shaders and (packed_romfs_dir / "romfs.bin").is_file() and (packed_romfs_dir / "index.json").is_file():
+    if (not eboot_only) and include_shaders and (packed_romfs_dir / "romfs.bin").is_file() and (packed_romfs_dir / "index.json").is_file():
         xlate_dir = XLATE_BIN.parent if XLATE_BIN.is_file() else (sub_cwd / "build" / "xlate")
         _log(f"Preparing offline PS5 shader cache in {resolved_shaders_dir}...")
         shader_cmd = [
@@ -611,7 +616,7 @@ def run_build_pipeline(
     generate_dkb_artwork(title_dir / "sce_sys", options=artwork_options)
     generate_ps5_home_dds(title_dir / "sce_sys", options=artwork_options)
 
-    if include_prompts:
+    if (not eboot_only) and include_prompts:
         prompts_cmd = [
             sys.executable,
             str(PROJECT_ROOT / "scripts" / "gen_ps_prompts.py"),
@@ -735,6 +740,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Target PS5 storage root: /data (Internal SSD), /mnt/ext1 (M.2 NVMe SSD), /mnt/ext0, or /mnt/usb0.",
     )
     parser.add_argument("--jobs", type=int, default=None, help="Parallel compile jobs for --build.")
+    parser.add_argument(
+        "--eboot-only",
+        action="store_true",
+        help="Compile/sign eboot.bin + dkb.ini + sce_sys only (skip RomFS packing, shaders, prompts, and .ffpkg).",
+    )
     parser.add_argument(
         "--mods-dir",
         type=Path,
@@ -881,6 +891,7 @@ def main(argv: list[str] | None = None) -> int:
             keys_path=args.keys,
             mods_dir=args.mods_dir,
             obj_cache_dir=args.obj_cache_dir,
+            eboot_only=args.eboot_only,
             log_cb=print,
         )
         print(f"{t['build_done']} {eboot}")

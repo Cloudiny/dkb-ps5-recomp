@@ -67,6 +67,9 @@ The line `vk: using gpu N: <name>` says which one ran.
    Debug tab with frame, pipeline, VRAM and stall counters and a Save bug report button.
 3. What you saw: how far it got (menu, loading, field), roughly how smooth it ran, and screenshots of anything wrong
    (black or missing areas, flickering, wrong colours, missing grass). Win+Shift+S is fine.
+   For wrong colours, lighting, fog or glow, a matched pair says the most: the same spot, camera and time of day in
+   the port and in an emulator that plays the game (Eden), both as full-size PNG. It tells a port bug from the game's
+   own look, and which part of the picture differs. Super Odyssey asks for the same pair for its visual reports.
 4. If it crashed or hung: what you were doing. The log of that run ends with the crash report, so send it whole.
 5. For a bug you can trigger again: turn on Input recording in the settings menu (F1, Advanced), or run with
    `set DKB_INPUT_RECORD=input.txt`, play to the bug and quit the game. The game then leaves a folder

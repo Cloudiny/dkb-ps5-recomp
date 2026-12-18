@@ -1,0 +1,23 @@
+{
+  "version": "0.5.0",
+  "slug": "dkb",
+  "title": "Donkey Kong Bananza",
+  "app_name": "PS5DkbBuilder",
+  "title_id": "PPSA99200",
+  "github_repo": "Cloudiny/dkb-ps5-recomp",
+  "upstream_repo": "dkb-pc-recomp",
+  "data_slug": "dkb-ps5",
+  "ini_name": "dkb.ini",
+  "runtime_lib": "libdkbrt_ps5.a",
+  "xlate_bin": "dkb_xlate",
+  "env_prefix": "DKB",
+  "c_prefix": "dkb",
+  "has_gui": false,
+  "headless": true,
+  "supports_framegen": true,
+  "supports_fps_hud": true,
+  "supports_hud_position": false,
+  "default_hud_pos": "top_center",
+  "supports_mods": false,
+  "gamebanana_game_id": 0
+}

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import subprocess
 import sys
 import tempfile
@@ -112,6 +113,11 @@ def main(argv: list[str] | None = None) -> int:
         for p in sorted(repo.glob(pat))
         if p.is_file()
     ]
+    cfg_path = repo / "port_config.json"
+    if cfg_path.is_file():
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if cfg.get("has_gui") is False or cfg.get("headless") is True:
+            rel_paths = [p for p in rel_paths if p != "builder/gui.py"]
     errors: list[str] = []
 
     if args.appimage:

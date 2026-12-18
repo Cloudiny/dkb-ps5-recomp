@@ -20,6 +20,7 @@
 // 9365-9488, 9489-9921, 10013-10079 @ b75be8cf (MIT, Copyright (c) 2026 jhaizhou); the uniform-buffer spans, texture and
 // sampler descriptor lookups and the dispatch flow follow LAS Recomp runtime/nvn/vulkan/exec.c:1851-1908, 2300-2516
 // @ da35b83a (MIT, Copyright (c) 2026 Peiikai). The support buffer layout is Ryujinx's SupportBuffer.cs (MIT).
+#include <math.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -114,7 +115,7 @@
 // The calls below are the replay thread's alone.
 #define vk_mem_count(cls, use, bytes) (OFF_MAIN(dc) ? (void)0 : vk_mem_count(cls, use, bytes))   // the census is not atomic
 #undef VK_MEM_BOUND
-#define VK_MEM_BOUND(sp) do { if (!OFF_MAIN(dc) && (rt_trace & RT_TRACE_PERF) && (sp).pool) vk_mem_bound_note((sp).pool); } while (0)
+#define VK_MEM_BOUND(sp) do { if (!OFF_MAIN(dc) && (rt_trace & RT_TRACE_DIRTY) && (sp).pool) vk_mem_bound_note((sp).pool); } while (0)
 #define vk_sync_noting() (OFF_MAIN(dc) ? 0 : vk_sync_noting())   // the slow-part note is the replay thread's command buffer's
 // No helper part while a counter counts (vk_spec.c); a sliced pass's query began before the pass (vk_exec_oq_begin_outside).
 #define vk_exec_oq_draw(ex) (OFF_MAIN((ex)->draw) ? (void)0 : vk_exec_oq_draw(ex))
@@ -1555,7 +1556,7 @@ static void dummies_init(void) {
     samp_par sp;
     memset(&sp, 0, sizeof sp);
     sp.lod_max = 1000.0f;
-    standins.samp = vk_sampler_for(&sp);
+    standins.samp = vk_sampler_for(&sp);   // (the stand-in sampler keeps the bias of the moment it was made)
     sp.cmp_mode = 1, sp.cmp_func = NVN_DEPTH_FUNC_ALWAYS;
     standins.samp_shadow = vk_sampler_for(&sp);
 
@@ -1580,10 +1581,19 @@ static void kept_release(DrawCtx *dc, VkCtx *c) {
 static void twins_release(VkCtx *c);
 static void helpers_release(VkCtx *c);
 
+// Replay-thread cache of compute program upscaler eligibility keyed by prog->serial: verdict 2 rejects programs whose
+// compute pipeline bindings do not match the single tex@0 + single written img@1 upscaler shape, avoiding texture
+// lock acquisitions during pre_dlss_scan on non-upscale compute passes (particle, culling, post-FX, etc.). A serial is
+// never given to another program (nvn_api_core.c nvn_new_serial), so a released program's entry never matches again.
+#define CS_UP_CACHE_N 512u
+typedef struct { uint64_t serial; uint8_t verdict; } CsUpCache;
+static CsUpCache cs_up_cache[CS_UP_CACHE_N];
+
 // Releases the stand-ins, the depth twins and what every translator kept, the helper threads' included. The device
 // must be idle; the game path leaves them to process exit like the pipelines.
 void vk_exec_draw_shutdown(void) {
     VkCtx *c = vk_ctx();
+    memset(cs_up_cache, 0, sizeof cs_up_cache);
     if (!c) return;
     twins_release(c);
     for (int i = 0; standins.ready && i < DV_COUNT; i++) {
@@ -2774,7 +2784,8 @@ static SubRange sampled_sub(const VkExec *ex, uint64_t h) {   // texture lock he
         const VkPreTonemapInfo *pre = vk_exec_pre_tonemap(ex);
         if (pre->active) {
             if (img->image == pre->scene_image && img->addr == pre->scene_addr &&
-                img->format == pre->scene_format && img->width == pre->in_w && img->height == pre->in_h) {
+                img->format == pre->scene_format && vk_tex_guest_gen(img) == pre->scene_gen &&
+                img->width == pre->in_w && img->height == pre->in_h) {
                 sc_tex = pre->hdr_out;
                 img = &sc_tex;
             } else if (vk_sidecar_find_post(img, pre->post_epoch, pre->in_w, pre->in_h, pre->out_w, pre->out_h,
@@ -3174,7 +3185,7 @@ static void tex_info_full(VkExec *ex, const GfxShaderRes *r, uint64_t h, int sto
             const VkPreTonemapInfo *pre = vk_exec_pre_tonemap(ex);
             if (pre->active) {
                 if (img->image == pre->scene_image && img->addr == pre->scene_addr && img->format == pre->scene_format &&
-                    img->width == pre->in_w && img->height == pre->in_h) {
+                    vk_tex_guest_gen(img) == pre->scene_gen && img->width == pre->in_w && img->height == pre->in_h) {
                     sc_tex = pre->hdr_out;
                     sc_tex.alpha_one = img->alpha_one;
                     memcpy(sc_tex.chan, img->chan, sizeof sc_tex.chan);
@@ -5668,7 +5679,7 @@ static int prepare_draw_impl(VkExec *ex, int prim, int32_t count, int restart) {
         dc->B.st_is_pm = dc->PM.valid && !dc->MR.want;
     }
     // Before the jitter in record_fixed. A slice's draws were noted when the pass was collected (vk_exec.c par_take).
-    if (ex->depth.image && !IN_SLICE(dc) && vk_temporal_wanted() &&
+    if (ex->depth.image && !IN_SLICE(dc) && vk_scene_wanted() &&
         (!vk_pre_tonemap_active() ||
          (!dof_is_replaying() && ex->upscale_stage == VK_UPSCALE_STAGE_PRE && vk_exec_pre_tonemap_armed())))
         vk_dlss_scene_draw(ex);
@@ -6137,10 +6148,12 @@ static void gs_depth_count(int want, int drawn, uint32_t tris) {
 // about 12, and every end stores and reloads the 1080p targets (30.6 FPS against 50.6 with the same settings and no
 // depth pass, 58.2 FPS with the run shared). The order changes within a run only: the run's dispatches come after all
 // its vertex passes, which write only their own host buffers, and each depth pass still follows its dispatch.
-// 0 draws each one at once as before.
+// 0 draws each one at once as before. Unset, it is off on MoltenVK, the one driver where the fallback runs for every
+// player: on an M1 Pro with Homebrew's MoltenVK 1.4.2 the game crashed inside MoltenVK (libMoltenVK +0xb4208, a read
+// of 0x128) right after the first fallback runs, and DKB_GS_BATCH=0 got it into the game (#708, #769).
 static int gs_batch_on(void) {
     static int on = -1;
-    if (on < 0) on = cfg_bool("DKB_GS_BATCH");
+    if (on < 0) on = cfg_is_set("DKB_GS_BATCH") ? cfg_bool("DKB_GS_BATCH") : !vk_caps.moltenvk;
     return on;
 }
 
@@ -6479,6 +6492,19 @@ static void op_draw_idx_ind(VkExec *ex, const p_draw_idx_ind *d) {
 }
 
 #if !HELPER_COPY
+int vk_exec_draw_cs_upscaler_candidate(const prog_t *prog) {
+    if (!prog) return 1;
+    if (!prog->serial) {
+        const uint8_t *ctl, *code;
+        uint32_t len;
+        return find_stage_scan(prog, NVN_STAGE_CS, &ctl, &code, &len);
+    }
+    const typeof(draw_main.stagem[0]) *m = stagem_get(&draw_main, prog, stage_origin_on(), 0);
+    if (m->idx[NVN_STAGE_CS] < 0) return 0;
+    const CsUpCache *e = &cs_up_cache[(prog->serial * 0x9E3779B97F4A7C15ull >> 55) & (CS_UP_CACHE_N - 1u)];
+    return !(e->serial == prog->serial && e->verdict == 2);
+}
+
 void vk_exec_draw_reset_dof2(void) {
     dof_cap.down.valid = 0;
     dof_cap.blend.valid = 0;
@@ -6707,6 +6733,13 @@ static int game_upscaler(VkExec *ex, const GfxShader *cs, const VkPipeInfo *info
         if (bd->kind == GFX_RES_TEX) ntex++, fit &= bd->res->slot == 0;
         if (bd->kind == GFX_RES_IMG) nimg++, fit &= bd->res->slot == 1 && (bd->res->flags & 4);   // 4: written
     }
+#if !HELPER_COPY
+    if (!OFF_MAIN(DC_OF(ex)) && ex->prog && ex->prog->serial && info) {
+        uint64_t s = ex->prog->serial;
+        cs_up_cache[(s * 0x9E3779B97F4A7C15ull >> 55) & (CS_UP_CACHE_N - 1u)] =
+            (CsUpCache){s, (uint8_t)((!fit || ntex != 1 || nimg != 1) ? 2 : 1)};
+    }
+#endif
     if (info && (!fit || ntex != 1 || nimg != 1)) return 0;
     // By its images first: a shader taken by them needs no hash (the hash list below only adds shaders).
     if (info && d && (int64_t)d->x * d->y >= 16 && d->z == 1) {
@@ -6828,6 +6861,16 @@ static void blit_image_general(VkCommandBuffer cb, VkImage src, uint32_t sw, uin
                        VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
 }
 
+// The ambient occlusion (vk_gtao.c) on the game's upscaler input (texture slot 0), a single-sampled 2D image.
+static int gtao_on_input(VkExec *ex) {
+    uint64_t hs = ex->tex[NVN_STAGE_CS][0];
+    view_t vs;
+    int hvs = 0;
+    const VkTexImage *s = hs ? vk_texture_by_id(&ex->tex_pool, NVN_HANDLE_TEX(hs), &vs, &hvs) : NULL;
+    if (!s || s->samples > 1 || s->type != VK_IMAGE_TYPE_2D || (hvs && vs.set_levels && vs.base_level)) return 0;
+    return vk_gtao_record(ex->cb, s);
+}
+
 static int dlss_upscale(VkExec *ex, const GfxShader *cs, const VkPipeInfo *info, const p_dispatch *d) {
     if (!vk_temporal_wanted()) return 0;
     if (!game_upscaler(ex, cs, info, d)) {
@@ -6852,6 +6895,7 @@ static int dlss_upscale(VkExec *ex, const GfxShader *cs, const VkPipeInfo *info,
         int has_sc = vk_sidecar_find_post(s, pre->post_epoch, pre->in_w, pre->in_h, pre->out_w, pre->out_h, &sc_s);
         if (has_sc) s = &sc_s;
         ex->upscale_stage = VK_UPSCALE_STAGE_UI;
+        vk_exec_pre_tonemap_note_ui();
         if (s->width == t->width && s->height == t->height && s->format == t->format) {
             if (s->image != t->image) copy_image_general(ex->cb, s->image, t->image, t->width, t->height);
             vk_fsr3fi_note_picture(ex->cb, t);
@@ -6886,6 +6930,7 @@ static int dlss_upscale(VkExec *ex, const GfxShader *cs, const VkPipeInfo *info,
         return 0;
     }
     if (vk_fsr4_wanted()) return vk_fsr4_record(ex->cb, ex->fence, s, t);   // AMD FSR 4 (vk_fsr4.c)
+    if (vk_xess_wanted()) return vk_xess_record(ex->cb, ex->fence, s, t);   // Intel XeSS (vk_xess.c)
     return vk_fsr3_wanted() ? vk_fsr3_record(ex->cb, ex->fence, s, t) : vk_dlss_record(ex->cb, ex->fence, s, t);
 }
 
@@ -6956,6 +7001,11 @@ static void op_dispatch(VkExec *ex, const p_dispatch *d) {
     // DKB_REPLAY_PAR helper translating a dispatch leaves it to the replay thread.
     if (!OFF_MAIN(dc) && vk_dlss_wanted() && vk_dlss_warm(ex->cb, ex->fence)) vk_exec_draw_new_cb(ex), ex->dirty = VK_EXEC_DIRTY_ALL;
     if (!OFF_MAIN(dc)) vk_temporal_idle_tick(ex->fence), seen_log();   // once a frame: an upscaler not chosen lets go (vk_dlss.c)
+    // DKB_AO (vk_gtao.c): the occlusion goes into the game's upscaler input before anything reads it. Its passes leave
+    // their own pipeline and descriptors bound, so the dispatch binds its own again below.
+    if (!OFF_MAIN(dc) && vk_gtao_wanted() && !vk_pre_tonemap_active() && game_upscaler(ex, cs, info, d) &&
+        gtao_on_input(ex))
+        vk_exec_draw_new_cb(ex), ex->dirty = VK_EXEC_DIRTY_ALL;
     bind_pipeline(ex, VK_PIPELINE_BIND_POINT_COMPUTE, p);
     dc->c0_dim[0] = (uint32_t)d->x, dc->c0_dim[1] = (uint32_t)d->y, dc->c0_dim[2] = (uint32_t)d->z;
     c0_lay_set(ex, cs);

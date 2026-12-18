@@ -93,6 +93,7 @@ WEAK void gfx_vsync_bind(uint64_t system_event) { (void)system_event; }
 WEAK uint64_t gfx_vsync_ticks(void) { return 0; }
 WEAK uint64_t gfx_vsync_time_ns(uint64_t tick) { (void)tick; return 0; }
 WEAK double gfx_window_refresh_hz(void) { return 60.0; }
+WEAK double gfx_vsync_hz(void) { return 60.0; }
 WEAK int gfx_window_hdr10(void) { return 0; }
 WEAK int gfx_window_focused(void) { return 1; }
 WEAK unsigned gfx_window_focus_messages(void) { return 0; }
@@ -422,4 +423,29 @@ WEAK VkResult vk_dlssg_submit(VkQueue queue, const VkSubmitInfo2 *si, VkFence fe
     return vkQueueSubmit2(queue, 1, si, fence);
 }
 WEAK void vk_dlssg_release(void) {}
+
+/* ---- Intel XeSS (vk_xess.c is Windows/DLL-only; excluded on PS5) ---- */
+WEAK int vk_xess_wanted(void) { return 0; }
+WEAK void vk_xess_tick(void) {}
+WEAK int vk_xess_record(VkCommandBuffer cb, uint64_t fence, const void *in, const void *out) {
+    (void)cb; (void)fence; (void)in; (void)out;
+    return 0;
+}
+WEAK void vk_xess_release(void) {}
+
+/* ---- AMD FSR 4 ML Frame Gen (vk_fsr4fi.c requires RDNA 4 FP8 cooperative matrix; excluded on PS5) ---- */
+WEAK int vk_fsr4fi_wants_cooperative_matrix(void) { return 0; }
+WEAK int vk_fsr4fi_wanted(void) { return 0; }
+WEAK int vk_fsr4fi_generate(VkCommandBuffer cb, const void *in, VkFormat picture_format,
+                            VkImage color_image, VkImageView color_view, int *parts) {
+    (void)cb; (void)in; (void)picture_format; (void)color_image; (void)color_view;
+    if (parts) *parts = 0;
+    return 0;
+}
+WEAK int vk_fsr4fi_parts_left(void) { return 0; }
+WEAK void vk_fsr4fi_restart(void) {}
+WEAK void vk_fsr4fi_part(VkCommandBuffer cb, int part) {
+    (void)cb; (void)part;
+}
+WEAK void vk_fsr4fi_release(void) {}
 #endif /* !defined(DKB_PS5_VULKAN) */

@@ -7,9 +7,25 @@ in the environment, or `realtime = 1` in `dkb.ini`.
 With it enabled, the frame rate limit, including **Monitor refresh**,
 applies cap changes without restarting. The default cap remains 60 FPS. TotK
 retains its existing on-by-default timing setting.
-No new frame-rate choices are added. Numeric caps in configuration accept 30
-through 360; this is an experimental range,
-not a claim that all rates or scenes have been validated.
+Numeric caps in configuration accept 30 through 360; this is an experimental
+range, not a claim that all rates or scenes have been validated.
+
+**Match monitor** (`fps_limit = match`) divides the monitor's rate by the
+smallest whole number that brings it to the ceiling or below: 72 FPS on a
+144 Hz monitor, 82.5 on 165 Hz, 120 on 240 Hz, and the monitor's own rate at 60
+or 120 Hz (`frame_rate.c` `match_hz`). Each frame then stays on screen for the
+same number of refreshes. **Monitor refresh** on a 144 Hz monitor is held to the
+120 FPS ceiling, so frames stay for one or two refreshes in turn, which judders
+on a monitor without variable refresh (G-Sync, FreeSync). The menu shows the
+rate it gives. The idea is Super Odyssey's "Match display".
+
+Without the real-time step the game counts 60 Hz vsync ticks. When the
+monitor's rate divided by a whole number is within 0.5% of 60 (59.94 Hz,
+119.88 Hz), the ticks and the present pacer run at that rate instead
+(`gfx_window.c` `gfx_vsync_hz`, logged as `gfx: vsync at 59.940 Hz`): ticks at
+exactly 60 on a 59.94 Hz monitor made one frame more than it shows every
+16.7 s, which mailbox drops and FIFO queues as a frame of latency. The game
+then runs 0.1% slower. Monitors at 60.000, 144 Hz or with variable refresh keep 60.
 
 The host measures presentation intervals using a five-frame average.
 The Bananza controller receives a rounded FPS value, while seven clock producers
@@ -18,15 +34,17 @@ seconds-conversion logic remains in place. The maximum step is 1/15 second;
 long stalls can still slow simulation. No rendering interpolation or frame
 generation is added. CPU and GPU performance determine the achievable rate.
 
-With the real-time step the pacer holds Bananza to 120 FPS at most, whatever the
-limit (`DKB_REALTIME_MAX_FPS`, default 120; `0` lifts the ceiling, any other
-value from 30 sets it). Issue #411 reports a 3.2.0 Emerald Rush crash in the
-draw-record merge job (`main+0xa68f80`) above 120 FPS and successful runs at
-120 FPS or with a fixed 1/60 s step. Its cause is still unknown.
-The default minimum dynamic step is 1/120 s. If a late present catches up and
+With the real-time step the pacer holds Bananza to a ceiling whatever the limit
+(`DKB_REALTIME_MAX_FPS`, default 120; 30 to 240 sets it, `0` or anything above
+240 means 240). The ceiling cannot be lifted: issue #411's reporter played the
+3.2.0 Emerald Rush challenge through at ceilings of 144, 180, 200, 220 and 240
+FPS, and crashed in the draw-record merge job (`main+0xa68f80`) only with no
+ceiling, although that run averaged fewer FPS than the 200 FPS ceiling. Without
+a minimum step very short frames (a level transition) hand the game steps of
+1 to 4 ms. The default minimum dynamic step is 1/120 s. If a late present catches up and
 its five-frame average falls below the minimum, the simulation advances by
-the minimum and deducts the extra time from later, longer steps. With the
-ceiling off the simulation uses the display average directly. The fixed-step
+the minimum and deducts the extra time from later, longer steps. The
+fixed-step
 diagnostic still uses 1/60 s.
 
 The controller's `+0x40` field is its chosen present interval: the native path

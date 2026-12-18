@@ -165,10 +165,7 @@ if [ -z "${DKB_PS5_SDK_SRC:-}" ] && [ -d "$SHARE_ROOT/third_party/ps5-sdk" ]; th
 fi
 
 if [ "$#" -eq 0 ]; then
-    exec python3 -m builder.gui
-elif [ "$1" = "--gui" ]; then
-    shift
-    exec python3 -m builder.gui "$@"
+    exec python3 -m builder.cli --help
 else
     exec python3 -m builder.cli "$@"
 fi
@@ -220,6 +217,8 @@ def stage_appdir(
 
     for dir_name in ("builder", "scripts", "ps5"):
         _copy_clean_tree(PROJECT_ROOT / dir_name, share_root / dir_name)
+    # Headless port release (PORT_CONTRACT.md): omit standalone GUI from the AppImage.
+    (share_root / "builder" / "gui.py").unlink(missing_ok=True)
 
     ufs2_src = PROJECT_ROOT / "tools" / "ufs2tool"
     if ufs2_src.is_dir():
@@ -232,6 +231,8 @@ def stage_appdir(
         (compat_dir / "__init__.py").write_text("from . import zstd\n__all__ = ['zstd']\n", encoding="utf-8")
         shutil.copy2(compat_src, compat_dir / "zstd.py")
 
+    if (PROJECT_ROOT / "port_config.json").is_file():
+        shutil.copy2(PROJECT_ROOT / "port_config.json", share_root / "port_config.json")
     (share_root / "docs").mkdir(parents=True, exist_ok=True)
     shutil.copy2(PROJECT_ROOT / "docs" / "ps5_vk_caps.json", share_root / "docs" / "ps5_vk_caps.json")
     shutil.copy2(PROJECT_ROOT / "LICENSE", share_root / "LICENSE")

@@ -24,7 +24,8 @@ void rt_vlogf(const char *fmt, va_list ap);
 void rt_log_raw(const char *p, size_t n);
 const char *rt_log_path(void);                  // the log file, NULL when this run writes none
 enum { RT_TRACE_SVC = 1, RT_TRACE_HOSTCALL = 2, RT_TRACE_IPC = 4, RT_TRACE_FS = 8, RT_TRACE_GFX = 16, RT_TRACE_PERF = 32,
-       RT_TRACE_SCHED = 64, RT_TRACE_AUDIO = 128, RT_TRACE_PRESENT = 256, RT_TRACE_CODEC = 512 };
+       RT_TRACE_SCHED = 64, RT_TRACE_AUDIO = 128, RT_TRACE_PRESENT = 256, RT_TRACE_CODEC = 512,
+       RT_TRACE_DIRTY = 1024 };   // dirty: vk_memory.c's dirty census, apart from perf for its cost (#3)
 extern unsigned rt_trace;                       // from DKB_TRACE=svc,host,ipc,fs,gfx,perf,sched,audio,present,codec (or all)
 // prof_win.c: DKB_PROFILE=<path> sampling profiler; DKB_TRACE=perf frame timing (waits of the render thread)
 // PERF_TEX: texture uploads on the render thread (deswizzle, decode, staging), PERF_ASTC included
@@ -46,7 +47,7 @@ void perf_replay(uint64_t t0);                  // replay (NVN -> Vulkan recordi
 enum { PERF_PH_IMPORT = PERF_N, PERF_PH_MIRROR, PERF_PH_MIRROR_BEGIN, PERF_PH_MSYNC, PERF_PH_WW, PERF_PH_SHADER,
        PERF_PH_IMAGE, PERF_PH_DLSS_CREATE, PERF_PH_DLSS_EVAL, PERF_PH_TEMPORAL, PERF_PH_SPIRV_HASH, PERF_PH_SLICE_START,
        PERF_PH_SLICE_WAIT, PERF_PH_SUBMIT, PERF_PH_USNAP, PERF_PH_BUDGET, PERF_PH_PROLOGUE, PERF_PH_MIRROR_END,
-       PERF_PH_WB_LISTS, PERF_PH_ST_SPLIT, PERF_PH_WB_HELD, PERF_PH_N };
+       PERF_PH_WB_LISTS, PERF_PH_ST_SPLIT, PERF_PH_WB_HELD, PERF_PH_PRE_DLSS_SCAN, PERF_PH_N };
 int perf_ph_replay_begin(void);                 // returns what perf_ph_replay_end takes
 void perf_ph_replay_end(int prev);
 int perf_ph_worker_begin(void);                 // a slice worker records a slice: its parts go to a bank of their own
@@ -416,12 +417,15 @@ void rt_patch_switch(int set, int on);                     // at run time (live 
 void *rt_patch_page(void);                                 // the page the patched code reads (NULL without the table)
 void rt_guard_stats(uint64_t *checks, uint64_t *misses);   // pointer guards run and page-cache misses since the last call
 void dkb_camera_init(void);                                // camera patch callbacks, before hostfn_seal
+void dkb_hud_init(void);                                   // HUD pane builder callback (dkb_hud.c), before hostfn_seal
+void dkb_hud_tick(void);                                   // hud_counters/objective/hearts fades; each present
 void dkb_map_init(void);                                   // map screen enter and exit callbacks, before hostfn_seal
 void dkb_map_file_opened(const char *path);                // a stage file open ends the map bindings (input.c)
 void frame_step_init(void);                                // after rt_patches_init: the real-time step's first value
 int frame_step_realtime(void);                             // the real-time step is on: presents ignore the interval
 uint64_t frame_step_cap_ns(void);                          // with the real-time step: the shortest frame in ns
 double frame_step_limit_hz(void);                         // the frame rate the limit gives (overlay); 0 unknown
+double frame_step_match_hz(void);                         // the rate "match" gives on this monitor (menu)
 int64_t frame_step_world_us(void);                         // game time since the loaded save's first frame, -1 before
                                                            // (DKB_FPS_LIMIT, live)
 uint64_t frame_step_ticks(void);                           // game time since the first present in 60 Hz ticks (input scripts)

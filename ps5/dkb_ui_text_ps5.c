@@ -69,9 +69,26 @@ static const char *const kPs5TextEn[UI_TEXT_COUNT] = {
 
     [UI_MENU_REPLAY_THREADS] = "RADV Replay Threads",
     [UI_MENU_REPLAY_THREADS_DESC] =
-        "Worker threads recording large Vulkan render passes on PS5 RADV.\n\n"
-        "0 Safe Default: single-worker replay, verified safe on PS5.\n"
-        "2 / 4: experimental multi-threaded replay for heavy scenes (may affect stability).",
+        "Worker threads recording large Vulkan render passes on PS5 RADV (requires restart).\n\n"
+        "3 (Recommended): parallelizes heavy open-world draw passes.\n"
+        "Off (0): single-threaded replay fallback.",
+
+    [UI_MENU_SMAA] = "Anti-Aliasing",
+    [UI_MENU_SMAA_DESC] =
+        "Smooths jagged edges in the 3D scene and HUD.\n\n"
+        "FXAA (Fastest): recommended 1-pass compute AA on PS5.\n"
+        "Low / Medium / High: multi-pass SMAA (heavier on GPU).",
+    [UI_MENU_SMAA_FXAA] = "FXAA (Fastest)",
+    [UI_MENU_SMAA_LOW] = "SMAA Low",
+    [UI_MENU_SMAA_MEDIUM] = "SMAA Medium",
+    [UI_MENU_SMAA_HIGH] = "SMAA High",
+
+    [UI_MENU_DRAW_DISTANCE] = "Decoration Draw Distance",
+    [UI_MENU_DRAW_DISTANCE_DESC] =
+        "Controls how far grass, foliage, flowers, and small rocks are drawn (requires restart).\n\n"
+        "75% (Recommended): smooth open-world balance (~20% fewer draw calls).\n"
+        "50%: maximum FPS (~45% fewer decoration draws in heavy open areas).\n"
+        "100%: original Switch 2 distance.",
 
     [UI_MENU_PERF_OVERLAY] = "Overlay Mode",
     [UI_MENU_PERF_OVERLAY_DESC] =
@@ -230,6 +247,9 @@ enum {
     PS5_UI_FSR3_SHARPNESS,
     PS5_UI_FSR3_SHARPNESS_DESC,
     PS5_UI_REPLAY_SAFE_DEFAULT,
+    PS5_UI_REPLAY_3_REC,
+    PS5_UI_ZSTD_NATIVE,
+    PS5_UI_ZSTD_NATIVE_DESC,
     PS5_UI_HUD_POS,
     PS5_UI_HUD_POS_DESC,
     PS5_UI_HUD_POS_TOP_CENTER,
@@ -237,6 +257,8 @@ enum {
     PS5_UI_HUD_POS_TOP_RIGHT,
     PS5_UI_HUD_POS_BOTTOM_LEFT,
     PS5_UI_HUD_POS_BOTTOM_RIGHT,
+    PS5_UI_FG_OFF_NOTE,
+    PS5_UI_FG_LIMIT_WARN,
     PS5_UI_TEXT_END,
     PS5_UI_EXTRA_COUNT = PS5_UI_TEXT_END - UI_TEXT_COUNT,
 };
@@ -255,7 +277,12 @@ static const char *const kPs5ExtraEn[PS5_UI_EXTRA_COUNT] = {
     [PS5_UI_FSR3_SHARPNESS_DESC - UI_TEXT_COUNT] =
         "Applies AMD FidelityFX RCAS sharpening inside the FSR 3.1 pass before HUD composition (0% = off).\n\n"
         "Sharpens only the 3D scene.",
-    [PS5_UI_REPLAY_SAFE_DEFAULT - UI_TEXT_COUNT] = "0 Safe Default",
+    [PS5_UI_REPLAY_SAFE_DEFAULT - UI_TEXT_COUNT] = "Off (0)",
+    [PS5_UI_REPLAY_3_REC - UI_TEXT_COUNT] = "3 (Recommended)",
+    [PS5_UI_ZSTD_NATIVE - UI_TEXT_COUNT] = "Native Zstd Streaming",
+    [PS5_UI_ZSTD_NATIVE_DESC - UI_TEXT_COUNT] =
+        "Uses PS5 native x86_64 libzstd instead of lifted guest zstd for RomFS .zs asset decompression (requires restart).\n\n"
+        "On (Recommended): faster streaming with lower Zen 2 CPU overhead.",
     [PS5_UI_HUD_POS - UI_TEXT_COUNT] = "HUD Position",
     [PS5_UI_HUD_POS_DESC - UI_TEXT_COUNT] =
         "Anchors the FPS HUD overlay on screen (persisted to PS5 storage).\n\n"
@@ -265,6 +292,10 @@ static const char *const kPs5ExtraEn[PS5_UI_EXTRA_COUNT] = {
     [PS5_UI_HUD_POS_TOP_RIGHT - UI_TEXT_COUNT] = "Top Right",
     [PS5_UI_HUD_POS_BOTTOM_LEFT - UI_TEXT_COUNT] = "Bottom Left",
     [PS5_UI_HUD_POS_BOTTOM_RIGHT - UI_TEXT_COUNT] = "Bottom Right",
+    [PS5_UI_FG_OFF_NOTE - UI_TEXT_COUNT] =
+        "Supported (native FPS), but keeping 2x (AMD FSR 3.1) On is recommended for the smoothest 60 FPS experience.",
+    [PS5_UI_FG_LIMIT_WARN - UI_TEXT_COUNT] =
+        "At 60 Hz, 2x Frame Gen needs FPS Limit = 30 (30 -> 60 FPS). Higher caps skip interpolation and lower real FPS.",
 };
 
 int dkb_ps5_menu_lang_is_es(void) {

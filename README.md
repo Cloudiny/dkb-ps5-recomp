@@ -5,7 +5,7 @@
 [![1080p: 54.4-57.9 FPS](https://img.shields.io/badge/1080p%203D-54.4--57.9%20FPS-22c55e.svg)](docs/ARCHITECTURE.en.md)
 [![1440p: 50.5-56.0 FPS](https://img.shields.io/badge/1440p%203D-50.5--56.0%20FPS-f59e0b.svg)](docs/ARCHITECTURE.en.md)
 
-> Native PlayStation 5 (Fat/Slim) port (`v0.4.2`) of the static *Donkey Kong Bananza* recompilation built on [`dkb-pc-recomp`](https://github.com/Lucas-blip-png/dkb-pc-recomp) (`v0.6.0`, `bananza` branch, commit `3dacca7`). Verified on real PS5 hardware at **1080p (`54.4–57.9 FPS`)** and **1440p (`50.5–56.0 FPS`)** with `0` offline shader misses, per-user PS5 save isolation, and single-file **ShadowMountPlus `.ffpkg` (UFS2)** packaging.
+> Native PlayStation 5 (Fat/Slim) port (`v0.5.0`) of the static *Donkey Kong Bananza* recompilation built on [`dkb-pc-recomp`](https://github.com/Lucas-blip-png/dkb-pc-recomp) (`v0.7.2`, `bananza` branch, commit `a86b975f`). Verified on real PS5 hardware with 3-thread parallel RADV replay (`DKB_PAR_FB=1`, `DKB_FENCE_EARLY=1`), decoration `draw_distance` scaling, native host `libzstd` streaming (`zstd_native=1`), FXAA compute AA, `59.94/119.88 Hz` display pacing, per-user PS5 save isolation, and single-file **ShadowMountPlus `.ffpkg` (UFS2)** packaging.
 
 ---
 
@@ -13,7 +13,7 @@
 
 | Field | Value |
 |---|---|
-| **Title ID** | `PPSA99200` (`v0.4.2`) |
+| **Title ID** | `PPSA99200` (`v0.5.0`) |
 | **Target ABI / Toolchain** | `x86_64-sie-ps5` (`clang 23.1.5`, `-march=znver2`, `ld.lld`, `third_party/ps5-sdk/`) |
 | **Memory Profile (`attribute3`)** | `attribute3 = 0x140040` — `12,016 MiB` DMEM + `720 MiB` FMEM (`has_swap = 0`, `DKB_PS5_MEM_FLOOR_MB = 220`, `DKB_SHADOW=0` zero-copy UMA) |
 | **Graphics Stack** | Mesa RADV `NAVI21` static (`libvulkan_radeon.ps5.a`), Vulkan 1.4, AMD FSR 3.1 (`1280x720→1920x1080` & `1707x960→2560x1440`, optional 2x FrameGen) |
@@ -54,9 +54,9 @@ git clone https://github.com/Cloudiny/dkb-ps5-recomp.git && cd dkb-ps5-recomp
 ```
 
 - **Portable (`--bundle-sdk`) vs. Lightweight AppImage:** Without `--bundle-sdk`, `PS5DkbBuilder` locates `third_party/ps5-sdk/` in the cloned repository directory alongside `out/`. Passing **`--bundle-sdk`** embeds the entire PS5 SDK inside the `.AppImage` so the binary works standalone anywhere, even after deleting the source checkout (`[Bundled]` in the Builder UI).
-- **Prebuilt Releases (`v0.4.2`):**
+- **Prebuilt Releases (`v0.5.0`):**
   - **Windows 10 / 11 (Universal Hub):** Download and launch **[`PS5RecompHub` (`Cloudiny/ps5-recomp-windows`)](https://github.com/Cloudiny/ps5-recomp-windows/releases)** — one shared offline WSL2 + `ps5-kit-v1` hub for all Cloudiny PS5 ports. Select **`PPSA99200` — Donkey Kong Bananza** and click **Launch →** (automatically downloads and SHA-256-verifies this repository's `.AppImage`).
-  - **Linux (`x86_64`):** Download `PS5DkbBuilder-v0.4.2-linux-x64.AppImage` from the [Releases](https://github.com/Cloudiny/dkb-ps5-recomp/releases) page (or launch it through [`PS5RecompHub`](https://github.com/Cloudiny/ps5-recomp-windows/releases)).
+  - **Linux (`x86_64`):** Download `PS5DkbBuilder-v0.5.0-linux-x64.AppImage` from the [Releases](https://github.com/Cloudiny/dkb-ps5-recomp/releases) page (or launch it through [`PS5RecompHub`](https://github.com/Cloudiny/ps5-recomp-windows/releases)).
 
 ---
 
@@ -183,13 +183,13 @@ Click **Verify Kit** in the bottom action bar (or run `python3 -m builder.cli --
 
 ## 3-Layer Architecture
 
-1. **Layer 1 — Upstream Runtime (`dkb-pc-recomp v0.6.0 @ 3dacca7`):** Core (`kernel.c`, `memory.c`, `fs_host.c`, `romfs.c`), NVN2/Vulkan lowering & execution (`nvn2_lower.cpp`, `gfx_shader.c`, `vk_device.c`, `vk_memory.c`, `vk_exec*.c`), and upscaling/media (`vk_fsr3*.c`, `vk_objmv*.c`, `vk_reactive.c`, `vk_fsr4.c`, `audio_mixer.c` polyphase resampler, `input.c`, `ov_nfp.c`, `ov_movie.c`). Includes upstream `v0.6.0` enhancements: FSR 3.1 `objmv` object motion vectors, reactive mask, and RCAS sharpening, audio polyphase resampler, shader `#439` fix, fast shader-cache boot with autosave, live FOV (`70–140%`), Amiibo `.bin`/`.nfc` loading, co-op P2 gyro, 1% RomFS file-count tolerance, and optional `.ips`/`.ips32`/`.pchtxt` ExeFS mod patches (`--mods-dir`).
+1. **Layer 1 — Upstream Runtime (`dkb-pc-recomp v0.7.2 @ a86b975f`):** Core (`kernel.c`, `memory.c`, `fs_host.c`, `romfs.c`, `ov_zstd.c` native `libzstd` streaming), NVN2/Vulkan lowering & execution (`nvn2_lower.cpp`, `gfx_shader.c`, `spirv_out_components.c` RADV stray-colour mask, `vk_device.c`, `vk_memory.c`, `vk_exec*.c` parallel sliced replay), and upscaling/media (`vk_fsr3*.c`, `vk_objmv*.c`, `vk_reactive.c`, `vk_gtao.c`, `fxaa_spv.h`, `draw_distance.c`, `dkb_hud.c`, `audio_mixer.c` music submix & polyphase resampler, `input.c`, `ov_nfp.c`, `ov_movie.c`). Includes upstream `v0.7.2` fixes: `59.94/119.88 Hz` display pacing, decoration draw-distance scaling (`50–100%`), 1-pass compute FXAA, Groove Layer flicker fix (`#744`), shader takeover guard (`#700`), live FOV (`70–140%`), co-op P2 gyro, 1% RomFS file-count tolerance, and `.ips`/`.ips32`/`.pchtxt` mod patches.
 2. **Layer 2 — PS5 Native Adapter (`ps5/`):** Platform integration, `/app0/` read-only `.ffpkg` fallback with first-launch `dkb.ini` seeding, per-user saves & demand-commit DMEM (`dkb_platform_ps5.c`, `dkb_mem_ps5.c`), Vulkan dispatch & direct HDMI display (`dkb_vk_dispatch.c`, `dkb_display_ps5.c`), DualSense 1P/2P (with P2 gyro) + audio shims (`dkb_sdl_shim.c`, `dkb_input_ps5.c`, `dkb_audio_ps5.c`), VP9 video (`dkb_video_ps5.c`), and linker script (`ps5-dkb.ld`).
-3. **Layer 3 — RADV `NAVI21` Stack & Offline Cache:** `libvulkan_radeon.ps5.a`, RDNA 2 safety defaults (`dkb_radv_fixes.h`, `DKB_SHADOW=0`), Frame Gen & swapchain capture watchdog (`dkb_fg_bridge.c`), and pre-translated shader cache (`shader-cache.pack`).
+3. **Layer 3 — RADV `NAVI21` Stack & Offline Cache:** `libvulkan_radeon.ps5.a`, RDNA 2 performance & safety defaults (`dkb_radv_fixes.h`, `DKB_SHADOW=0`, `DKB_PAR_FB=1`, `DKB_FENCE_EARLY=1`, `replay_threads=3`, 1-worker async `vk_pipeline.c` + `pipe_sync=0`), Frame Gen & swapchain capture watchdog (`dkb_fg_bridge.c`), and pre-translated shader cache (`shader-cache.pack`).
 
 ---
 
-## `PS5DkbBuilder` v0.4.2 — 3-Page GUI & CLI Quickstart
+## `PS5DkbBuilder` v0.5.0 — 3-Page GUI & CLI Quickstart
 
 ### Universal 3-Page Desktop GUI (`--gui`)
 
@@ -203,7 +203,7 @@ The `PS5DkbBuilder` desktop GUI follows the clean **3-Page PS5 Builder architect
 
 ### Windows 10/11 Setup & Usage via Universal Hub (`PS5RecompHub`)
 
-Per-game Windows builder ZIPs are deprecated in favor of the single shared offline hub **[`Cloudiny/ps5-recomp-windows`](https://github.com/Cloudiny/ps5-recomp-windows)** (`PS5RecompHub`). This port ships **one lightweight Linux `.AppImage`** (`~12 MB`) that powers **both Linux and Windows 10/11** with 100% feature parity.
+Per-game Windows builder ZIPs are deprecated in favor of the single shared offline hub **[`Cloudiny/ps5-recomp-windows`](https://github.com/Cloudiny/ps5-recomp-windows)** (`PS5RecompHub`). This port ships **one lightweight headless Linux `.AppImage`** (`~12 MB`, `has_gui: false` via `port_config.json`, no PyQt6 or standalone GUI required) that powers **both `PS5RecompHub` on Windows 10/11 and headless CLI builds on Linux** with 100% feature parity.
 
 #### Prerequisites (Windows 10 2004+ or Windows 11 64-bit)
 1. Enable **WSL2** (one-time setup — no Ubuntu Store app is required):
@@ -243,10 +243,10 @@ Per-game Windows builder ZIPs are deprecated in favor of the single shared offli
    ```
 2. **Build & run the AppImage:**
    ```bash
-   ./out/PS5DkbBuilder-v0.4.2-linux-x64.AppImage --gui --lang en
-   ./out/PS5DkbBuilder-v0.4.2-linux-x64.AppImage --check --lang en
-   ./out/PS5DkbBuilder-v0.4.2-linux-x64.AppImage --build --ffpkg --game-dir /path/to/decrypted_dump --res 1920x1080 --hz 60 --cover-image /path/to/cover.jpg
-   ./out/PS5DkbBuilder-v0.4.2-linux-x64.AppImage --ffpkg --deploy-ftp <PS5_IP> --port 2121 --storage /mnt/ext1 --dry-run
+   ./out/PS5DkbBuilder-v0.5.0-linux-x64.AppImage --gui --lang en
+   ./out/PS5DkbBuilder-v0.5.0-linux-x64.AppImage --check --lang en
+   ./out/PS5DkbBuilder-v0.5.0-linux-x64.AppImage --build --ffpkg --game-dir /path/to/decrypted_dump --res 1920x1080 --hz 60 --cover-image /path/to/cover.jpg
+   ./out/PS5DkbBuilder-v0.5.0-linux-x64.AppImage --ffpkg --deploy-ftp <PS5_IP> --port 2121 --storage /mnt/ext1 --dry-run
    ```
 3. **Direct Python CLI & GUI:**
    ```bash

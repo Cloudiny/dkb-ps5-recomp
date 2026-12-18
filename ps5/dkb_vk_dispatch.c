@@ -388,6 +388,8 @@ static PFN_vkGetSwapchainImagesKHR s_pfn_vkGetSwapchainImagesKHR = NULL;
 static uint64_t s_gen_vkGetSwapchainImagesKHR = 0u;
 static PFN_vkInvalidateMappedMemoryRanges s_pfn_vkInvalidateMappedMemoryRanges = NULL;
 static uint64_t s_gen_vkInvalidateMappedMemoryRanges = 0u;
+static PFN_vkLatencySleepNV s_pfn_vkLatencySleepNV = NULL;
+static uint64_t s_gen_vkLatencySleepNV = 0u;
 static PFN_vkMapMemory s_pfn_vkMapMemory = NULL;
 static uint64_t s_gen_vkMapMemory = 0u;
 static PFN_vkQueuePresentKHR s_pfn_vkQueuePresentKHR = NULL;
@@ -410,6 +412,10 @@ static PFN_vkResetQueryPool s_pfn_vkResetQueryPool = NULL;
 static uint64_t s_gen_vkResetQueryPool = 0u;
 static PFN_vkSetHdrMetadataEXT s_pfn_vkSetHdrMetadataEXT = NULL;
 static uint64_t s_gen_vkSetHdrMetadataEXT = 0u;
+static PFN_vkSetLatencyMarkerNV s_pfn_vkSetLatencyMarkerNV = NULL;
+static uint64_t s_gen_vkSetLatencyMarkerNV = 0u;
+static PFN_vkSetLatencySleepModeNV s_pfn_vkSetLatencySleepModeNV = NULL;
+static uint64_t s_gen_vkSetLatencySleepModeNV = 0u;
 static PFN_vkSignalSemaphore s_pfn_vkSignalSemaphore = NULL;
 static uint64_t s_gen_vkSignalSemaphore = 0u;
 static PFN_vkUnmapMemory s_pfn_vkUnmapMemory = NULL;
@@ -3480,6 +3486,22 @@ VKAPI_ATTR VkResult VKAPI_CALL vkInvalidateMappedMemoryRanges(VkDevice device, u
     return fn ? fn(device, memoryRangeCount, pMemoryRanges) : VK_ERROR_EXTENSION_NOT_PRESENT;
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL vkLatencySleepNV(VkDevice device, VkSwapchainKHR swapchain, const VkLatencySleepInfoNV* pSleepInfo) {
+    uint64_t cur_gen = __atomic_load_n(&g_dkb_vk_dev_gen, __ATOMIC_ACQUIRE);
+    uint64_t cached_gen = __atomic_load_n(&s_gen_vkLatencySleepNV, __ATOMIC_ACQUIRE);
+    PFN_vkLatencySleepNV fn = (__builtin_expect(cached_gen == cur_gen, 1))
+                        ? __atomic_load_n(&s_pfn_vkLatencySleepNV, __ATOMIC_ACQUIRE)
+                        : NULL;
+    if (__builtin_expect(!fn, 0)) {
+        fn = (PFN_vkLatencySleepNV)dkb_vk_resolve_device("vkLatencySleepNV", device);
+        if (fn && __atomic_load_n(&g_dkb_vk_dev_gen, __ATOMIC_ACQUIRE) == cur_gen) {
+            __atomic_store_n(&s_pfn_vkLatencySleepNV, fn, __ATOMIC_RELEASE);
+            __atomic_store_n(&s_gen_vkLatencySleepNV, cur_gen, __ATOMIC_RELEASE);
+        }
+    }
+    return fn ? fn(device, swapchain, pSleepInfo) : VK_ERROR_EXTENSION_NOT_PRESENT;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL vkMapMemory(VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size, VkMemoryMapFlags flags, void** ppData) {
     uint64_t cur_gen = __atomic_load_n(&g_dkb_vk_dev_gen, __ATOMIC_ACQUIRE);
     uint64_t cached_gen = __atomic_load_n(&s_gen_vkMapMemory, __ATOMIC_ACQUIRE);
@@ -3658,6 +3680,38 @@ VKAPI_ATTR void VKAPI_CALL vkSetHdrMetadataEXT(VkDevice device, uint32_t swapcha
         }
     }
     if (fn) { fn(device, swapchainCount, pSwapchains, pMetadata); }
+}
+
+VKAPI_ATTR void VKAPI_CALL vkSetLatencyMarkerNV(VkDevice device, VkSwapchainKHR swapchain, const VkSetLatencyMarkerInfoNV* pLatencyMarkerInfo) {
+    uint64_t cur_gen = __atomic_load_n(&g_dkb_vk_dev_gen, __ATOMIC_ACQUIRE);
+    uint64_t cached_gen = __atomic_load_n(&s_gen_vkSetLatencyMarkerNV, __ATOMIC_ACQUIRE);
+    PFN_vkSetLatencyMarkerNV fn = (__builtin_expect(cached_gen == cur_gen, 1))
+                        ? __atomic_load_n(&s_pfn_vkSetLatencyMarkerNV, __ATOMIC_ACQUIRE)
+                        : NULL;
+    if (__builtin_expect(!fn, 0)) {
+        fn = (PFN_vkSetLatencyMarkerNV)dkb_vk_resolve_device("vkSetLatencyMarkerNV", device);
+        if (fn && __atomic_load_n(&g_dkb_vk_dev_gen, __ATOMIC_ACQUIRE) == cur_gen) {
+            __atomic_store_n(&s_pfn_vkSetLatencyMarkerNV, fn, __ATOMIC_RELEASE);
+            __atomic_store_n(&s_gen_vkSetLatencyMarkerNV, cur_gen, __ATOMIC_RELEASE);
+        }
+    }
+    if (fn) { fn(device, swapchain, pLatencyMarkerInfo); }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkSetLatencySleepModeNV(VkDevice device, VkSwapchainKHR swapchain, const VkLatencySleepModeInfoNV* pSleepModeInfo) {
+    uint64_t cur_gen = __atomic_load_n(&g_dkb_vk_dev_gen, __ATOMIC_ACQUIRE);
+    uint64_t cached_gen = __atomic_load_n(&s_gen_vkSetLatencySleepModeNV, __ATOMIC_ACQUIRE);
+    PFN_vkSetLatencySleepModeNV fn = (__builtin_expect(cached_gen == cur_gen, 1))
+                        ? __atomic_load_n(&s_pfn_vkSetLatencySleepModeNV, __ATOMIC_ACQUIRE)
+                        : NULL;
+    if (__builtin_expect(!fn, 0)) {
+        fn = (PFN_vkSetLatencySleepModeNV)dkb_vk_resolve_device("vkSetLatencySleepModeNV", device);
+        if (fn && __atomic_load_n(&g_dkb_vk_dev_gen, __ATOMIC_ACQUIRE) == cur_gen) {
+            __atomic_store_n(&s_pfn_vkSetLatencySleepModeNV, fn, __ATOMIC_RELEASE);
+            __atomic_store_n(&s_gen_vkSetLatencySleepModeNV, cur_gen, __ATOMIC_RELEASE);
+        }
+    }
+    return fn ? fn(device, swapchain, pSleepModeInfo) : VK_ERROR_EXTENSION_NOT_PRESENT;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkSignalSemaphore(VkDevice device, const VkSemaphoreSignalInfo* pSignalInfo) {

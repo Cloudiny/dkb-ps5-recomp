@@ -130,6 +130,14 @@ site mousecamera main 192b690 bd407260 bd407260 943b92ec  # SnapEnd manual input
 # vertical mouse activity, taking the native activity branch at 173589c to 17358c8.
 site mousecamera main 192b74c aa0003f3 aa0003f3 943b92bd  # AcceptRequest manual input check  [1.0.0 173587c]
 
+# HUD elements shown, dynamic or hidden (#704, runtime/dkb_hud.c). The layout loader's pane builder (main+3665cc, a
+# switch on the block magic: pan1, pic1, txt1, prt1, ...) returns each new pane in x0 through one epilogue; a BL after
+# its first kept ldp calls pane_built through patch page +0x2d0, which notes HudMain's and HudStatus's panes. The
+# builder saved LR in its prologue and restores it after, so the BL keeps its return. The BL assumes the patch page is
+# at main+0x2810000 (recomp/layout.py).
+set hudpanes DKB_HUD_PANES 1
+site hudpanes main 366714 a9484ff4 a9484ff4 9492a6ef  # ldp x20, x19 in the pane builder's epilogue, x0 = the pane  [1.0.0 3e094c]
+
 # The 3D map screen's state: its enter handler (main+f7e3a0) and exit handler (main+f7e400) each run once per map open and
 # close and at no other time (the pause menu does not run them; found with DKB_FNPROF, tools/fnprof_diff.py). Both open with
 # `hint; stp x29, x30, [sp, #-32]!; str x19, [sp, #0x10]`, so LR is already saved by the stp. After the kept str, a BL to patch page +0x290
@@ -288,3 +296,64 @@ site fontk main 5818c8 b9400769 b9400769 531f7929
 set dkbnative DKB_NATIVE_AA 0
 site dkbnative main 325bb0 b94012c8 52800048  # ldr w8, [x22, #0x10] -> mov w8, #2
 site dkbnative main 325d10 b9401289 52800049  # ldr w9, [x20, #0x10] -> mov w9, #2
+
+# The game's zstd stream through the host's libzstd (runtime/ov_zstd.c, dkb_continue), as in patches-dkb100.txt: the
+# stream object at main+38c734 calls ZSTD_decompressContinue (its copy at main+38caa0) and ZSTD_decompressBegin_usingDDict
+# (main+1677430); the DCtx layout is 1.0.0's (`expected` +0x7068, stage +0x70a4). Ported with tools/port_patches.py
+# (strict matches). The BLs assume the patch page at main+0x2810000 (recomp/layout.py).
+set zstd     DKB_ZSTD_NATIVE    0
+site zstd   main 38c7bc 940000b9 94920ebd   # bl ZSTD_decompressContinue -> page+0x2b0  [1.0.0 3ce44c]
+site zstd   main 38c84c 94000095 94920e99   # bl ZSTD_decompressContinue -> page+0x2b0  [1.0.0 3ce4dc]
+site zstd   main 38ca78 944baa6e 94920e12   # bl ZSTD_decompressBegin_usingDDict -> page+0x2c0  [1.0.0 3ce708]
+
+# Shadow resolution (shadow_high, F1 Display; off by default). The sun's cascaded shadow map ("shadow_map_depth",
+# a 2-layer depth array) is sized each time it is made by main+0x71cbc (3.2.0 main+0x8186c): width and height = the
+# dynamic resolution's ratio times the shadow setting's base size (2048, ints at +0x1868/+0x1888 of the graphics
+# settings), at most that base size, at least 32, rounded up to 8, stored in the shadow parameters (+0x3d8/+0x3f8 of the
+# shadow object) that the texture, its viewports and the shadow lookups all read. The two loads of the base size are
+# followed by a shift that doubles it (4096 at a ratio of 1): four times the texels, a quarter of the shadow aliasing.
+set shadowhi DKB_SHADOW_HIGH 0
+site shadowhi main 818c8 b958690a b958690a 531f794a   # ldr w10, [x8, #0x1868]; lsl w10, w10, #1 (width)
+site shadowhi main 818cc b9588908 b9588908 531f7908   # ldr w8, [x8, #0x1888]; lsl w8, w8, #1 (height)
+
+# Shadow reach (shadow_far, F1 Display; off by default). Each view's cascade split list (+0x308 of the view's shadow
+# state, cascade count at +0x228) is filled from the graphics settings: entry 0 the first cascade's start (+0x1a68),
+# entry 1 the split (+0x1a88, 40 m), entry 2 +0x1aa8, and entry [count] the shadows' far end (+0x1ae8, 350 m; with the
+# usual 2 cascades it overwrites entry 2). Three functions fill it, with the loads below; each load of the far end
+# is followed by an add that doubles it, so the last cascade ends at 700 m instead of 350. Measured on 1.0.0
+# with the split forced to 3 m: a far end of 5 m drops Donkey Kong's shadow on the Hilltop, 20 m keeps it, and 5 m
+# doubled twice keeps it too.
+set shadowfar DKB_SHADOW_FAR 0
+site shadowfar main 7e518 bd5ae940 bd5ae940 1e202800   # ldr s0, [x10, #0x1ae8]; fadd s0, s0, s0
+site shadowfar main 361bbc bd5ae900 bd5ae900 1e202800   # ldr s0, [x8, #0x1ae8]; fadd s0, s0, s0
+site shadowfar main 4b2f08 bd5aeb60 bd5aeb60 1e202800   # ldr s0, [x27, #0x1ae8]; fadd s0, s0, s0
+
+# Minimal HUD (hud_minimal, F1 Display; off by default; #704). The updater of the HUD's main layout (HudMain),
+# 3.2.0 main+0x6cc678, keeps each counter on screen: for the return balloons, the life bottles, gold, chips and items it
+# asks whether the counter's group is at its Out animation and, when it is, plays its In. The set swaps the two names
+# each time: it asks whether the group is at In and then plays Out, so a counter goes out once and stays out, and the
+# check and play calls themselves are the game's. Each name is an adrp/add pair, and both pairs of a counter sit on the
+# same 4 KiB code page, so the other pair's words are taken as they are. The hearts (HudStatus), the objective line
+# and the prompts are other layouts and stay. Checked on 1.0.0 and 3.2.0 at the Hilltop: the five counters gone, 0
+# validation errors.
+set hudmin DKB_HUD_MINIMAL 0
+site hudmin main 6cca90 f000a7e1 f000a981   # is ReturnBalloon at In (adrp of "ReturnBalloonIn")
+site hudmin main 6cca94 9105d821 91172421   # (add)
+site hudmin main 6ccab4 f000a981 f000a7e1   # then play ReturnBalloonOut (adrp of "ReturnBalloonOut")
+site hudmin main 6ccab8 91172421 9105d821   # (add)
+site hudmin main 6ccb8c 9000a841 9000ab61   # is BottleLife at In (adrp of "BottleLifeIn")
+site hudmin main 6ccb90 9125e021 91398c21   # (add)
+site hudmin main 6ccba8 9000ab61 9000a841   # then play BottleLifeOut (adrp of "BottleLifeOut")
+site hudmin main 6ccbac 91398c21 9125e021   # (add)
+site hudmin main 6ccdd8 9000ac01 9000a841   # is Gold at In (adrp of "GoldIn")
+site hudmin main 6ccddc 91109c21 91261821   # (add)
+site hudmin main 6ccdf4 9000a841 9000ac01   # then play GoldOut (adrp of "GoldOut")
+site hudmin main 6ccdf8 91261821 91109c21   # (add)
+site hudmin main 6cce0c 9000aa81 9000aaa1   # is Chip at In (adrp of "ChipIn")
+site hudmin main 6cce10 91150c21 913e9c21   # (add)
+site hudmin main 6cce28 9000aaa1 9000aa81   # then play ChipOut (adrp of "ChipOut")
+site hudmin main 6cce2c 913e9c21 91150c21   # (add)
+site hudmin main 6cce4c d000a941 b000aac1   # is Item at In (adrp of "ItemIn")
+site hudmin main 6cce50 91029421 912ccc21   # (add)
+site hudmin main 6cce68 b000aac1 d000a941   # then play ItemOut (adrp of "ItemOut")
+site hudmin main 6cce6c 912ccc21 91029421   # (add)

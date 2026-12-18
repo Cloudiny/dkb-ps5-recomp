@@ -16,7 +16,7 @@ Every pass boundary, shader hash, NVN2 origin, attachment format, mip count, dep
   - When `pre_tonemap_active == false`: zero behavior change across `resolution.c`, `res_upscaler.h`, `vk_exec.c`, `vk_exec_draw.c`, `vk_texture.c`, `vk_dlss.c`, `vk_fsr3.c`, `vk_fsr4.c`, `vk_fsr.c`, `vk_smaa.c`, `vk_crt.c`.
 - **Stage Transition State (Per Command Buffer):**
   - `STAGE_PRE_UPSCALE` (default at frame/recording start): Scene geometry, shadows, deferred/forward lighting, DoF (`pre` mode), half-res volumetrics, forward transparency (`pass 0056`). Targets stay at `W_in x H_in` (`1707x960`), mip LOD bias active.
-  - `STAGE_POST_UPSCALE`: Entered immediately after pre-tonemap DLSS writes `pInOutput` (`W_out x H_out`, `2560x1440`). Covers bloom pyramid (`0057..0073`), tonemap/composite (`0074`), SMAA (`0075..0077`), and the bypass of `pass 0078`. Sampler mip LOD bias zeroed.
+  - `STAGE_POST_UPSCALE`: Entered immediately after pre-tonemap DLSS writes `pInOutput` (`W_out x H_out`, `2560x1440`). Covers bloom pyramid (`0057..0073`), tonemap/composite (`0074`), SMAA (`0075..0077`), and the bypass of `pass 0078`. Additive `DKB_LOD_BIAS` upscale mip LOD bias omitted (preserving the game's own `lod_bias`).
   - `STAGE_UI`: Entered after the `pass 0078` upscale output (`0x800b8ffe00`, natively `W_out x H_out`) is populated; covers UI (`0079..0080`), final PQ/sRGB output (`0081`), and host present (`vk_present.c`).
 
 ---

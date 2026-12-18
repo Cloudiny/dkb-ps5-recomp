@@ -162,7 +162,7 @@ static void parse_trace(void) {
     static const struct { const char *name; unsigned bit; } names[] = {
         {"svc", RT_TRACE_SVC}, {"host", RT_TRACE_HOSTCALL}, {"ipc", RT_TRACE_IPC}, {"fs", RT_TRACE_FS},
         {"gfx", RT_TRACE_GFX}, {"perf", RT_TRACE_PERF}, {"sched", RT_TRACE_SCHED}, {"audio", RT_TRACE_AUDIO},
-        {"present", RT_TRACE_PRESENT}, {"codec", RT_TRACE_CODEC}, {"all", ~0u}};
+        {"present", RT_TRACE_PRESENT}, {"codec", RT_TRACE_CODEC}, {"dirty", RT_TRACE_DIRTY}, {"all", ~0u}};
     for (const char *p = e; *p;) {
         size_t n = strcspn(p, ",");
         int known = 0;
@@ -362,6 +362,12 @@ static void crash_handler(const PlatCrash *x) {
     Cpu *c = kern_cpu();
     if (c) rt_guest_dump(c);
     else rt_logf("  not on a guest thread\n");
+    // Launchers may show only the end of the log, after the register dump and the frame chain.
+    rt_logf("Crash summary: %s %s (%s), %s (%#x) at %s+%#llx",
+            rt_game_version ? "TotK" : "Bananza", rt_game_display, rt_port_version,
+            x->what, x->code, x->module ? x->module : "dkb", (unsigned long long)x->offset);
+    if (f) rt_logf(", %s", ldr_describe(f, d, sizeof d));
+    rt_log_raw("\n", 1);
     fflush(stderr);
     // The dump comes last: it suspends the other threads and can hang on a lock one of them holds, and by now the
     // report is in the log. It holds game-derived memory (thread stacks): the line says so, since players copy this

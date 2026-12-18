@@ -695,6 +695,8 @@ void dkb_ps5_init_platform(void) {
          * (UMA_ZERO_COPY_OK). Default DKB_SHADOW=0 unless explicitly overridden to avoid
          * duplicating CPU-visible pools and copying tens of GiB/s in vk_mem_shadow_sync(). */
         (void)setenv("DKB_SHADOW", "0", 0);
+        /* Enable RADV parallel replay feedback tracking (DKB_FENCE_EARLY stays auto-off under UMA DKB_SHADOW=0). */
+        (void)setenv("DKB_PAR_FB", "1", 0);
 
         uint64_t now = plat_now_ns();
         __atomic_store_n(&g_start_ns, now ? now : 1ULL, __ATOMIC_RELEASE);

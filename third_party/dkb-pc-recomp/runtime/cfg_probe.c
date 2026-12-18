@@ -1,11 +1,14 @@
 // --probe-cfg: dkb.ini parsing, the environment override, the DKB_ names and a missing file (cfg.c). Needs no game
 // files.
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "cfg.h"
+#include "gfx.h"
+#include "gfx_wsys.h"
 #include "host.h"
 #include "input.h"
 #include "input_map.h"
@@ -163,7 +166,18 @@ int probe_cfg(void) {
     CHECK(m && EQ(m->key, "VK_PRESENT") && EQ(m->values, "mailbox|fifo|immediate") && m->live,
           "meta: prefix and case are accepted");
     m = cfg_meta("FPS_LIMIT");
-    CHECK(m && strstr(m->values, "|display|unlimited") && !strstr(m->values, "garbage"), "meta: fps_limit accepts unlimited");
+    CHECK(m && strstr(m->values, "|display|match|unlimited") && !strstr(m->values, "garbage"), "meta: fps_limit accepts unlimited");
+    {   // gfx_window.c gfx_vsync_hz and frame_rate.c match_hz on monitor rates; the probe opens no window
+        static const double rate[] = {0, 60, 59.94, 119.88, 144, 165, 240, 50}, vs[] = {60, 60, 59.94, 59.94, 60, 60, 60, 60},
+                            match[] = {60, 60, 59.94, 119.88, 72, 82.5, 120, 50};
+        for (int i = 0; i < 8; i++) {
+            gfx_window_set_refresh(rate[i]);
+            char what[96];
+            snprintf(what, sizeof what, "vsync and match rates on a %.2f Hz monitor", rate[i]);
+            CHECK(fabs(gfx_vsync_hz() - vs[i]) < 1e-3 && fabs(frame_step_match_hz() - match[i]) < 1e-3, what);
+        }
+        gfx_window_set_refresh(0);
+    }
     m = cfg_meta("RUMBLE_STRENGTH");
     CHECK(m && EQ(m->def, "130") && EQ(m->values, "0..300"), "meta: rumble strength 130 in 0..300");
     m = cfg_meta("PERF_OVERLAY");
@@ -434,7 +448,37 @@ int probe_cfg(void) {
     input_map_screen_set(1);
     memset(dn, 0, sizeof dn);
     dn[KEY_MOUSE_L] = 1;
-    CHECK(input_map_buttons(dn) == 1ull << B_Y, "map bind: no map lines, the map uses the normal table");
+    CHECK(input_map_buttons(dn) == 1ull << B_A, "map defaults: no map lines, left mouse is A on the map (Y gave it up)");
+    memset(dn, 0, sizeof dn);
+    dn[KEY_E] = 1;
+    CHECK(input_map_buttons(dn) == 1ull << B_A, "map defaults: A keeps its play key E");
+    memset(dn, 0, sizeof dn);
+    dn[KEY_WHEEL_DOWN] = 1;
+    CHECK(input_map_buttons(dn) == 1ull << B_ZL, "map defaults: wheel down is ZL");
+    dn[KEY_WHEEL_DOWN] = 0, dn[KEY_WHEEL_UP] = 1;
+    CHECK(input_map_buttons(dn) == 1ull << B_ZR, "map defaults: wheel up is ZR");
+    memset(dn, 0, sizeof dn);
+    dn[KEY_MOUSE_M] = 1;
+    CHECK(input_map_buttons(dn) == 1ull << B_X, "map defaults: middle mouse is X");
+    memset(dn, 0, sizeof dn);
+    dn[KEY_MOUSE_R] = 1;
+    CHECK(input_map_buttons(dn) == 1ull << B_ZL, "map defaults: ZL keeps its play keys");
+    memset(dn, 0, sizeof dn);
+    dn[KEY_UP] = 1;
+    input_map_stick(dn, 1, st);
+    CHECK(st[1] > 0 && input_map_buttons(dn) == 0, "map defaults: the arrow keys stay the camera (no D-pad default)");
+    input_map_screen_set(0);
+    memset(dn, 0, sizeof dn);
+    dn[KEY_MOUSE_L] = 1;
+    CHECK(input_map_buttons(dn) == 1ull << B_Y, "map defaults: closed, left mouse is Y");
+    plat_setenv("DKB_BIND_MAP_A", "key:f");
+    input_map_configure();
+    input_map_screen_set(1);
+    CHECK(input_map_buttons(dn) == 1ull << B_Y, "map defaults: a bind_map_A line replaces the default (left mouse is Y)");
+    memset(dn, 0, sizeof dn);
+    dn[KEY_E] = 1;
+    CHECK(input_map_buttons(dn) == 0, "map defaults: a bind_map_A line replaces A's play key too");
+    plat_setenv("DKB_BIND_MAP_A", NULL);
     input_map_screen_set(0);
     input_map_reset();
     InputMap mp = input_map;
@@ -478,6 +522,10 @@ int probe_cfg(void) {
           "default: preserve the game's stock output resolution");
     plat_setenv("DKB_RENHDRUM", NULL);
     CHECK(EQ(cfg_value("DKB_RENHDRUM"), "off"), "default: detailed haptics are opt-in");
+    plat_setenv("DKB_RENHDRUM_SPEAKER", NULL);
+    m = cfg_meta("RENHDRUM_SPEAKER");
+    CHECK(cfg_int("DKB_RENHDRUM_SPEAKER") == 60 && m && EQ(m->def, "60") && EQ(m->values, "0..100") && m->live == 1,
+          "default: DualSense speaker volume is 60%% live in 0..100");
     CHECK(EQ(cfg_value("DKB_VK_PRESENT"), "mailbox") && cfg_int("DKB_SPLIT_DRAWS") == 64, "default: text and integer");
     plat_setenv("DKB_MOUSE_SENS", "2.5");
     CHECK(cfg_double("DKB_MOUSE_SENS") == 2.5, "double: the environment value");

@@ -886,6 +886,7 @@ def build_ps5_shader_prep_tool(
     c_srcs = [
         stub_c,
         up_runtime / "gfx_shader.c",
+        up_runtime / "spirv_out_components.c",
         up_runtime / "spirv_gs_fallback.c",
         up_runtime / "spirv_instance_c4.c",
         up_runtime / "sha256.c",
