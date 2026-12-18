@@ -204,6 +204,49 @@ def test_validate_exefs_hashes_detects_mismatch(tmp_path: Path) -> None:
         build_dkb_ps5.validate_exefs(exefs, expected_path)
 
 
+def test_validate_exefs_identifies_wrong_version(tmp_path: Path) -> None:
+    exefs = tmp_path / "exefs"
+    exefs.mkdir()
+    for name in ("main", "sdk", "rtld", "main.npdm"):
+        (exefs / name).write_bytes(f"v100-{name}".encode("utf-8"))
+
+    expected_320 = tmp_path / "expected-dkb458752.json"
+    expected_320.write_text(
+        json.dumps(
+            {
+                "title_id": "040074A01BF12000",
+                "display_version": "3.2.0",
+                "title_version": 458752,
+                "exefs_sha256": {
+                    name: hashlib.sha256(f"v320-{name}".encode("utf-8")).hexdigest()
+                    for name in ("main", "sdk", "rtld", "main.npdm")
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    expected_100 = tmp_path / "expected-dkb100.json"
+    expected_100.write_text(
+        json.dumps(
+            {
+                "title_id": "040074A01BF12000",
+                "display_version": "1.0.0",
+                "exefs_sha256": {
+                    name: hashlib.sha256(f"v100-{name}".encode("utf-8")).hexdigest()
+                    for name in ("main", "sdk", "rtld", "main.npdm")
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(SystemExit) as excinfo:
+        build_dkb_ps5.validate_exefs(exefs, expected_320)
+    msg = str(excinfo.value)
+    assert "Detected Donkey Kong Bananza 1.0.0 ExeFS" in msg
+    assert "update 3.2.0 (dkb458752)" in msg
+
+
 def test_headless_fself_and_package_when_built() -> None:
     eboot = OUT_HEADLESS / "eboot.bin"
     if not eboot.is_file():

@@ -529,6 +529,22 @@ def apply_exefs_mod_patches(
     return applied
 
 
+def _identify_alternate_exefs_version(expected_path: Path, filename: str, digest: str) -> str | None:
+    """If digest matches a sibling expected-dkb*.json manifest, return its display version."""
+    want = digest.lower()
+    for alt in sorted(expected_path.parent.glob("expected-dkb*.json")):
+        if alt.resolve() == expected_path.resolve():
+            continue
+        try:
+            alt_data = json.loads(alt.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        alt_hash = str(alt_data.get("exefs_sha256", {}).get(filename, "")).lower()
+        if alt_hash and alt_hash == want:
+            return str(alt_data.get("display_version") or alt.stem.removeprefix("expected-"))
+    return None
+
+
 def validate_exefs(exefs_dir: Path, expected_path: Path | None = None) -> tuple[dict, dict[str, str]]:
     """Validate ExeFS files against expected SHA-256 JSON if present. Returns (expected_data, hashes)."""
     required = ("main", "sdk", "rtld", "main.npdm")
@@ -547,8 +563,17 @@ def validate_exefs(exefs_dir: Path, expected_path: Path | None = None) -> tuple[
                 raise SystemExit(f"Missing expected ExeFS file {p}")
             digest = file_sha256(p)
             if digest.lower() != want_hashes[name].lower():
+                hint = ""
+                detected_ver = _identify_alternate_exefs_version(expected_path, name, digest)
+                if detected_ver:
+                    want_ver = expected_data.get("display_version") or TARGET_NAME
+                    hint = (
+                        f"\nDetected Donkey Kong Bananza {detected_ver} ExeFS, but this port requires "
+                        f"update {want_ver} ({TARGET_NAME}). Select your {want_ver} dump folder "
+                        f"(or a parent folder containing base/ + updates/458752/)."
+                    )
                 raise SystemExit(
-                    f"ExeFS SHA-256 mismatch for {p}: got {digest}, expected {want_hashes[name]}"
+                    f"ExeFS SHA-256 mismatch for {p}: got {digest}, expected {want_hashes[name]}{hint}"
                 )
             actual_hashes[name] = digest
         return expected_data, actual_hashes
