@@ -95,6 +95,7 @@ def test_build_ninja_for_chunks_emits_ps5_znver2_rules(tmp_path: Path) -> None:
     assert "x86_64-sie-ps5" in ninja_text
     assert "-march=znver2" in ninja_text
     assert "-ffp-contract=off" in ninja_text
+    assert "-fdenormal-fp-math=dynamic" in ninja_text
     assert "-O2" in ninja_text
     assert "-ffunction-sections" in ninja_text
     assert "-fdata-sections" in ninja_text
@@ -467,3 +468,69 @@ def test_apply_exefs_mod_patches_ips_ips32_pchtxt_and_noop(tmp_path: Path) -> No
     assert patched_main[0x120:0x124] == b"\x1f\x20\x03\xd5"  # blocked site not applied
     assert (staged_dir / "rtld").read_bytes() == b"RTLD"
     assert (staged_dir / "main.npdm").read_bytes() == b"NPDM"
+
+
+def test_fp_flags_match_between_lifted_code_and_runtime() -> None:
+    import build_runtime_ps5
+
+    assert build_dkb_ps5.FP_FLAGS == build_runtime_ps5.FP_FLAGS
+    assert "-fdenormal-fp-math=dynamic" in build_dkb_ps5.FP_FLAGS
+
+
+def test_fn_enter_shim_is_force_included_for_lifted_code(tmp_path: Path) -> None:
+    shim = build_dkb_ps5.write_fn_enter_shim(tmp_path)
+    text = shim.read_text(encoding="utf-8")
+    assert '#include "cpu.h"' in text
+    assert "#define FN_ENTER(a) ((void)0)" in text
+    assert text.index('#include "cpu.h"') < text.index("#undef FN_ENTER")
+
+    gen_dir = tmp_path / "gen"
+    src = gen_dir / "main" / "main_0000.c"
+    modules_c = tmp_path / "build" / "modules.c"
+    for p in (src, modules_c):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("// stub\n", encoding="utf-8")
+    ninja_text, _ = build_dkb_ps5.build_ninja_for_chunks(
+        gen_dir=gen_dir,
+        out_dir=tmp_path / "build",
+        mods={"main": [src]},
+        modules_c=modules_c,
+        pool_depth=1,
+        target_flags=["-target", "x86_64-sie-ps5"],
+        force_includes=[shim],
+    )
+    cflags = next(line for line in ninja_text.splitlines() if line.startswith("cflags = "))
+    assert "-include" in cflags
+    assert build_dkb_ps5.FN_ENTER_SHIM_NAME in cflags
+
+
+def test_build_ninja_for_chunks_omit_frame_pointer_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    gen_dir = tmp_path / "gen"
+    src = gen_dir / "main" / "main_0000.c"
+    modules_c = tmp_path / "build" / "modules.c"
+    for p in (src, modules_c):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("// stub\n", encoding="utf-8")
+
+    def _cflags_for(val: str | None) -> str:
+        if val is None:
+            monkeypatch.delenv("DKB_PS5_OMIT_FP", raising=False)
+        else:
+            monkeypatch.setenv("DKB_PS5_OMIT_FP", val)
+        ninja_text, _ = build_dkb_ps5.build_ninja_for_chunks(
+            gen_dir=gen_dir,
+            out_dir=tmp_path / "build",
+            mods={"main": [src]},
+            modules_c=modules_c,
+            pool_depth=1,
+            target_flags=["-target", "x86_64-sie-ps5", "-fno-omit-frame-pointer"],
+        )
+        return next(line for line in ninja_text.splitlines() if line.startswith("cflags = "))
+
+    off_default = _cflags_for(None)
+    off_zero = _cflags_for("0")
+    on_one = _cflags_for("1")
+    assert "-fomit-frame-pointer" not in off_default
+    assert "-fomit-frame-pointer" not in off_zero
+    assert "-fomit-frame-pointer" in on_one
+    assert on_one.index("-fno-omit-frame-pointer") < on_one.index("-fomit-frame-pointer")

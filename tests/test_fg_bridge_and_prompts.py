@@ -356,3 +356,104 @@ def test_build_runtime_ps5_wires_fg_bridge_in_vulkan_mode() -> None:
     assert "dkb_watchdog_start" in display_text
     dispatch_text = (PS5_DIR / "dkb_vk_dispatch.c").read_text(encoding="utf-8")
     assert "dkb_fg_bridge_note_frame" in dispatch_text
+
+
+def _import_gen_ps_prompts():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("gen_ps_prompts_under_test", GEN_PS_PROMPTS_SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_resolve_romfs_source_accepts_flat_dump(tmp_path: Path) -> None:
+    gen = _import_gen_ps_prompts()
+    font = tmp_path / "romfs" / "Font"
+    font.mkdir(parents=True)
+    (tmp_path / "exefs").mkdir()
+    arc = font / "Font_A.Nin_Ounce_NVN2.bfarc.zs"
+    arc.write_bytes(b"x")
+    kind, root, archives = gen.resolve_romfs_source(tmp_path)
+    assert kind == "loose"
+    assert root == (tmp_path / "romfs").resolve()
+    assert archives == [arc.resolve()]
+
+
+def test_resolve_romfs_source_flat_dump_without_fonts_keeps_clear_error(tmp_path: Path) -> None:
+    gen = _import_gen_ps_prompts()
+    (tmp_path / "romfs" / "Font").mkdir(parents=True)
+    with pytest.raises(FileNotFoundError, match="Font"):
+        gen.resolve_romfs_source(tmp_path)
+
+
+def test_prompts_cmd_prefers_packed_romfs(tmp_path: Path) -> None:
+    sys.path.insert(0, str(PROJECT_ROOT))
+    from builder import cli
+
+    packed = tmp_path / "game" / "romfs"
+    packed.mkdir(parents=True)
+    (packed / "romfs.bin").write_bytes(b"x")
+    (packed / "index.json").write_text("{}", encoding="utf-8")
+    cmd = cli._prompts_cmd(tmp_path / "dump", packed, tmp_path / "out", "western")
+    assert cmd[cmd.index("--romfs-dir") + 1] == str(packed)
+    (packed / "romfs.bin").unlink()
+    cmd = cli._prompts_cmd(tmp_path / "dump", packed, tmp_path / "out", "western")
+    assert cmd[cmd.index("--romfs-dir") + 1] == str(tmp_path / "dump")
+
+
+def test_pad_layout_is_playstation_without_prompt_pack() -> None:
+    sys.path.insert(0, str(PROJECT_ROOT))
+    from builder import cli
+
+    assert cli._effective_pad_layout(False, "western") == "xbox"
+    assert cli._effective_pad_layout(True, "western") == "auto"
+    assert cli._effective_pad_layout(True, "nintendo") == "nintendo"
+
+
+def test_artwork_icon_image_is_used_as_is_for_icon0(tmp_path: Path) -> None:
+    Image = pytest.importorskip("PIL.Image")
+    from builder.artwork import ArtworkOptions, generate_dkb_artwork
+
+    cover = tmp_path / "cover.png"
+    icon = tmp_path / "icon.png"
+    Image.new("RGB", (1920, 1080), (0, 0, 255)).save(cover)
+    Image.new("RGB", (800, 800), (255, 0, 0)).save(icon)
+
+    written = generate_dkb_artwork(tmp_path / "sce_sys", options=ArtworkOptions(cover_image=cover, icon_image=icon))
+
+    with Image.open(written["icon0.png"]) as im:
+        assert im.size == (512, 512)
+        assert im.convert("RGB").getpixel((256, 256)) == (255, 0, 0)
+    with Image.open(written["pic1.png"]) as im:
+        assert im.convert("RGB").getpixel((960, 540)) == (0, 0, 255)
+
+
+def test_fetch_artwork_url_rejects_non_http_and_non_images(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    Image = pytest.importorskip("PIL.Image")
+    import io
+    import urllib.request
+
+    from builder import cli
+
+    with pytest.raises(ValueError):
+        cli.fetch_artwork_url("file:///etc/passwd", "cover", tmp_path)
+
+    payload = {"data": b"<html>not an image</html>"}
+
+    class _Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=0: _Resp(payload["data"]))
+    with pytest.raises(ValueError):
+        cli.fetch_artwork_url("https://example.invalid/a.png", "cover", tmp_path)
+
+    buf = io.BytesIO()
+    Image.new("RGB", (8, 8), (1, 2, 3)).save(buf, format="PNG")
+    payload["data"] = buf.getvalue()
+    out = cli.fetch_artwork_url("https://example.invalid/a", "icon", tmp_path)
+    assert out == tmp_path / "icon.png" and out.read_bytes() == payload["data"]

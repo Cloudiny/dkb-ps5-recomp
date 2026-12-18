@@ -168,34 +168,35 @@ static void ps5_configure_stdio_once(const char *root) {
     __atomic_store_n(&g_stdio_state, 2, __ATOMIC_RELEASE);
 }
 
-/* Seed writable <data_root>/dkb.ini once from /app0/dkb.ini when running from a .ffpkg. */
-static void ps5_seed_ini_from_app0(const char *root) {
-    if (!root || !*root) {
+/* Seed writable <data_root>/<name> once from /app0/<name> when the package ships one; an existing file is kept. */
+static void ps5_seed_file_from_app0(const char *root, const char *name, long long max_size) {
+    if (!root || !*root || !name || !*name) {
         return;
     }
-    char dst_ini[320];
-    snprintf(dst_ini, sizeof(dst_ini), "%s/dkb.ini", root);
-    if (ps5_path_readable(dst_ini)) {
+    char dst[320];
+    snprintf(dst, sizeof(dst), "%s/%s", root, name);
+    if (ps5_path_readable(dst)) {
         return;
     }
-    const char *src_ini = "/app0/dkb.ini";
-    int sfd = open(src_ini, O_RDONLY | O_CLOEXEC);
+    char src[96];
+    snprintf(src, sizeof(src), "/app0/%s", name);
+    int sfd = open(src, O_RDONLY | O_CLOEXEC);
     if (sfd < 0) {
         return;
     }
     struct stat st;
-    if (fstat(sfd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > (1LL << 20)) {
+    if (fstat(sfd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > max_size) {
         close(sfd);
         return;
     }
-    char tmp_ini[360];
-    snprintf(tmp_ini, sizeof(tmp_ini), "%s/dkb.ini.seed.tmp", root);
-    int dfd = open(tmp_ini, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+    char tmp[360];
+    snprintf(tmp, sizeof(tmp), "%s/%s.seed.tmp", root, name);
+    int dfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
     if (dfd < 0) {
         close(sfd);
         return;
     }
-    char buf[4096];
+    char buf[65536];
     int ok = 1;
     for (;;) {
         ssize_t r = read(sfd, buf, sizeof(buf));
@@ -218,13 +219,22 @@ static void ps5_seed_ini_from_app0(const char *root) {
         ok = 0;
     }
     close(sfd);
-    if (ok && rename(tmp_ini, dst_ini) == 0) {
-        char msg[384];
-        snprintf(msg, sizeof(msg), "[dkb-ps5] seeded %s from %s\n", dst_ini, src_ini);
+    if (ok && rename(tmp, dst) == 0) {
+        char msg[512];
+        snprintf(msg, sizeof(msg), "[dkb-ps5] seeded %s from %s\n", dst, src);
         dkb_ps5_klog(msg);
     } else {
-        (void)unlink(tmp_ini);
+        (void)unlink(tmp);
     }
+}
+
+/* First launch from a .ffpkg: /app0/dkb.ini, /app0/pipeline-keys.bin, and /app0/shader-answers.bin when shipped
+ * (pipeline-keys.bin + shader-answers.bin sit next to pipeline_cache so boot prewarm builds both graphics and
+ * compute pipelines before play). */
+static void ps5_seed_ini_from_app0(const char *root) {
+    ps5_seed_file_from_app0(root, "dkb.ini", 1LL << 20);
+    ps5_seed_file_from_app0(root, "pipeline-keys.bin", 64LL << 20);
+    ps5_seed_file_from_app0(root, "shader-answers.bin", 64LL << 20);
 }
 
 const char *dkb_ps5_data_root(void) {

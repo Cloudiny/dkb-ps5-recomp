@@ -192,7 +192,7 @@ def ps5_host_caps_env(caps: dict[str, Any]) -> dict[str, str]:
         "DKB_VK_SUBGROUP": str(min(vs_sg, fs_sg, cs_sg)),
         "DKB_GATHER_BIAS": str(gather_bits),
         "DKB_GPL": "0",
-        "DKB_FEEDBACK": "restart",
+        "DKB_FEEDBACK": "layout",
     }
     return env
 
@@ -1341,8 +1341,14 @@ def prepare_offline_ps5_shader_cache(
     )
 
     cpu = os.cpu_count() or 8
-    t_count = threads if threads and threads > 0 else min(16, max(4, cpu))
-    p_count = procs if procs and procs > 0 else min(8, max(2, cpu // 2))
+    # DKB_SHADER_THREADS / DKB_SHADER_PROCS let low-RAM hosts cap the translator; the
+    # defaults (12 threads, 6 workers on a 16-core box) can exhaust a 15 GB machine.
+    t_env = os.environ.get("DKB_SHADER_THREADS")
+    p_env = os.environ.get("DKB_SHADER_PROCS")
+    t_default = min(16, max(4, cpu))
+    p_default = min(8, max(2, cpu // 2))
+    t_count = threads if threads and threads > 0 else (int(t_env) if t_env else t_default)
+    p_count = procs if procs and procs > 0 else (int(p_env) if p_env else p_default)
 
     # Stage loose translated shader files in a fast local scratch directory (/tmp or ~/.cache)
     # before folding into TKSPACK1 shader-cache.pack (avoids 1000x NTFS/SMB/WSL2 metadata overhead).

@@ -830,6 +830,7 @@ static void reset_ps5_recommended_defaults(void) {
     cfg_set("DKB_MUTEX_SPIN", "0");
     cfg_set("DKB_GPL", "0");
     cfg_set("DKB_PIPE_SYNC", "0");
+    cfg_set("DKB_FEEDBACK", "layout");
     cfg_set("DKB_MEMORY", "import");
     cfg_set("DKB_ASSUME_FOCUS", "1");
     opt_save_soon();

@@ -109,7 +109,9 @@ def build_ffpkg(
       /sce_sys/{param.json, icon0.png, pic0.dds|pic0.png, pic1.dds|pic1.png}
       /dkb.ini
       /romfs-index.bin
-      /aoc-0/{aoc-index.bin, romfs.bin}          (if present)
+      /pipeline-keys.bin                         (if present; seeded to <data_root> on first launch)
+      /shader-answers.bin                        (if present; seeded to <data_root> on first launch)
+      /aoc-*/{aoc-index.bin, romfs.bin}          (if present; any aoc-0..aoc-31 slot)
       /game/exefs/{main, sdk, rtld, main.npdm}
       /game/romfs/romfs.bin                      (or loose romfs/ files)
       /shader-cache/{shader-cache.pack, nvn2-origins.bin, dkb_xlate.id}
@@ -191,6 +193,15 @@ def build_ffpkg(
                 )
             (stage_dir / "dkb.ini").write_text(ini_text, encoding="utf-8", newline="\n")
 
+        # Optional recorded pipeline & shader-answer lists: seeded to <data_root>/ on first launch, so the boot
+        # prewarm builds both graphics and compute pipelines before play instead of during it.
+        keys_src = title_dir / "pipeline-keys.bin"
+        if keys_src.is_file():
+            _link_or_copy(keys_src, stage_dir / "pipeline-keys.bin")
+        answers_src = title_dir / "shader-answers.bin"
+        if answers_src.is_file():
+            _link_or_copy(answers_src, stage_dir / "shader-answers.bin")
+
         n_ex = _link_or_copy_tree(exefs_src, stage_dir / "game" / "exefs")
 
         resolved_romfs_bin: Path | None = None
@@ -226,22 +237,33 @@ def build_ffpkg(
                 _link_or_copy(idx_cand, stage_dir / "romfs-index.bin")
                 break
 
-        # Optional DLC aoc-0/ (prefer title_dir outputs before repo defaults)
-        aoc_staged = False
-        for aoc_dir in (
-            title_dir / "aoc-0",
-            title_dir / ".work" / "build" / "dkb458752" / "aoc-0",
-            PROJECT_ROOT / "build" / "dkb458752" / "aoc-0",
-        ):
-            if aoc_dir.is_dir():
+        # Optional DLC: bundle every aoc-<slot>/ found (aoc-0..aoc-31 is the range the
+        # runtime scans next to the executable). Upstream only handled the aoc-0 slot,
+        # but a dump's add-on package can occupy any slot (this one is aoc-1).
+        aoc_staged: list[int] = []
+        aoc_roots = (
+            title_dir,
+            title_dir / ".work" / "build" / "dkb458752",
+            PROJECT_ROOT / "build" / "dkb458752",
+        )
+        for slot in range(32):
+            for aoc_root in aoc_roots:
+                aoc_dir = aoc_root / f"aoc-{slot}"
+                if not aoc_dir.is_dir():
+                    continue
                 for fname in ("aoc-index.bin", "romfs.bin"):
                     src_f = aoc_dir / fname
-                    dst_f = stage_dir / "aoc-0" / fname
+                    dst_f = stage_dir / f"aoc-{slot}" / fname
                     if src_f.is_file() and not dst_f.exists():
                         _link_or_copy(src_f, dst_f)
-                        aoc_staged = True
+                if (stage_dir / f"aoc-{slot}" / "romfs.bin").is_file() and slot not in aoc_staged:
+                    aoc_staged.append(slot)
         if aoc_staged:
-            log("[ffpkg] Bundled optional DLC directory aoc-0/")
+            log(
+                "[ffpkg] Bundled optional DLC director"
+                + ("ies " if len(aoc_staged) > 1 else "y ")
+                + ", ".join(f"aoc-{slot}/" for slot in aoc_staged)
+            )
 
         if include_shaders:
             shader_cands: list[Path] = []

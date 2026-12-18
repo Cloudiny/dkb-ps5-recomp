@@ -257,7 +257,7 @@ def test_gen_ps5_dkb_ini_variants_are_valid_for_cfg_c(
     # Mandatory PS5 Fat/Slim RADV NAVI21 safety defaults
     assert kv["GPL"] == "0"
     assert kv["PIPE_SYNC"] == "0"
-    assert kv["FEEDBACK"] == "restart"
+    assert kv["FEEDBACK"] == "layout"
     assert kv["REPLAY_THREADS"] == "3"
     assert kv["ZSTD_NATIVE"] == "1"
     assert kv["DRAW_DISTANCE"] == "75"
@@ -366,6 +366,7 @@ def test_ps5_default_ini_is_1440p_no_splash_and_menu_has_no_pc_controls() -> Non
     assert "reset_ps5_recommended_defaults" in menu_cpp
     assert "static_assert(sizeof(roboto_ttf) > 100000" in menu_cpp
     assert '"DKB_PIPE_SYNC", "0"' in menu_cpp
+    assert '"DKB_FEEDBACK", "layout"' in menu_cpp
     assert '"DKB_SPLASH", "0"' in menu_cpp
     assert "3840x2160 (4K Experimental)" in menu_cpp
     assert "ps5_hud_pos.txt" in menu_cpp
@@ -462,3 +463,13 @@ def test_ps5_default_ini_is_1440p_no_splash_and_menu_has_no_pc_controls() -> Non
     gui_py = (PROJECT_ROOT / "builder" / "gui.py").read_text(encoding="utf-8")
     assert '"3840x2160"' in cli_py
     assert '3840x2160 (4K Experimental)' in gui_py
+
+
+def test_rumble_off_writes_zero_strength_and_triggers() -> None:
+    gen = _import_gen_ini()
+
+    on = gen.generate_dkb_ini(caps={}, xlate_id=None)
+    off = gen.generate_dkb_ini(caps={}, xlate_id=None, rumble=False)
+    assert "rumble_strength" not in on and "rumble_triggers" not in on
+    assert "rumble_strength = 0" in off and "rumble_triggers = 0" in off
+    assert off.index("[input]") < off.index("rumble_strength = 0") < off.index("[files]")

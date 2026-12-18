@@ -52,6 +52,9 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import setup_ps5_headers  # noqa: E402
 
+# Same pair as the lifted code (scripts/build_dkb_ps5.py FP_FLAGS, upstream tools/build_game.py RT_FLAGS).
+FP_FLAGS: tuple[str, ...] = ("-ffp-contract=off", "-fdenormal-fp-math=dynamic")
+
 FOREIGN_FILES = frozenset(
     {
         "dkb.rc",
@@ -513,7 +516,7 @@ def build_runtime(
     common_flags = [
         *target_flags,
         "-march=znver2",
-        "-ffp-contract=off",
+        *FP_FLAGS,
         "-O3",
         "-DNDEBUG",
         "-ffunction-sections",
@@ -705,7 +708,7 @@ const char rt_port_version[] = "0.5.3-ps5";
         str(clang),
         *target_flags,
         "-march=znver2",
-        "-ffp-contract=off",
+        *FP_FLAGS,
         "-O2",
         "-DNDEBUG",
         "-ffunction-sections",

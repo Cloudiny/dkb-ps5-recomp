@@ -16,7 +16,7 @@ extern "C" {
 /* 1-worker async graphics pipeline compilation (capped in vk_pipeline.c staging) so
  * pipeline-keys.bin + boot prebuild run without exhausting PS5's 720 MiB FMEM (Issue #20). */
 #define DKB_RADV_PIPE_SYNC 0
-#define DKB_RADV_FEEDBACK_MODE "restart"
+#define DKB_RADV_FEEDBACK_MODE "layout"
 #define DKB_RADV_REPLAY_THREADS 3
 #define DKB_RADV_ASTC_BC 1
 #define DKB_RADV_ASTC_BC1 1

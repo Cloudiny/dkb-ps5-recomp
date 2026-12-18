@@ -20,6 +20,8 @@ VALID_HZ = (30, 60, 120)
 VALID_FRAME_GEN = ("off", "fsr3")
 VALID_STORAGE_ROOTS = ("/data", "/mnt/ext1", "/mnt/ext0", "/mnt/usb0")
 VALID_PAD_LAYOUTS = ("auto", "nintendo", "xbox", "xbox_prompts")
+DEFAULT_REPLAY_THREADS = 3
+VALID_REPLAY_THREADS = range(0, 9)
 
 
 def normalize_storage_root(storage_root: str | None = "/data") -> str:
@@ -55,6 +57,8 @@ def generate_dkb_ini(
     xlate_id: str | None = None,
     storage_root: str = "/data",
     pad_layout: str = "auto",
+    replay_threads: int = DEFAULT_REPLAY_THREADS,
+    rumble: bool = True,
 ) -> str:
     """Render a PS5 Fat/Slim dkb.ini string whose keys are 100% known to cfg.c."""
     if res not in VALID_RES:
@@ -65,6 +69,8 @@ def generate_dkb_ini(
         raise ValueError(f"Unsupported --frame-gen {frame_gen!r}; expected one of {VALID_FRAME_GEN}")
     if pad_layout not in VALID_PAD_LAYOUTS:
         raise ValueError(f"Unsupported --pad-layout {pad_layout!r}; expected one of {VALID_PAD_LAYOUTS}")
+    if replay_threads not in VALID_REPLAY_THREADS:
+        raise ValueError(f"Unsupported --replay-threads {replay_threads!r}; expected 0..8")
     norm_storage = normalize_storage_root(storage_root)
     data_root = f"{norm_storage}/dkb-ps5"
 
@@ -139,9 +145,10 @@ def generate_dkb_ini(
         "highfps_fix = 1",
         "",
         "[performance]",
-        "# PS5 RADV NAVI21 defaults & 3-thread parallel Vulkan replay (2 slice workers + replay)",
+        "# PS5 RADV NAVI21 defaults & parallel Vulkan replay",
         "async_preempt = 0",
-        "replay_threads = 3",
+        "# Render replay split across worker threads (0 = single-thread fallback if a scene ever hangs).",
+        f"replay_threads = {replay_threads}",
         "# Use host native libzstd (libzstd.a) for fast .zs RomFS asset streaming.",
         "zstd_native = 1",
         "# PS5 Zen 2 + RADV APU shares one SoC power budget; keep mutex spin off (0).",
@@ -149,7 +156,9 @@ def generate_dkb_ini(
         "gpl = 0",
         "# Async graphics pipeline compilation (capped to 1 PS5 worker for FMEM safety) enables pipeline-keys.bin & boot prebuild.",
         "pipe_sync = 0",
-        "feedback = restart",
+        "# layout: self-sampling passes use the feedback-loop layout, so the main pass keeps its replay slicing",
+        "# (restart bans the pass from slicing after 8 hazards and costs ~7-10 ms of render step in heavy scenes).",
+        "feedback = layout",
         "astc_bc = 1",
         "astc_bc1 = 1",
         "vk_subgroup_pin = 1",
@@ -172,6 +181,12 @@ def generate_dkb_ini(
     ]
     if pad_layout != "auto":
         input_lines.append(f"pad_layout = {pad_layout}")
+    if not rumble:
+        input_lines += [
+            "# Vibration off (--rumble off); Options + Create -> Controls turns it back on live.",
+            "rumble_strength = 0",
+            "rumble_triggers = 0",
+        ]
     lines += input_lines + [
         "",
         "[files]",
@@ -201,8 +216,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--res",
         choices=VALID_RES,
-        default="2560x1440",
-        help="Target display & output resolution (default: 2560x1440)",
+        default="1920x1080",
+        help="Target display & output resolution; 1920x1080 is the safe shared-build default (default: 1920x1080)",
     )
     parser.add_argument(
         "--hz",
@@ -247,6 +262,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="auto",
         help="DualSense button layout (auto=PS5 Cross confirm, nintendo=East Circle confirm). Default: auto.",
     )
+    parser.add_argument(
+        "--replay-threads",
+        type=int,
+        choices=list(VALID_REPLAY_THREADS),
+        default=DEFAULT_REPLAY_THREADS,
+        help=f"Render replay worker threads (0 = single-thread). Default: {DEFAULT_REPLAY_THREADS}.",
+    )
+    parser.add_argument(
+        "--rumble",
+        choices=("on", "off"),
+        default="on",
+        help="DualSense vibration default (off writes rumble_strength = 0 and rumble_triggers = 0). Default: on.",
+    )
     return parser.parse_args(argv)
 
 
@@ -266,6 +294,8 @@ def main(argv: list[str] | None = None) -> int:
         xlate_id=args.xlate_id,
         storage_root=args.storage,
         pad_layout=args.pad_layout,
+        replay_threads=args.replay_threads,
+        rumble=args.rumble != "off",
     )
 
     args.out.parent.mkdir(parents=True, exist_ok=True)

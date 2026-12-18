@@ -512,6 +512,7 @@ def run_build_pipeline(
     obj_cache_dir: Path | None = None,
     eboot_only: bool = False,
     log_cb=None,
+    rumble: bool = True,
 ) -> Path:
     """Invoke build_dkb_ps5.py --mode vulkan, offline PS5 shader prep, gen_ps5_dkb_ini.py, artwork, and prompts.
 
@@ -624,11 +625,11 @@ def run_build_pipeline(
                 break
 
     ini_out = title_dir / "dkb.ini"
-    effective_pad_layout = "nintendo" if (not include_prompts or prompts_layout == "nintendo") else "auto"
+    effective_pad_layout = _effective_pad_layout(include_prompts, prompts_layout)
     if not include_prompts and log_cb is not None:
         log_cb(
-            "[ini] --no-include-prompts active: setting pad_layout = nintendo so Switch A/B/X/Y glyphs "
-            "match DualSense button positions (changeable live in Options + Create -> Controls)."
+            "[ini] --no-include-prompts active: setting pad_layout = xbox (Cross confirms, Circle cancels); "
+            "on-screen glyphs stay Switch letters (changeable live in Options + Create -> Controls)."
         )
     ini_cmd = [
         sys.executable,
@@ -647,6 +648,8 @@ def run_build_pipeline(
         "--out",
         str(ini_out),
     ]
+    if not rumble:
+        ini_cmd.extend(["--rumble", "off"])
     if xlate_id_hex:
         ini_cmd.extend(["--xlate-id", xlate_id_hex])
     _run_logged(ini_cmd, cwd=sub_cwd, env=env, log_cb=log_cb)
@@ -655,23 +658,14 @@ def run_build_pipeline(
     generate_ps5_home_dds(title_dir / "sce_sys", options=artwork_options)
 
     if (not eboot_only) and include_prompts:
-        prompts_cmd = [
-            sys.executable,
-            str(PROJECT_ROOT / "scripts" / "gen_ps_prompts.py"),
-            "--romfs-dir",
-            str(effective_game_dir),
-            "--out-dir",
-            str(resolved_prompts_dir),
-            "--layout",
-            prompts_layout,
-        ]
+        prompts_cmd = _prompts_cmd(effective_game_dir, packed_romfs_dir, resolved_prompts_dir, prompts_layout)
         try:
             _run_logged(prompts_cmd, cwd=sub_cwd, env=env, log_cb=log_cb)
         except subprocess.CalledProcessError as exc:
             msg = (
                 "PlayStation prompt generation failed. Note: update-only dumps (such as 3.2.0 update .nup) "
                 "may omit base Font/Font*.Nin_Ounce_NVN2.bfarc.zs archives. Re-run with --no-include-prompts "
-                "(sets pad_layout=nintendo automatically) or provide a base+update dump."
+                "(sets pad_layout=xbox automatically) or provide a base+update dump."
             )
             if log_cb is not None:
                 log_cb(f"[prompts] WARNING: {msg}")
@@ -681,6 +675,68 @@ def run_build_pipeline(
         _stage_dir_link_or_copy(resolved_prompts_dir, title_prompts_dir)
 
     return title_dir / "eboot.bin"
+
+
+def _effective_pad_layout(include_prompts: bool, prompts_layout: str) -> str:
+    """PlayStation positions (Cross confirm) unless the Nintendo-layout prompt pack was asked for."""
+    if include_prompts:
+        return "nintendo" if prompts_layout == "nintendo" else "auto"
+    return "xbox"
+
+
+def _prompts_cmd(effective_game_dir: Path, packed_romfs_dir: Path, out_dir: Path, layout: str) -> list[str]:
+    """gen_ps_prompts.py command; reads the packed RomFS when it exists (always has the merged Font archives)."""
+    packed = (packed_romfs_dir / "romfs.bin").is_file() and (packed_romfs_dir / "index.json").is_file()
+    return [
+        sys.executable,
+        str(PROJECT_ROOT / "scripts" / "gen_ps_prompts.py"),
+        "--romfs-dir",
+        str(packed_romfs_dir if packed else effective_game_dir),
+        "--out-dir",
+        str(out_dir),
+        "--layout",
+        layout,
+    ]
+
+
+ARTWORK_URL_MAX_BYTES = 32 * 1024 * 1024
+
+
+def fetch_artwork_url(url: str, kind: str, dest_dir: Path | None = None) -> Path:
+    """Download a user-chosen artwork image (cover, logo or icon) and return its local path.
+
+    Only http(s) URLs; the bytes must decode as an image. No artwork ships with this repository:
+    the user picks the URL, exactly as with the GUI's "Fetch Image" button.
+    """
+    import tempfile
+    import urllib.request
+
+    if not url.startswith(("http://", "https://")):
+        raise ValueError(f"expected an http(s) URL, got {url!r}")
+    out_dir = Path(dest_dir) if dest_dir is not None else Path(tempfile.gettempdir()) / "dkb_ps5_art_dl"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    req = urllib.request.Request(url, headers={"User-Agent": "PS5DkbBuilder"})
+    with urllib.request.urlopen(req, timeout=20) as resp:  # noqa: S310
+        data = resp.read(ARTWORK_URL_MAX_BYTES + 1)
+    if len(data) > ARTWORK_URL_MAX_BYTES:
+        raise ValueError(f"image is larger than {ARTWORK_URL_MAX_BYTES // (1024 * 1024)} MiB")
+    import io
+
+    from PIL import Image
+
+    try:
+        with Image.open(io.BytesIO(data)) as im:
+            fmt = (im.format or "").lower()
+            im.verify()
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"not a readable image: {exc}") from exc
+    ext = {"jpeg": ".jpg", "png": ".png", "webp": ".webp"}.get(fmt)
+    if ext is None:
+        raise ValueError(f"unsupported image format {fmt or 'unknown'!r}; expected PNG, JPG or WEBP")
+    dst = out_dir / f"{kind}{ext}"
+    dst.write_bytes(data)
+    print(f"[art] downloaded {kind} image -> {dst}")
+    return dst
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -773,6 +829,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--res", choices=("1920x1080", "2560x1440", "3840x2160"), default="2560x1440")
     parser.add_argument("--hz", type=int, choices=(30, 60, 120), default=60)
+    parser.add_argument(
+        "--rumble",
+        choices=("on", "off"),
+        default="on",
+        help="DualSense vibration default written to dkb.ini (off = rumble_strength 0, rumble_triggers 0).",
+    )
     parser.add_argument("--frame-gen", choices=("off", "fsr3"), default="off")
     parser.add_argument(
         "--storage",
@@ -803,6 +865,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--cover-image", type=Path, default=None, help="Optional user-supplied cover image (PNG/JPG/WEBP).")
     parser.add_argument("--logo-image", type=Path, default=None, help="Optional user-supplied transparent logo image (PNG/WEBP).")
+    parser.add_argument("--icon-image", type=Path, default=None, help="Optional finished square Home Screen icon (PNG/JPG/WEBP); used as icon0.png as-is, without the logo overlay.")
+    parser.add_argument("--cover-url", default=None, help="Download the cover image from this http(s) URL (same as the GUI's Fetch Image).")
+    parser.add_argument("--logo-url", default=None, help="Download the transparent logo image from this http(s) URL.")
+    parser.add_argument("--icon-url", default=None, help="Download the finished square icon from this http(s) URL.")
     parser.add_argument(
         "--overlay-logo-on-icon",
         "--logo-on-icon",
@@ -851,11 +917,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     shaders_dir = args.shaders_dir if args.shaders_dir is not None else default_shaders_dir()
 
+    for kind in ("cover", "logo", "icon"):
+        url = getattr(args, f"{kind}_url")
+        if url and getattr(args, f"{kind}_image") is None:
+            try:
+                setattr(args, f"{kind}_image", fetch_artwork_url(url, kind))
+            except (OSError, ValueError) as exc:
+                print(f"[err] --{kind}-url: {exc}", file=sys.stderr)
+                return 2
+
     artwork_opts: ArtworkOptions | None = None
-    if args.cover_image is not None or args.logo_image is not None:
+    if args.cover_image is not None or args.logo_image is not None or args.icon_image is not None:
         artwork_opts = ArtworkOptions(
             cover_image=args.cover_image,
             logo_image=args.logo_image,
+            icon_image=args.icon_image,
             overlay_logo_on_icon=args.overlay_logo_on_icon,
             overlay_logo_on_pic0=args.overlay_logo_on_pic0,
             fit_mode=args.artwork_fit,
@@ -934,6 +1010,7 @@ def main(argv: list[str] | None = None) -> int:
             obj_cache_dir=args.obj_cache_dir,
             eboot_only=args.eboot_only,
             log_cb=print,
+            rumble=args.rumble != "off",
         )
         print(f"{t['build_done']} {eboot}")
 

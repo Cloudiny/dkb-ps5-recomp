@@ -17,6 +17,7 @@ class ArtworkOptions:
 
     cover_image: Path | None = None
     logo_image: Path | None = None
+    icon_image: Path | None = None   # optional finished square icon: used as icon0.png as-is (no logo overlay)
     overlay_logo_on_icon: bool = False  # Opt-in only: prevents logo clashing over cover art
     overlay_logo_on_pic0: bool = False  # Opt-in only: PS5 Home draws its own title above Play
     fit_mode: str = "cover"          # "cover" (fill/crop) or "contain" (blurred backdrop + fit)
@@ -363,11 +364,26 @@ def compose_custom_artwork(out_dir: Path, options: ArtworkOptions) -> dict[str, 
         if options.logo_image is not None and Path(options.logo_image).is_file()
         else None
     )
-    if cover_im is None and logo_im is None:
+    icon_im = (
+        Image.open(options.icon_image).convert("RGBA")
+        if options.icon_image is not None and Path(options.icon_image).is_file()
+        else None
+    )
+    if cover_im is None and logo_im is None and icon_im is None:
         return generate_dkb_artwork(out_path)
 
     written: dict[str, Path] = {}
     for filename, (width, height) in ARTWORK_SPECS.items():
+        if filename == "icon0.png" and icon_im is not None:
+            # A finished icon already carries its own title art: fill the square, no zoom, no logo.
+            # Save as 24-bit RGB PNG so PS5 SceShellUI Control Center displays it properly.
+            canvas = _fit_cover_image(icon_im, width, height, fit_mode="cover")
+            buf = io.BytesIO()
+            canvas.convert("RGB").save(buf, format="PNG", optimize=True)
+            target = out_path / filename
+            target.write_bytes(buf.getvalue())
+            written[filename] = target
+            continue
         if cover_im is not None:
             # On square icon0.png, frame slightly tighter around center focal subject.
             eff_zoom = options.cover_zoom * (1.06 if filename == "icon0.png" else 1.0)
@@ -425,7 +441,9 @@ def generate_dkb_artwork(
     options: ArtworkOptions | None = None,
 ) -> dict[str, Path]:
     """Generate ``icon0.png`` (512x512), ``pic0.png`` (1920x1080), and ``pic1.png`` (1920x1080)."""
-    if options is not None and (options.cover_image is not None or options.logo_image is not None):
+    if options is not None and (
+        options.cover_image is not None or options.logo_image is not None or options.icon_image is not None
+    ):
         return compose_custom_artwork(out_dir, options)
 
     out_path = Path(out_dir)
