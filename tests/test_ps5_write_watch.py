@@ -205,6 +205,28 @@ def test_mem_ps5_write_watch_wiring() -> None:
     fg_c = (PS5_DIR / "dkb_fg_bridge.c").read_text(encoding="utf-8")
     assert "dkb_ps5_ww_fault_count" in fg_c
 
+    plat_h = (PS5_DIR / "dkb_plat_ps5.h").read_text(encoding="utf-8")
+    assert "int dkb_ps5_write_watch_enabled(void);" in plat_h
+    assert "int dkb_ps5_write_watch_enabled(void)" in mem_c
+
+    # Reset fault repeat tracking after write-watch disarm and freeze thaw hook
+    ww_branch = fault_fn[fault_fn.index("if (ww_disarmed)"):]
+    assert "tl_last_addr = 0;" in ww_branch[:220]
+    assert "tl_last_rip = 0;" in ww_branch[:220]
+    fhook_branch = fault_fn[fault_fn.index("if (fhook"):]
+    assert "tl_last_addr = 0;" in fhook_branch[:220]
+    assert "tl_last_rip = 0;" in fhook_branch[:220]
+    assert "tl_repeat_count < 2u" in fault_fn
+
+    repo_root = PS5_DIR.parent
+    vk_mem_c = (repo_root / "third_party" / "dkb-pc-recomp" / "runtime" / "vk_memory.c").read_text(encoding="utf-8")
+    assert "#elif defined(DKB_PS5)" in vk_mem_c
+    assert "dkb_ps5_write_watch_enabled" in vk_mem_c
+
+    vk_rec_c = (repo_root / "third_party" / "dkb-pc-recomp" / "runtime" / "vk_rec.c").read_text(encoding="utf-8")
+    assert "#ifdef DKB_PS5" in vk_rec_c
+    assert "const int spin_iters = 128;" in vk_rec_c
+
 
 def test_write_watch_bitmap_and_truncation_c(tmp_path: Path) -> None:
     cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")

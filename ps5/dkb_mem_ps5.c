@@ -222,6 +222,10 @@ static inline int ww_is_enabled(void) {
     return v > 0;
 }
 
+int dkb_ps5_write_watch_enabled(void) {
+    return ww_is_enabled();
+}
+
 uint64_t dkb_ps5_ww_fault_count(void) {
     return __atomic_load_n(&g_ww_faults, __ATOMIC_RELAXED);
 }
@@ -804,10 +808,11 @@ static void ps5_fault_signal_handler(int sig, siginfo_t *si, void *uctx) {
                         __atomic_fetch_add(&g_ww_faults, 1ULL, __ATOMIC_RELAXED);
                         handled = 1;
                         ww_disarmed = 1;
-                    } else if (__atomic_load_n(&g_demand_commit, __ATOMIC_ACQUIRE)) {
+                    } else {
                         int permitted = (st == DKB_ST_RW) || (!is_write && st == DKB_ST_READ);
                         if (blk && permitted) {
-                            if (blk->dmem_off[unit_idx] < 0) {
+                            if (blk->dmem_off[unit_idx] < 0 &&
+                                __atomic_load_n(&g_demand_commit, __ATOMIC_ACQUIRE)) {
                                 /* Back the enclosing batch in one kernel round trip when the
                                  * DKB_PS5_COMMIT_BATCH_KIB conditions hold (falls back to the
                                  * single 64 KiB unit), and account the cost for the watchdog's
@@ -819,9 +824,9 @@ static void ps5_fault_signal_handler(int sig, siginfo_t *si, void *uctx) {
                                     __atomic_fetch_add(&g_dc_fault_ns, dt, __ATOMIC_RELAXED);
                                     handled = 1;
                                 }
-                            } else if (tl_repeat_count == 0u) {
-                                /* Another thread may have just backed or disarmed it while we
-                                 * waited; the backing paths themselves need no re-sync. */
+                            } else if (blk->dmem_off[unit_idx] >= 0 && tl_repeat_count < 2u) {
+                                /* Another thread may have just backed, disarmed, or thawed it
+                                 * while we waited on vm_lock; re-sync the unit's hardware prot. */
                                 sync_hw_prot_locked(u_addr, u_addr + DKB_UNIT_64K);
                                 handled = 1;
                             }
@@ -831,6 +836,8 @@ static void ps5_fault_signal_handler(int sig, siginfo_t *si, void *uctx) {
                 vm_unlock();
             }
             if (ww_disarmed) {
+                tl_last_addr = 0;
+                tl_last_rip = 0;
                 tl_repeat_count = 0u;
             }
             if (handled) {
@@ -840,6 +847,9 @@ static void ps5_fault_signal_handler(int sig, siginfo_t *si, void *uctx) {
             /* 2) Write-watch / freeze thaw hook on already-backed pages. */
             int (*fhook)(uint64_t) = __atomic_load_n(&g_fault_hook, __ATOMIC_ACQUIRE);
             if (fhook && (mc_err & 2ULL) != 0ULL && fhook(fault_addr)) {
+                tl_last_addr = 0;
+                tl_last_rip = 0;
+                tl_repeat_count = 0u;
                 return;
             }
         }

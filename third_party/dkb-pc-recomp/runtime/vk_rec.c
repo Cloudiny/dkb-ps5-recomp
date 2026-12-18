@@ -74,12 +74,18 @@ static void rec_main(void *arg) {
     // normal-priority threads: on 6 logical processors the recorder, at the submitter's normal priority, woke 5 to 30
     // ms after its event was set (a quantum behind them), and the transition's replays took 14 ms a frame for 0.1 ms of
     // recording. Its work is short bursts, so the higher priority costs the game's threads little.
+#ifdef DKB_PS5
+    plat_thread_priority(PLAT_PRIO_ABOVE_NORMAL);
+    const int spin_iters = 128;
+#else
     plat_thread_priority(PLAT_PRIO_HIGHEST);
+    const int spin_iters = 4096;
+#endif
     uint64_t t = 0;
     for (;;) {
         uint64_t h = __atomic_load_n(&head, __ATOMIC_ACQUIRE);
         if (t == h) {
-            for (int i = 0; i < 4096 && t == h; i++) plat_pause(), h = __atomic_load_n(&head, __ATOMIC_ACQUIRE);
+            for (int i = 0; i < spin_iters && t == h; i++) plat_pause(), h = __atomic_load_n(&head, __ATOMIC_ACQUIRE);
             if (t == h) {
                 __atomic_add_fetch(&rec_sleeps, 1, __ATOMIC_RELAXED);
                 __atomic_store_n(&sleeping, 1, __ATOMIC_SEQ_CST);
