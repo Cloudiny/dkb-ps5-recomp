@@ -227,6 +227,20 @@ def test_mem_ps5_write_watch_wiring() -> None:
     assert "#ifdef DKB_PS5" in vk_rec_c
     assert "const int spin_iters = 128;" in vk_rec_c
 
+    vk_tex_c = (repo_root / "third_party" / "dkb-pc-recomp" / "runtime" / "vk_texture.c").read_text(encoding="utf-8")
+    assert "#ifdef __AVX2__" in vk_tex_c
+    wb_copies_body = vk_tex_c[vk_tex_c.index("static uint64_t wb_copies("):vk_tex_c.index("static void wb_land(")]
+    assert "vk_upload_flush" not in wb_copies_body
+    wb_poll_body = vk_tex_c[vk_tex_c.index("void vk_texture_wb_poll("):vk_tex_c.index("static int wb_unlocked")]
+    assert wb_poll_body.index("unlock();") < wb_poll_body.index("vmaDestroyBuffer")
+
+    mem_rt_c = (repo_root / "third_party" / "dkb-pc-recomp" / "runtime" / "memory.c").read_text(encoding="utf-8")
+    assert "if (!frz_lazy || (held && !prb_all_own(x, y)))" in mem_rt_c
+
+    cfg_c = (repo_root / "third_party" / "dkb-pc-recomp" / "runtime" / "cfg.c").read_text(encoding="utf-8")
+    for ps5_key in ("PS5_WRITE_WATCH", "PS5_LOCK_WAKE_ONE", "PS5_COMMIT_BATCH_KIB"):
+        assert f'"{ps5_key}"' in cfg_c
+
 
 def test_write_watch_bitmap_and_truncation_c(tmp_path: Path) -> None:
     cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")

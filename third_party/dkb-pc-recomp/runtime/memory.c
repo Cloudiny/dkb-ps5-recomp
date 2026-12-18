@@ -274,7 +274,7 @@ static int freeze_locked(uint64_t r, int *why) {
             if (n == 256 || (held && n == 32)) return *why = FRZ_NO_STATE, 0;
             run[n][0] = x, run[n][1] = y, n++;
         } else if (st == PLAT_PROT_NONE) {
-            if (!frz_lazy || !held || !prb_all_own(x, y)) return *why = FRZ_NO_STATE, 0;
+            if (!frz_lazy || (held && !prb_all_own(x, y))) return *why = FRZ_NO_STATE, 0;
         } else if (st >= PLAT_PROT_NONE) {
             return *why = FRZ_NO_STATE, 0;
         } else if (st != PLAT_MEM_RESERVED || (!frz_lazy && heap_lazy() && x >= L.heap.base && x < L.heap.base + heap_size))
