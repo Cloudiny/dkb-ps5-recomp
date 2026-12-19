@@ -108,6 +108,50 @@ def test_build_ninja_for_chunks_emits_ps5_znver2_rules(tmp_path: Path) -> None:
     assert len(obj_paths) == 5  # 4 chunk/table files + modules.o
 
 
+def test_build_ninja_schedules_largest_chunks_first(tmp_path: Path) -> None:
+    """Rule 12c: largest C chunks must be emitted first in build.ninja to avoid a single-core long tail."""
+    gen_dir = tmp_path / "gen"
+    out_dir = tmp_path / "build"
+    (gen_dir / "main").mkdir(parents=True)
+    small = gen_dir / "main" / "c_small.c"
+    medium = gen_dir / "main" / "c_medium.c"
+    large = gen_dir / "main" / "c_large.c"
+    modules_c = out_dir / "modules.c"
+    modules_c.parent.mkdir(parents=True, exist_ok=True)
+    small.write_text("x" * 100, encoding="utf-8")
+    medium.write_text("x" * 5000, encoding="utf-8")
+    large.write_text("x" * 50000, encoding="utf-8")
+    modules_c.write_text("// modules\n", encoding="utf-8")
+
+    ninja_text, obj_paths = build_dkb_ps5.build_ninja_for_chunks(
+        gen_dir=gen_dir,
+        out_dir=out_dir,
+        mods={"main": [small, medium, large]},
+        modules_c=modules_c,
+        pool_depth=4,
+        target_flags=["-target", "x86_64-sie-ps5"],
+    )
+
+    stems = [p.stem for p in obj_paths[:3]]
+    assert stems == ["c_large", "c_medium", "c_small"]
+    assert ninja_text.index("c_large.o") < ninja_text.index("c_medium.o") < ninja_text.index("c_small.o")
+
+
+def test_default_jobs_scales_with_mem_available(monkeypatch) -> None:
+    """Rule 12c: default_jobs uses live MemAvailable so 16GB/9.7GiB WSL2 uses all 6 vCPUs without OOM on low RAM."""
+    monkeypatch.setattr(build_dkb_ps5.os, "cpu_count", lambda: 6)
+    monkeypatch.setattr(build_dkb_ps5, "available_ram_bytes", lambda: 9500 * 1024 * 1024)
+    assert build_dkb_ps5.default_jobs() == 6
+
+    monkeypatch.setattr(build_dkb_ps5.os, "cpu_count", lambda: 8)
+    monkeypatch.setattr(build_dkb_ps5, "available_ram_bytes", lambda: 3500 * 1024 * 1024)
+    assert build_dkb_ps5.default_jobs() == 3
+
+    monkeypatch.setattr(build_dkb_ps5.os, "cpu_count", lambda: 4)
+    monkeypatch.setattr(build_dkb_ps5, "available_ram_bytes", lambda: 1500 * 1024 * 1024)
+    assert build_dkb_ps5.default_jobs() == 1
+
+
 def test_build_merged_romfs_index_and_dlc_presence(tmp_path: Path) -> None:
     game_dir = tmp_path / "game"
     base_romfs = game_dir / "base" / "romfs"

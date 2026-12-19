@@ -126,10 +126,12 @@ def available_ram_bytes() -> int:
         return 8 * (1024**3)
 
 
-def default_jobs() -> int:
+def default_jobs(budget_mib: int = 768, reserve_mib: int = 1024) -> int:
+    """Compute RAM-safe parallel worker count from live MemAvailable (Rule 12c)."""
     nproc = os.cpu_count() or 4
-    free_gb = available_ram_bytes() // (1024**3)
-    return min(nproc, max(2, free_gb // 3))
+    avail_mib = available_ram_bytes() // (1024 * 1024)
+    usable_mib = max(budget_mib, avail_mib - reserve_mib)
+    return min(nproc, max(1, usable_mib // max(1, budget_mib)))
 
 
 def write_if_changed(path: Path, text: str) -> bool:
@@ -1160,13 +1162,24 @@ def build_ninja_for_chunks(
         "",
     ]
 
+    def _safe_size(p: Path) -> int:
+        try:
+            return p.stat().st_size
+        except OSError:
+            return 0
+
+    # Rule 12c: schedule largest C chunks first to avoid a single-core long tail at the end of compilation.
+    ordered_chunks = sorted(
+        ((mod, src) for mod, files in mods.items() for src in files),
+        key=lambda item: (-_safe_size(item[1]), item[0], item[1].name),
+    )
+
     objs: list[Path] = []
-    for mod, files in mods.items():
-        for src in files:
-            obj = out_dir / "obj" / mod / f"{src.stem}.o"
-            lines.append(f"build {ninja_path(obj)}: cc_gen {ninja_path(src)}")
-            lines.append("  pool = gen")
-            objs.append(obj)
+    for mod, src in ordered_chunks:
+        obj = out_dir / "obj" / mod / f"{src.stem}.o"
+        lines.append(f"build {ninja_path(obj)}: cc_gen {ninja_path(src)}")
+        lines.append("  pool = gen")
+        objs.append(obj)
 
     mod_obj = out_dir / "obj" / f"{modules_c.stem}.o"
     lines.append(f"build {ninja_path(mod_obj)}: cc_gen {ninja_path(modules_c)}")
@@ -1483,7 +1496,7 @@ def build_dkb(
     if not ninja_bin:
         raise FileNotFoundError("ninja not found on PATH")
 
-    job_count = jobs if jobs and jobs > 0 else default_jobs()
+    lift_jobs = jobs if jobs and jobs > 0 else default_jobs()
     work_root = _writable_work_root()
     build_dir = work_root / "build" / TARGET_NAME
     gen_dir = build_dir / "gen"
@@ -1533,8 +1546,8 @@ def build_dkb(
     lift_exefs_dir = patched_exefs_dir if mod_patches else exefs_dir
     need_relift = force_lift or (patch_key != prev_patch_key)
 
-    # 2. Lift ExeFS into build/dkb458752/gen/
-    run_lift(lift_exefs_dir, gen_dir, DEFAULT_MODULES, jobs=job_count, force=need_relift)
+    # 2. Lift ExeFS into build/dkb458752/gen/ (separate subprocess so OS reclaims 100% of generator RAM)
+    run_lift(lift_exefs_dir, gen_dir, DEFAULT_MODULES, jobs=lift_jobs, force=need_relift)
     write_if_changed(patch_key_file, patch_key + "\n")
     patches_json = gen_dir / "exefs_patches.json"
     if mod_patches:
@@ -1606,10 +1619,13 @@ def build_dkb(
         ),
     )
 
+    # Rule 12c: size parallel clang jobs from live MemAvailable *after* Python codegen has exited.
+    compile_jobs = jobs if jobs and jobs > 0 else default_jobs()
+
     # 5. Build runtime static library against real layout.h + romfs_config.h
     runtime_lib = build_runtime_ps5.build_runtime(
         mode=mode,
-        jobs=job_count,
+        jobs=compile_jobs,
         force=False,
         gen_dir=gen_dir,
         romfs_config=cfg_h,
@@ -1617,13 +1633,13 @@ def build_dkb(
         content_sig=obj_cache_dir is not None,
     )
 
-    # 6. Cross-compile all lifted chunks + modules.c with ninja
+    # 6. Cross-compile all lifted chunks + modules.c with ninja (largest chunks scheduled first)
     ninja_text, obj_paths = build_ninja_for_chunks(
         gen_dir=gen_dir,
         out_dir=build_dir,
         mods=mods,
         modules_c=modules_c,
-        pool_depth=job_count,
+        pool_depth=compile_jobs,
         target_flags=target_flags,
         object_cache=obj_cache_dir is not None,
         work_root=work_root,
@@ -1632,9 +1648,13 @@ def build_dkb(
     write_if_changed(ninja_file, ninja_text)
 
     total_chunks = sum(len(v) for v in mods.values())
-    print(f"[compile] Building {total_chunks} lifted C units + modules.c with ninja -j {job_count}...")
+    avail_mib = available_ram_bytes() // (1024 * 1024)
+    print(
+        f"[compile] Building {total_chunks} lifted C units + modules.c "
+        f"with ninja -j {compile_jobs} (MemAvailable={avail_mib} MiB)..."
+    )
     t_cc = time.monotonic()
-    res = subprocess.run([ninja_bin, "-f", str(ninja_file), "-j", str(job_count)], cwd=work_root, check=False)
+    res = subprocess.run([ninja_bin, "-f", str(ninja_file), "-j", str(compile_jobs)], cwd=work_root, check=False)
     if res.returncode != 0:
         raise SystemExit(f"ninja compile failed (rc={res.returncode})")
     print(f"[compile] Finished {len(obj_paths)} objects in {time.monotonic() - t_cc:.1f}s")
