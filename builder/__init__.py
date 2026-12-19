@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-__version__ = "0.5.1"
+__version__ = "0.5.2"
 APP_NAME = "PS5DkbBuilder"
 APP_TITLE = "Donkey Kong Bananza PS5"
 DISPLAY_TITLE = APP_TITLE
