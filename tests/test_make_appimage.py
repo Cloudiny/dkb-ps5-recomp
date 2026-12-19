@@ -100,6 +100,11 @@ def test_stage_appdir_hygiene_and_desktop(tmp_path: Path) -> None:
     assert cfg["has_gui"] is False
     assert cfg["headless"] is True
     assert cfg["supports_framegen"] is True
+    assert cfg["default_res"] == "2560x1440"
+    assert cfg["default_fps_cap"] == 60
+    assert cfg["default_framegen"] == "fsr3"
+    assert cfg["default_fps_hud"] is True
+    assert cfg["default_hud_pos"] == "top_center"
     assert cfg["title_id"] == "PPSA99200"
 
     assert not (share_root / "third_party" / "ps5-sdk").exists()
