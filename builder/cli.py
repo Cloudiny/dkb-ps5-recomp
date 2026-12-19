@@ -461,6 +461,37 @@ def _run_logged(
         raise RuntimeError(f"{Path(cmd[1]).name if len(cmd) > 1 else cmd[0]} failed (rc={rc}):\n{detail}")
 
 
+def _stage_file_link_or_copy(src: Path, dst: Path) -> None:
+    """Stage *src* at *dst* using a hardlink when possible, falling back to copyfile (DrvFS-safe)."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists() or dst.is_symlink():
+        try:
+            if dst.resolve() == src.resolve():
+                return
+        except OSError:
+            pass
+        dst.unlink(missing_ok=True)
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copyfile(src, dst)
+
+
+def _stage_dir_link_or_copy(src_dir: Path, dst_dir: Path) -> None:
+    """Mirror all files under *src_dir* into *dst_dir* via hardlink-or-copyfile."""
+    if not src_dir.is_dir():
+        return
+    try:
+        if src_dir.resolve() == dst_dir.resolve():
+            return
+    except OSError:
+        pass
+    for item in sorted(src_dir.rglob("*")):
+        if item.is_file():
+            rel = item.relative_to(src_dir)
+            _stage_file_link_or_copy(item, dst_dir / rel)
+
+
 def run_build_pipeline(
     *,
     game_dir: Path,
@@ -523,7 +554,7 @@ def run_build_pipeline(
     if game_dir.is_file() or (
         not (game_dir / "exefs").is_dir() and not (game_dir / "updates" / "458752" / "exefs").is_dir()
     ):
-        extract_work = title_dir.parent / "extracted-dumps"
+        extract_work = sub_cwd / "extracted-dumps"
         effective_game_dir = resolve_game_source(
             game_dir,
             work_dir=extract_work,
@@ -573,6 +604,13 @@ def run_build_pipeline(
         if staged_exefs_dir.is_dir():
             shader_cmd.extend(["--exefs", str(staged_exefs_dir)])
         _run_logged(shader_cmd, cwd=sub_cwd, env=env, log_cb=log_cb)
+        # Rule 12b: ensure title_dir/shader-cache/ is self-contained (hyphenated name matches
+        # dkb_platform_ps5.c and PS5RecompHub FTP deploy) even when shaders_dir is a sibling folder.
+        title_shaders_dir = title_dir / "shader-cache"
+        for fname in ("shader-cache.pack", "dkb_xlate.id", "nvn2-origins.bin"):
+            src_f = resolved_shaders_dir / fname
+            if src_f.is_file():
+                _stage_file_link_or_copy(src_f, title_shaders_dir / fname)
 
     for id_cand in (
         resolved_shaders_dir / "dkb_xlate.id",
@@ -638,6 +676,9 @@ def run_build_pipeline(
             if log_cb is not None:
                 log_cb(f"[prompts] WARNING: {msg}")
             raise RuntimeError(f"{msg} (rc={exc.returncode})") from exc
+        # Rule 12b: keep prompt overlay staged inside title_dir/ for self-contained loose builds.
+        title_prompts_dir = title_dir / prompts_dir_name_for_layout(prompts_layout)
+        _stage_dir_link_or_copy(resolved_prompts_dir, title_prompts_dir)
 
     return title_dir / "eboot.bin"
 

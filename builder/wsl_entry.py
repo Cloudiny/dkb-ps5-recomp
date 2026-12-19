@@ -195,9 +195,11 @@ def dispatch(action: str, options: dict[str, Any]) -> Any:
     resolved_game: Path
     if raw_game is not None:
         _emit_progress(5, "[1/7] Resolving game dump...")
+        env_work = os.environ.get("DKB_WORK_ROOT", "").strip() or os.environ.get("PORT_WORK_ROOT", "").strip()
+        extract_base = Path(env_work).expanduser() if env_work else (title_dir / ".work")
         resolved_game = game_source.resolve_game_source(
             raw_game,
-            work_dir=title_dir.parent / "extracted-dumps",
+            work_dir=extract_base / "extracted-dumps",
             upstream_root=cli.resolve_upstream_root(),
             keys_path=options.get("keys_path"),
             log_cb=_log_build,
