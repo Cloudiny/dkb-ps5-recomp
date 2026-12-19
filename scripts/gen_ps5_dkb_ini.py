@@ -16,7 +16,7 @@ DEFAULT_CAPS_PATH = PROJECT_ROOT / "docs" / "ps5_vk_caps.json"
 DEFAULT_OUT_PATH = Path("/data/dkb-ps5/dkb.ini")
 
 VALID_RES = ("1920x1080", "2560x1440", "3840x2160")
-VALID_HZ = (60, 120)
+VALID_HZ = (30, 60, 120)
 VALID_FRAME_GEN = ("off", "fsr3")
 VALID_STORAGE_ROOTS = ("/data", "/mnt/ext1", "/mnt/ext0", "/mnt/usb0")
 VALID_PAD_LAYOUTS = ("auto", "nintendo", "xbox", "xbox_prompts")
