@@ -258,7 +258,11 @@ def test_gen_ps5_dkb_ini_variants_are_valid_for_cfg_c(
     assert kv["GPL"] == "0"
     assert kv["PIPE_SYNC"] == "0"
     assert kv["FEEDBACK"] == "layout"
-    assert kv["REPLAY_THREADS"] == "3"
+    assert kv["REPLAY_THREADS"] == "4"
+    assert kv["PS5_WRITE_WATCH"] == "0"
+    assert kv["PS5_LOCK_WAKE_ONE"] == "1"
+    assert kv["PS5_COMMIT_BATCH_KIB"] == "1024"
+    assert kv["WB_AHEAD"] == "1"
     assert kv["ZSTD_NATIVE"] == "1"
     assert kv["DRAW_DISTANCE"] == "75"
     assert kv["SMAA"] == "fxaa"
@@ -452,7 +456,7 @@ def test_ps5_default_ini_is_1440p_no_splash_and_menu_has_no_pc_controls() -> Non
         'cfg_set("DKB_FSR3_SHADING_CHANGE", "100")',
         'cfg_set("DKB_LOD_BIAS", "amd")',
         'cfg_set("DKB_MUTEX_SPIN", "0")',
-        'cfg_set("DKB_REPLAY_THREADS", "3")',
+        'cfg_set("DKB_REPLAY_THREADS", "4")',
         'cfg_set("DKB_DRAW_DISTANCE", "75")',
         'cfg_set("DKB_SMAA", "fxaa")',
         'cfg_set("DKB_ZSTD_NATIVE", "1")',

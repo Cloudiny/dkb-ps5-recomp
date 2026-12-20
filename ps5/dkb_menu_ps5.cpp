@@ -826,7 +826,7 @@ static void reset_ps5_recommended_defaults(void) {
     /* PS5 stability invariants */
     cfg_set("DKB_SPLASH", "0");
     cfg_set("DKB_ASYNC_PREEMPT", "0");
-    cfg_set("DKB_REPLAY_THREADS", "3");
+    cfg_set("DKB_REPLAY_THREADS", "4");
     cfg_set("DKB_MUTEX_SPIN", "0");
     cfg_set("DKB_GPL", "0");
     cfg_set("DKB_PIPE_SYNC", "0");

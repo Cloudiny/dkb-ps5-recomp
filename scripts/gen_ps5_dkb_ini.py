@@ -20,7 +20,7 @@ VALID_HZ = (30, 60, 120)
 VALID_FRAME_GEN = ("off", "fsr3")
 VALID_STORAGE_ROOTS = ("/data", "/mnt/ext1", "/mnt/ext0", "/mnt/usb0")
 VALID_PAD_LAYOUTS = ("auto", "nintendo", "xbox", "xbox_prompts")
-DEFAULT_REPLAY_THREADS = 3
+DEFAULT_REPLAY_THREADS = 4
 VALID_REPLAY_THREADS = range(0, 9)
 
 
@@ -149,6 +149,10 @@ def generate_dkb_ini(
         "async_preempt = 0",
         "# Render replay split across worker threads (0 = single-thread fallback if a scene ever hangs).",
         f"replay_threads = {replay_threads}",
+        "# PS5 memory/lock tuning: idle 2 MiB region freeze (ps5_write_watch=0), wake-one RW lock, 1 MiB demand-commit batch.",
+        "ps5_write_watch = 0",
+        "ps5_lock_wake_one = 1",
+        "ps5_commit_batch_kib = 1024",
         "# Use host native libzstd (libzstd.a) for fast .zs RomFS asset streaming.",
         "zstd_native = 1",
         "# PS5 Zen 2 + RADV APU shares one SoC power budget; keep mutex spin off (0).",
@@ -198,6 +202,10 @@ def generate_dkb_ini(
         else f"romfs_dir = {data_root}/game/romfs",
         f"romfs_mods = {data_root}/mods",
         f"amiibo_dir = {data_root}/amiibo",
+        "",
+        "[diagnostics]",
+        "# Pre-stage GPU->CPU write-back copies ahead of guest reads while preserving exact sync (nx2_read_nowait=0).",
+        "wb_ahead = 1",
         "",
     ]
     return "\n".join(lines)
