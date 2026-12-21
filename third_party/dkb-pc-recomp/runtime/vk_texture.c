@@ -17,6 +17,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
 
 #include "cfg.h"
 #include "gfx.h"
@@ -1044,6 +1047,45 @@ static uint64_t storage_hash(const Tex *e) {
     uint64_t n = e->t.L.size, i = 0;
     const uint64_t P1 = 0x9e3779b185ebca87ull, P2 = 0xc2b2ae3d27d4eb4full;
     uint64_t a = P1 + P2, b = P2, c = 0, d = 0 - P1;
+#ifdef __AVX2__
+    if (n >= 128) {
+        const __m256i vp1 = _mm256_set1_epi64x((long long)P1);
+        const __m256i vp2 = _mm256_set1_epi64x((long long)P2);
+        __m256i v0 = _mm256_set_epi64x((long long)(P1 ^ 1), (long long)(P1 ^ 2), (long long)(P1 ^ 3), (long long)a);
+        __m256i v1 = _mm256_set_epi64x((long long)(P2 ^ 1), (long long)(P2 ^ 2), (long long)(P2 ^ 3), (long long)b);
+        __m256i v2 = _mm256_set_epi64x(1, 2, 3, (long long)c);
+        __m256i v3 = _mm256_set_epi64x((long long)(d ^ 1), (long long)(d ^ 2), (long long)(d ^ 3), (long long)d);
+        for (; i + 128 <= n; i += 128) {
+            __m256i x0 = _mm256_loadu_si256((const __m256i *)(p + i));
+            __m256i x1 = _mm256_loadu_si256((const __m256i *)(p + i + 32));
+            __m256i x2 = _mm256_loadu_si256((const __m256i *)(p + i + 64));
+            __m256i x3 = _mm256_loadu_si256((const __m256i *)(p + i + 96));
+            v0 = _mm256_add_epi64(v0, _mm256_mul_epu32(x0, vp2));
+            v1 = _mm256_add_epi64(v1, _mm256_mul_epu32(x1, vp2));
+            v2 = _mm256_add_epi64(v2, _mm256_mul_epu32(x2, vp2));
+            v3 = _mm256_add_epi64(v3, _mm256_mul_epu32(x3, vp2));
+            v0 = _mm256_xor_si256(v0, _mm256_srli_epi64(x0, 29));
+            v1 = _mm256_xor_si256(v1, _mm256_srli_epi64(x1, 29));
+            v2 = _mm256_xor_si256(v2, _mm256_srli_epi64(x2, 29));
+            v3 = _mm256_xor_si256(v3, _mm256_srli_epi64(x3, 29));
+            v0 = _mm256_add_epi64(_mm256_or_si256(_mm256_slli_epi64(v0, 13), _mm256_srli_epi64(v0, 51)), vp1);
+            v1 = _mm256_add_epi64(_mm256_or_si256(_mm256_slli_epi64(v1, 13), _mm256_srli_epi64(v1, 51)), vp1);
+            v2 = _mm256_add_epi64(_mm256_or_si256(_mm256_slli_epi64(v2, 13), _mm256_srli_epi64(v2, 51)), vp1);
+            v3 = _mm256_add_epi64(_mm256_or_si256(_mm256_slli_epi64(v3, 13), _mm256_srli_epi64(v3, 51)), vp1);
+        }
+        uint64_t l0[4], l1[4], l2[4], l3[4];
+        _mm256_storeu_si256((__m256i *)l0, v0);
+        _mm256_storeu_si256((__m256i *)l1, v1);
+        _mm256_storeu_si256((__m256i *)l2, v2);
+        _mm256_storeu_si256((__m256i *)l3, v3);
+        for (int k = 0; k < 4; k++) {
+            a = rotl64(a ^ (l0[k] * P1), 31) * P2;
+            b = rotl64(b ^ (l1[k] * P1), 31) * P2;
+            c = rotl64(c ^ (l2[k] * P1), 31) * P2;
+            d = rotl64(d ^ (l3[k] * P1), 31) * P2;
+        }
+    }
+#endif
     for (; i + 32 <= n; i += 32) {
         uint64_t w[4];
         memcpy(w, p + i, 32);
@@ -2137,7 +2179,7 @@ uint64_t vk_texture_dirty_fence(uint64_t addr, uint64_t size) {
 // a stale map or stale resource bytes (wrong textures in the distance). Every hit is checked before any is written
 // back, since a write-back is itself a CPU write to storage another hit may share; the hits then go back oldest render
 // first, so where two descriptors share storage the newer render wins.
-static uint64_t wb_copies(Tex **hit, int k);
+static uint64_t wb_copies(Tex **hit, int k, int *need_flush);
 static int wb_all_queueable(Tex **hit, int k);
 static void wb_land(uint64_t seq);
 static void ahead_note(uint64_t addr, uint64_t size);
@@ -2158,10 +2200,12 @@ void vk_texture_write_back(uint64_t addr, uint64_t size) {
             hit[j] = hit[j - 1], hit[j - 1] = x;
         }
     if (k) ahead_note(addr, size);
-    uint64_t queued = wb_copies(hit, k);
+    int need_flush = 0;
+    uint64_t queued = wb_copies(hit, k, &need_flush);
     for (int i = k; i < n; i++) perf_count(PERF_CNT_WB_SKIP);
     free(hit);
     unlock();
+    if (need_flush) vk_upload_flush(0);
     if (queued) wb_land(queued);
 }
 
@@ -2440,6 +2484,9 @@ void vk_texture_write_back_async(uint64_t addr, uint64_t size) {
 void vk_texture_wb_poll(void) {
     if (!__atomic_load_n(&nwbp, __ATOMIC_RELAXED)) return;
     VkCtx *c = vk_ctx();
+    typedef struct { VkBuffer sb; VmaAllocation sa; } WbKill;
+    WbKill kill_stack[64], *kill_dyn = NULL;
+    int nkill = 0, ckill = 64;
     lock();
     // Every completed copy is decided before any is written, as vk_texture_write_back does: a write below is itself a
     // CPU write to storage another texture may share, which the check would take for a rewrite by the CPU. The
@@ -2506,7 +2553,17 @@ void vk_texture_wb_poll(void) {
                                       e->pub.addr < wbp[q].e->pub.addr + wbp[q].e->t.L.size))
                     wbp[q].gen = g2;
         }
-        for (int q = i; q < j; q++) vmaDestroyBuffer(c->vma, wbp[q].sb, wbp[q].sa);
+        for (int q = i; q < j; q++) {
+            if (nkill == ckill) {
+                int nc = ckill * 2;
+                WbKill *nd = realloc(kill_dyn, sizeof *nd * (size_t)nc);
+                if (!nd) rt_fatal("vk: out of memory freeing write-back staging");
+                if (!kill_dyn) memcpy(nd, kill_stack, sizeof kill_stack);
+                kill_dyn = nd, ckill = nc;
+            }
+            WbKill *dst = kill_dyn ? &kill_dyn[nkill++] : &kill_stack[nkill++];
+            dst->sb = wbp[q].sb, dst->sa = wbp[q].sa;
+        }
         i = j;
     }
     nwbp = k;
@@ -2519,6 +2576,9 @@ void vk_texture_wb_poll(void) {
                (unsigned long long)wb_async_dup, nwbp);
     }
     unlock();
+    WbKill *kills = kill_dyn ? kill_dyn : kill_stack;
+    for (int i = 0; i < nkill; i++) vmaDestroyBuffer(c->vma, kills[i].sb, kills[i].sa);
+    free(kill_dyn);
 }
 
 // A waited write-back (vk_texture_write_back, vk_texture_write_back_small) of the textures hit[0..k), oldest render
@@ -2548,7 +2608,8 @@ static int wb_all_queueable(Tex **hit, int k) {
     return 1;
 }
 
-static uint64_t wb_copies(Tex **hit, int k) {
+static uint64_t wb_copies(Tex **hit, int k, int *need_flush) {
+    *need_flush = 0;
     if (wb_unlocked < 0) {
         wb_unlocked = rt_knob("WB_UNLOCKED", "1");
         rt_log("vk: waited write-backs wait for the GPU %s (DKB_WB_UNLOCKED=%s)",
@@ -2582,8 +2643,11 @@ static uint64_t wb_copies(Tex **hit, int k) {
         perf_count(PERF_CNT_WB);
     }
     if (nwbp == first) return ahead_seq;
-    uint64_t seq = vk_upload_flush(0);
+    // One batch number for them all; vk_upload_flush(0) runs after the caller releases tex_lock.
+    uint64_t seq = 0;
+    for (int i = first; i < nwbp; i++) seq = wbp[i].seq > seq ? wbp[i].seq : seq;
     for (int i = first; i < nwbp; i++) wbp[i].seq = seq;
+    *need_flush = 1;
     return seq > ahead_seq ? seq : ahead_seq;
 }
 
@@ -2698,11 +2762,13 @@ void vk_texture_write_back_small(uint64_t fence) {
             hit[j] = hit[j - 1], hit[j - 1] = x;
         }
     fe_reuse = fe_split && (fence == fe_split || fence == fe_split + 1);   // the guest's wait right after a split
-    uint64_t queued = wb_copies(hit, k);
+    int need_flush = 0;
+    uint64_t queued = wb_copies(hit, k, &need_flush);
     fe_reuse = 0;
     for (int i = k; i < n; i++) perf_count(PERF_CNT_WB_SKIP);
     free(hit);
     unlock();
+    if (need_flush) vk_upload_flush(0);
     if (queued) wb_land(queued);
 }
 

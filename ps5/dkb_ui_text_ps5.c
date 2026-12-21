@@ -70,7 +70,7 @@ static const char *const kPs5TextEn[UI_TEXT_COUNT] = {
     [UI_MENU_REPLAY_THREADS] = "RADV Replay Threads",
     [UI_MENU_REPLAY_THREADS_DESC] =
         "Worker threads recording large Vulkan render passes on PS5 RADV (requires restart).\n\n"
-        "3 (Recommended): parallelizes heavy open-world draw passes.\n"
+        "4 (Recommended): fits one 4-core Zen 2 CCX for best L3 locality.\n"
         "Off (0): single-threaded replay fallback.",
 
     [UI_MENU_SMAA] = "Anti-Aliasing",

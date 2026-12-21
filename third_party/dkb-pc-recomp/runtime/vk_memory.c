@@ -1560,6 +1560,9 @@ static int nfcand, cfcand;
 //   is not read-write) is asked again after 5 s.
 #ifdef __APPLE__
 #define WW_NONE 1
+#elif defined(DKB_PS5)
+extern int dkb_ps5_write_watch_enabled(void) __attribute__((weak));
+#define WW_NONE (!(dkb_ps5_write_watch_enabled && dkb_ps5_write_watch_enabled()))
 #else
 #define WW_NONE 0
 #endif

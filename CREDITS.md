@@ -29,6 +29,7 @@
 | **[SciresM / `hactool`](https://github.com/SciresM/hactool) & [fab918 / `nxformat`](https://github.com/fab918/nxformat)** | Optional local container unpacking support (`.xci`/`.nsp`/`.nx`) | Soporte opcional de desempaquetado local de contenedores (`.xci`/`.nsp`/`.nx`) | `ISC` / `MIT` |
 | **[Switchbrew](https://switchbrew.org/)** | Horizon OS & Switch 2 system interface documentation | Documentación de interfaces del sistema Horizon OS y Switch 2 | Community |
 | **[PyQt6](https://riverbankcomputing.com/software/pyqt/) & [Pillow](https://python-pillow.org/)** | Desktop GUI and procedural/user-supplied PS5 Home Screen artwork tooling (`PS5DkbBuilder`) | Interfaz gráfica de escritorio y generación de arte PS5 (`PS5DkbBuilder`) | `GPL-3.0` / `MIT-CMU` |
+| **[@ItxFilas](https://github.com/ItxFilas)** | Community PS5 runtime performance optimizations (PR #25: single-word RW lock, write-watch bitmap, unlocked texture write-back copies, deferred staging destroy, AVX2 storage hash, and PS5 runtime defaults) | Optimizaciones comunitarias de rendimiento del runtime PS5 (PR #25: RW lock de una palabra, bitmap write-watch, copias write-back desbloqueadas, destrucción diferida, hash AVX2 y defaults del runtime PS5) | `GPL-3.0-or-later` |
 
 ---
 

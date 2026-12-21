@@ -603,11 +603,11 @@ static void tab_display(float scale) {
         const char *replay_names[] = {
             menu_text((UiTextId)PS5_UI_REPLAY_SAFE_DEFAULT),
             "2",
-            menu_text((UiTextId)PS5_UI_REPLAY_3_REC),
-            "4 (Experimental)",
+            "3",
+            "4 (Recommended)",
         };
         const char *rv = cfg_value("DKB_REPLAY_THREADS");
-        int r_cur = !strcmp(rv, "0") ? 0 : !strcmp(rv, "2") ? 1 : !strcmp(rv, "4") ? 3 : 2;
+        int r_cur = !strcmp(rv, "0") ? 0 : !strcmp(rv, "2") ? 1 : !strcmp(rv, "3") ? 2 : 3;
         opt_choice_list("DKB_REPLAY_THREADS", UI_MENU_REPLAY_THREADS, replay_vals, replay_names, 4,
                         UI_MENU_REPLAY_THREADS_DESC, r_cur);
     }
@@ -826,7 +826,13 @@ static void reset_ps5_recommended_defaults(void) {
     /* PS5 stability invariants */
     cfg_set("DKB_SPLASH", "0");
     cfg_set("DKB_ASYNC_PREEMPT", "0");
-    cfg_set("DKB_REPLAY_THREADS", "3");
+    cfg_set("DKB_REPLAY_THREADS", "4");
+    cfg_set("DKB_FEEDBACK", "layout");
+    cfg_set("DKB_PS5_WRITE_WATCH", "0");
+    cfg_set("DKB_PS5_LOCK_WAKE_ONE", "1");
+    cfg_set("DKB_PS5_COMMIT_BATCH_KIB", "256");
+    cfg_set("DKB_PS5_CCX_PIN", "1");
+    cfg_set("DKB_WB_AHEAD", "1");
     cfg_set("DKB_MUTEX_SPIN", "0");
     cfg_set("DKB_GPL", "0");
     cfg_set("DKB_PIPE_SYNC", "0");
