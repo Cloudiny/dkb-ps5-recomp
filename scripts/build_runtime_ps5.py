@@ -94,6 +94,19 @@ def write_rsp(path: Path, args: list[str]) -> str:
     return f"@{path}"
 
 
+PS5_LOWLEVEL_WRAP_FLAGS: tuple[str, ...] = (
+    "--wrap=clock_gettime",
+    "--wrap=linear_context_with_opts",
+    "--wrap=ps5_heap_malloc",
+    "--wrap=ps5_heap_calloc",
+    "--wrap=ps5_heap_memalign",
+    "--wrap=ps5_heap_realloc",
+    "--wrap=ps5_heap_free",
+    "--wrap=ps5_heap_usable_size",
+    "--wrap=ps5_heap_owns",
+)
+
+
 def resolve_ar() -> Path:
     for candidate in (
         TOOLS_DIR / "llvm-ar",
@@ -370,6 +383,9 @@ def collect_sources(
     ps5_sources = [
         PS5_DIR / "dkb_platform_ps5.c",
         PS5_DIR / "dkb_mem_ps5.c",
+        PS5_DIR / "dkb_fast_mem_ps5.c",
+        PS5_DIR / "dkb_clock_wrap_ps5.c",
+        PS5_DIR / "dkb_heap_guard_ps5.c",
         PS5_DIR / "dkb_display_ps5.c",
         PS5_DIR / "dkb_input_ps5.c",
         PS5_DIR / "dkb_audio_ps5.c",
@@ -564,6 +580,8 @@ def build_runtime(
         flags = list(common_flags)
         if src.suffix == ".cpp":
             flags.extend(cpp_extra_flags)
+        if src.name == "dkb_fast_mem_ps5.c":
+            flags.extend(["-fno-builtin-memcmp", "-fno-builtin-bcmp"])
         cmd = [str(clang), *flags, "-MD", "-MF", str(dep), "-c", str(src), "-o", str(obj)]
         # Content-keyed signature (only with the object cache): identical
         # inputs keep the object across builder trees, even with fresh
@@ -761,6 +779,7 @@ const char rt_port_version[] = "0.5.3-ps5";
             str(KIT_DIR / "link" / "native"),
         ]
         + [place(a) for a in lk["flags"]]
+        + list(PS5_LOWLEVEL_WRAP_FLAGS)
         + [
             "--version-script",
             str(KIT_DIR / "link" / "native" / "app-symbols.map"),

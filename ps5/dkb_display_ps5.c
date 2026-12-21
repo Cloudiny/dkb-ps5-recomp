@@ -71,6 +71,7 @@ extern PFN_vkVoidFunction vk_icdGetInstanceProcAddr(VkInstance instance, const c
 extern void rt_log(const char *fmt, ...) __attribute__((weak, format(printf, 1, 2)));
 extern const char *cfg_get(const char *name) __attribute__((weak));
 extern int dkb_watchdog_start(void) __attribute__((weak));
+extern int wsi_videoout_set_flip_rate(int flip_rate) __attribute__((weak));
 
 static int g_width = 1920;
 static int g_height = 1080;
@@ -448,6 +449,16 @@ VkSurfaceKHR wsys_surface(VkInstance inst) {
     g_mode_w = g_width = (int)mp->visibleRegion.width;
     g_mode_h = g_height = (int)mp->visibleRegion.height;
     g_refresh_hz = (mp->refreshRate > 0u) ? ((double)mp->refreshRate / 1000.0) : 60.0;
+    if (wsi_videoout_set_flip_rate != NULL) {
+        const int half_rate = (!want_120 && mp->refreshRate >= 100000u) ? 1 : 0;
+        (void)wsi_videoout_set_flip_rate(half_rate);
+        if (half_rate) {
+            g_refresh_hz *= 0.5;
+            if (rt_log != NULL) {
+                rt_log("ps5_wsys: 120Hz display mode with 60Hz target -> wsi_videoout_set_flip_rate(1) (%.3f Hz)", g_refresh_hz);
+            }
+        }
+    }
     if (gfx_window_set_refresh != NULL && mp->refreshRate > 0u) {
         gfx_window_set_refresh(g_refresh_hz);
     }
