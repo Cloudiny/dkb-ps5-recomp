@@ -1150,7 +1150,7 @@ void vk_mem_census(uint64_t frame) {
         snprintf(when, sizeof when, "frame %llu", (unsigned long long)frame);
         mem_commit_report(when);
     }
-    if (frame % 1800 == 0 && nvn_pin_stats_log) nvn_pin_stats_log(frame);
+    if (frame > 0 && frame % 1800 == 0 && nvn_pin_stats_log) nvn_pin_stats_log(frame);
     if ((rt_trace & RT_TRACE_PERF) && frame % 600 == 0) vram_log(frame);
     if ((rt_trace & RT_TRACE_DIRTY) && !vk_mirror_on) dirty_frame(frame);
     if ((rt_trace & RT_TRACE_PERF) ? frame % 60 == 0 : frame == 600 || frame == 1800)
