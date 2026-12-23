@@ -544,3 +544,45 @@ def test_object_key_detects_input_changes(tmp_path: Path, mutate) -> None:
     mutate(root)
     after = cc_gen_cached.object_key(base_cmd, root)
     assert before != after
+
+
+def test_canonicalize_respects_path_boundaries() -> None:
+    scripts_dir = PROJECT_ROOT / "scripts"
+    sys.path.insert(0, str(scripts_dir))
+    try:
+        import cc_gen_cached
+    finally:
+        sys.path.remove(str(scripts_dir))
+
+    roots = [Path("/tmp/a")]
+    text = "-I/tmp/a/inc -isystem /tmp/a /tmp/ab/inc /tmp/a/code.c: /tmp/ab/other.h /tmp/a"
+    out = cc_gen_cached._canonicalize(text, roots)
+    assert "-I@ROOT0@/inc" in out
+    assert "-isystem @ROOT0@" in out
+    assert "/tmp/ab/inc" in out
+    assert "/tmp/ab/other.h" in out
+    assert out.endswith(" @ROOT0@")
+
+
+def test_omit_c_ignores_dot_c_substrings_in_header_paths(tmp_path: Path) -> None:
+    cc = shutil.which("clang")
+    if not cc:
+        pytest.skip("clang required")
+    root = tmp_path / "tree"
+    inc = root / "include" / ".cache"
+    inc.mkdir(parents=True)
+    (inc / "foo.cfg").write_text("#define VAL 7\n", encoding="utf-8")
+    unrelated = root / "include" / "unrelated.c"
+    unrelated.write_text("int u(void) { return 1; }\n", encoding="utf-8")
+    src = root / "code.c"
+    src.write_text('#include ".cache/foo.cfg"\nint f(void) { return VAL; }\n', encoding="utf-8")
+    counting = tmp_path / "count-clang"
+    compiles = tmp_path / "compiles.log"
+    _counting_clang(counting, compiles, cc)
+    obj = root / "obj" / "code.o"
+    obj.parent.mkdir()
+    assert _run(root, counting, src, obj).returncode == 0
+    assert _lines(compiles) == 1
+    unrelated.write_text("int u(void) { return 2; }\n", encoding="utf-8")
+    assert _run(root, counting, src, obj).returncode == 0
+    assert _lines(compiles) == 1  # unrelated .c edit stays a hit despite .cache/ and .cfg in depfile

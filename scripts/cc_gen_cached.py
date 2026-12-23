@@ -45,6 +45,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -63,8 +64,64 @@ def _sha256_file(path: Path) -> str:
 def _canonicalize(text: str, roots: list[Path]) -> str:
     """Replace every known tree root (longest first) with its ``@ROOT<i>@`` token."""
     for i, r in sorted(enumerate(roots), key=lambda kv: -len(str(kv[1]))):
-        text = text.replace(str(r), f"@ROOT{i}@")
+        root = str(r)
+        if not root:
+            continue
+        # Require a trailing path/token boundary so /tmp/a never rewrites /tmp/ab.
+        pat = re.compile(r"(?:(?<=^)|(?<=[\s:=,\"'\-])|(?<=-I)|(?<=-isystem))" + re.escape(root) + r"(?=[/\\:\s\"'=]|$)")
+        text = pat.sub(f"@ROOT{i}@", text)
     return text
+
+
+def _depfile_inputs(dependencies: str) -> list[str]:
+    """Return dependency paths from a Make-style depfile (RHS after the first unescaped ':')."""
+    if not dependencies:
+        return []
+    text = dependencies.replace("\\\r\n", " ").replace("\\\n", " ")
+    colon = -1
+    i = 0
+    while i < len(text):
+        if text[i] == "\\" and i + 1 < len(text):
+            i += 2
+            continue
+        if text[i] == ":":
+            colon = i
+            break
+        i += 1
+    if colon < 0:
+        return []
+    rhs = text[colon + 1 :]
+    tokens: list[str] = []
+    cur: list[str] = []
+    i = 0
+    while i < len(rhs):
+        ch = rhs[i]
+        if ch == "\\" and i + 1 < len(rhs) and rhs[i + 1] in (" ", "\t", "#", "$", "\\"):
+            cur.append(rhs[i + 1])
+            i += 2
+            continue
+        if ch.isspace():
+            if cur:
+                tokens.append("".join(cur))
+                cur = []
+            i += 1
+            continue
+        cur.append(ch)
+        i += 1
+    if cur:
+        tokens.append("".join(cur))
+    return tokens
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp{os.getpid()}")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _restore(text: str, roots: list[Path]) -> str:
@@ -181,9 +238,9 @@ def object_key(cmd: list[str], roots: Path | list[Path], digest_cache: dict | No
     # @ROOT0@-style paths (which do not exist on disk) never reach _dir_digest.
     # Only skip C bodies when the compiler recorded the source as the sole C input.
     # For included .c files or ambiguous Make syntax, retain the full directory hash.
+    c_deps = [d for d in _depfile_inputs(dependencies) if d.endswith(".c")]
     omit_c = bool(src and src.suffix == ".c" and "-MD" in cmd and "-MMD" not in cmd
-                  and dependencies.count(".c") == 1
-                  and _canonicalize(str(src), roots) in dependencies)
+                  and c_deps == [_canonicalize(str(src), roots)])
     include_digests = [
         f"{_canonicalize(d.as_posix(), roots)}:{_dir_digest(d, roots, digest_cache, omit_c=omit_c)}"
         for d in _include_dirs(flags_raw)
@@ -302,12 +359,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"cc_gen_cached.py: compiler did not produce depfile {depfile}", file=sys.stderr)
             return 1
         fresh = _canonicalize(depfile.read_text(encoding="utf-8"), roots)
-        canon.write_text(fresh, encoding="utf-8")
+        _atomic_write_text(canon, fresh)
         if fresh != dependencies:
             key = object_key(cmd, roots, digest_cache, dependencies=fresh)
             _store_digest_cache(digest_cache_path, digest_cache)
-    stamp.parent.mkdir(parents=True, exist_ok=True)
-    stamp.write_text(key, encoding="utf-8")
+    _atomic_write_text(stamp, key)
     return 0
 
 
