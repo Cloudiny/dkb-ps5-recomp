@@ -3,7 +3,7 @@
 
 A compile is skipped when the object on disk was produced from byte-identical
 inputs: same command line (with build-tree paths normalized away), same
-include-directory contents, same compiler binary size at the same normalized
+include-directory contents (except unrelated C source bodies), same compiler binary size at the same normalized
 path, and the same source bytes. A freshly extracted builder tree gives every
 file new timestamps, so a plain ninja rebuild recompiles all lifted chunks on
 every release; keyed by content instead of mtime, a new release only
@@ -11,8 +11,7 @@ recompiles the chunks that actually changed.
 
 The object directory may also be shared across builder trees
 (``--obj-cache-dir`` of ``scripts/build_dkb_ps5.py`` symlinks it into place).
-Dependency files are kept in two forms: the one clang wrote (valid for the
-current tree) and a ``@ROOT@``-tokenized twin (``<depfile>.canon``) that is
+Ninja consumes clang's depfile. A ``@ROOT@``-tokenized twin (``<depfile>.canon``) is
 rewritten back to the current tree on a cache hit, so a depfile stored by
 another tree stays valid here.
 
@@ -28,7 +27,9 @@ configured):
 With ``restat = 1`` a hit leaves the object untouched, so ninja treats the
 edge as clean and does not dirty the link step. ``--root`` may be repeated
 (work root and tree root); paths under any of them are normalized to
-``@ROOT<i>@`` tokens before hashing and in the stored depfiles.
+``@ROOT<i>@`` tokens before hashing and in the stored depfiles. Tokens are
+numbered by role (the working directory, then each ``--root`` in order), so
+two builder trees number them the same whatever their path lengths.
 
 Known limitation: the compiler is identified by its normalized path and size.
 A same-size compiler swap at the same path is not detected; SDK updates in
@@ -44,11 +45,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 
-KEY_VERSION = b"cc_gen_cached v1\n"
+KEY_VERSION = b"cc_gen_cached v3\n"
 
 
 def _sha256_file(path: Path) -> str:
@@ -62,8 +64,64 @@ def _sha256_file(path: Path) -> str:
 def _canonicalize(text: str, roots: list[Path]) -> str:
     """Replace every known tree root (longest first) with its ``@ROOT<i>@`` token."""
     for i, r in sorted(enumerate(roots), key=lambda kv: -len(str(kv[1]))):
-        text = text.replace(str(r), f"@ROOT{i}@")
+        root = str(r)
+        if not root:
+            continue
+        # Require a trailing path/token boundary so /tmp/a never rewrites /tmp/ab.
+        pat = re.compile(r"(?:(?<=^)|(?<=[\s:=,\"'\-])|(?<=-I)|(?<=-isystem))" + re.escape(root) + r"(?=[/\\:\s\"'=]|$)")
+        text = pat.sub(f"@ROOT{i}@", text)
     return text
+
+
+def _depfile_inputs(dependencies: str) -> list[str]:
+    """Return dependency paths from a Make-style depfile (RHS after the first unescaped ':')."""
+    if not dependencies:
+        return []
+    text = dependencies.replace("\\\r\n", " ").replace("\\\n", " ")
+    colon = -1
+    i = 0
+    while i < len(text):
+        if text[i] == "\\" and i + 1 < len(text):
+            i += 2
+            continue
+        if text[i] == ":":
+            colon = i
+            break
+        i += 1
+    if colon < 0:
+        return []
+    rhs = text[colon + 1 :]
+    tokens: list[str] = []
+    cur: list[str] = []
+    i = 0
+    while i < len(rhs):
+        ch = rhs[i]
+        if ch == "\\" and i + 1 < len(rhs) and rhs[i + 1] in (" ", "\t", "#", "$", "\\"):
+            cur.append(rhs[i + 1])
+            i += 2
+            continue
+        if ch.isspace():
+            if cur:
+                tokens.append("".join(cur))
+                cur = []
+            i += 1
+            continue
+        cur.append(ch)
+        i += 1
+    if cur:
+        tokens.append("".join(cur))
+    return tokens
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp{os.getpid()}")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _restore(text: str, roots: list[Path]) -> str:
@@ -94,7 +152,7 @@ def _dir_files(path: Path) -> list[tuple[str, int, int]]:
     return entries
 
 
-def _dir_digest(path: Path, roots: list[Path], digest_cache: dict | None) -> str:
+def _dir_digest(path: Path, roots: list[Path], digest_cache: dict | None, *, omit_c: bool = False) -> str:
     """Hash every file below *path*. Reuses the content digest from
     *digest_cache* while the (path, size, mtime) stats are unchanged, so the
     276 invocations of one ninja run hash the include directories once."""
@@ -102,14 +160,16 @@ def _dir_digest(path: Path, roots: list[Path], digest_cache: dict | None) -> str
     if not files:
         return "empty"
     stats_key = hashlib.sha256(
-        json.dumps([[str(p) for p in roots], str(path), files], sort_keys=True).encode()
+        json.dumps([omit_c, [str(p) for p in roots], str(path), files], sort_keys=True).encode()
     ).hexdigest()
     if digest_cache is not None and stats_key in digest_cache:
         return digest_cache[stats_key]
     h = hashlib.sha256()
     for rel, _size, _mtime in files:
-        h.update(rel.encode())
-        h.update(_sha256_file(path / rel).encode())
+        h.update(rel.encode() + b"\0")
+        # Keep names: a new file can shadow a later include or change __has_include.
+        if not omit_c or not rel.endswith(".c"):
+            h.update(_sha256_file(path / rel).encode())
     digest = h.hexdigest()
     if digest_cache is not None:
         digest_cache[stats_key] = digest
@@ -148,7 +208,8 @@ def _compiler_identity(cc: str, roots: list[Path]) -> str:
     return f"{_canonicalize(p.as_posix(), roots)}:{size}"
 
 
-def object_key(cmd: list[str], roots: Path | list[Path], digest_cache: dict | None = None) -> str:
+def object_key(cmd: list[str], roots: Path | list[Path], digest_cache: dict | None = None,
+               *, dependencies: str = "") -> str:
     """Content key for a compile command: command line with build paths
     normalized, include-directory contents, compiler identity, source bytes.
     Output paths (-o/-MF) are excluded so the key does not depend on where
@@ -171,20 +232,23 @@ def object_key(cmd: list[str], roots: Path | list[Path], digest_cache: dict | No
                 src = Path(rest[i + 1])
                 skip_next = True
                 continue
-        if arg == "-MF" and i + 1 < len(rest):
-            skip_next = True
-            continue
         keep.append(arg)
     flags_raw = list(keep)
     # Digest the real include directories; canonicalize only for the key, so
     # @ROOT0@-style paths (which do not exist on disk) never reach _dir_digest.
+    # Only skip C bodies when the compiler recorded the source as the sole C input.
+    # For included .c files or ambiguous Make syntax, retain the full directory hash.
+    c_deps = [d for d in _depfile_inputs(dependencies) if d.endswith(".c")]
+    omit_c = bool(src and src.suffix == ".c" and "-MD" in cmd and "-MMD" not in cmd
+                  and c_deps == [_canonicalize(str(src), roots)])
     include_digests = [
-        f"{_canonicalize(d.as_posix(), roots)}:{_dir_digest(d, roots, digest_cache)}"
+        f"{_canonicalize(d.as_posix(), roots)}:{_dir_digest(d, roots, digest_cache, omit_c=omit_c)}"
         for d in _include_dirs(flags_raw)
     ]
     flags = [_canonicalize(a, roots) for a in flags_raw]
     h = hashlib.sha256()
     h.update(KEY_VERSION)
+    h.update(hashlib.sha256(dependencies.encode()).digest())
     h.update(_compiler_identity(cc, roots).encode())
     h.update(" ".join(flags).encode())
     for line in include_digests:
@@ -238,14 +302,11 @@ def main(argv: list[str] | None = None) -> int:
             i += 2
             continue
         i += 1
-    # Drop duplicate roots and roots nested inside another (longest wins):
-    # one token covering a subtree is enough to canonicalize it.
-    ordered = sorted({str(r) for r in roots}, key=len, reverse=True)
-    kept: list[str] = []
-    for p in ordered:
-        if not any(p != k and p.startswith(k.rstrip("/") + "/") for k in kept):
-            kept.append(p)
-    roots = [Path(p) for p in kept]
+    # One token per root, numbered by role: the cwd, then each --root in the
+    # order given. Numbered by path length, the same inputs hashed differently
+    # in two trees whose cwd and root swap length order. A root given twice
+    # keeps its first number; a root nested in another keeps its own.
+    roots = [Path(p) for p in dict.fromkeys(map(str, roots))]
 
     def value_after(flag: str) -> Path | None:
         if flag in cmd:
@@ -262,32 +323,47 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     digest_cache = _load_digest_cache(digest_cache_path)
-    key = object_key(cmd, roots, digest_cache)
+    canon = depfile.with_name(depfile.name + ".canon") if depfile is not None else None
+    dependencies = ""
+    if canon is not None and canon.is_file():
+        try:
+            dependencies = canon.read_bytes().decode("utf-8")
+        except UnicodeDecodeError:
+            pass  # damaged twin: it cannot key a hit; the recompile rewrites it
+    key = object_key(cmd, roots, digest_cache, dependencies=dependencies)
     _store_digest_cache(digest_cache_path, digest_cache)
     stamp = obj.with_name(obj.name + ".key")
 
+    # Stamp and depfile are compared as bytes: a damaged one must miss or be
+    # rewritten, never fail the edge on decoding.
     if (
         obj.is_file()
         and stamp.is_file()
-        and stamp.read_text(encoding="utf-8") == key
-        and (depfile is None or depfile.is_file())
+        and stamp.read_bytes() == key.encode("utf-8")
+        and (depfile is None or dependencies)
     ):
-        canon = depfile.with_name(depfile.name + ".canon") if depfile is not None else None
-        if depfile is not None and canon is not None and canon.is_file():
-            wanted = _restore(canon.read_text(encoding="utf-8"), roots)
-            if depfile.read_text(encoding="utf-8") != wanted:
-                depfile.write_text(wanted, encoding="utf-8")
+        if depfile is not None:
+            wanted = _restore(dependencies, roots).encode("utf-8")
+            if not depfile.is_file() or depfile.read_bytes() != wanted:
+                depfile.write_bytes(wanted)
         return 0
 
     stamp.unlink(missing_ok=True)
+    if depfile is not None:
+        depfile.unlink(missing_ok=True)
     res = subprocess.run(cmd, check=False)
     if res.returncode != 0:
         return res.returncode
-    if depfile is not None and depfile.is_file():
-        canon = depfile.with_name(depfile.name + ".canon")
-        canon.write_text(_canonicalize(depfile.read_text(encoding="utf-8"), roots), encoding="utf-8")
-    stamp.parent.mkdir(parents=True, exist_ok=True)
-    stamp.write_text(key, encoding="utf-8")
+    if depfile is not None and canon is not None:
+        if not depfile.is_file() or not depfile.stat().st_size:
+            print(f"cc_gen_cached.py: compiler did not produce depfile {depfile}", file=sys.stderr)
+            return 1
+        fresh = _canonicalize(depfile.read_text(encoding="utf-8"), roots)
+        _atomic_write_text(canon, fresh)
+        if fresh != dependencies:
+            key = object_key(cmd, roots, digest_cache, dependencies=fresh)
+            _store_digest_cache(digest_cache_path, digest_cache)
+    _atomic_write_text(stamp, key)
     return 0
 
 
