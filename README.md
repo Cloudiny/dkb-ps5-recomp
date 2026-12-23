@@ -2,10 +2,10 @@
 
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![Target: PlayStation 5 (RADV NAVI21)](https://img.shields.io/badge/Target-PS5%20Fat%2FSlim%20(RADV%20NAVI21)-00439C.svg)](docs/ARCHITECTURE.en.md)
-[![1080p: 54.4-57.9 FPS](https://img.shields.io/badge/1080p%203D-54.4--57.9%20FPS-22c55e.svg)](docs/ARCHITECTURE.en.md)
-[![1440p: 50.5-56.0 FPS](https://img.shields.io/badge/1440p%203D-50.5--56.0%20FPS-f59e0b.svg)](docs/ARCHITECTURE.en.md)
+[![1440p FSR3 Quality: Locked 60 FPS](https://img.shields.io/badge/1440p%20FSR3%20Quality-Locked%2060%20FPS-22c55e.svg)](docs/ARCHITECTURE.en.md)
+[![4K FSR3 Quality: ~55 FPS Native](https://img.shields.io/badge/4K%20FSR3%20Quality-~55%20FPS%20Native-eab308.svg)](docs/ARCHITECTURE.en.md)
 
-> Native PlayStation 5 (Fat/Slim) port (`v0.5.0`) of the static *Donkey Kong Bananza* recompilation built on [`dkb-pc-recomp`](https://github.com/Lucas-blip-png/dkb-pc-recomp) (`v0.7.2`, `bananza` branch, commit `a86b975f`). Verified on real PS5 hardware with 3-thread parallel RADV replay (`DKB_PAR_FB=1`, `DKB_FENCE_EARLY=1`), decoration `draw_distance` scaling, native host `libzstd` streaming (`zstd_native=1`), FXAA compute AA, `59.94/119.88 Hz` display pacing, per-user PS5 save isolation, and single-file **ShadowMountPlus `.ffpkg` (UFS2)** packaging.
+> Native PlayStation 5 (Fat/Slim) port (`v0.6.0`) of the static *Donkey Kong Bananza* recompilation built on [`dkb-pc-recomp`](https://github.com/Lucas-blip-png/dkb-pc-recomp) (`v0.7.2`, `bananza` branch, commit `a86b975f`). Verified on real PS5 hardware at **locked 60 FPS (`59.9` avg, Frame Gen OFF) in 1440p FSR 3.1 Quality** and **45–60 FPS (`~55` avg, Frame Gen OFF) in 4K FSR 3.1 Quality** with 4-thread Zen 2 CCX-pinned parallel RADV replay, AVX2 `memcmp` & global RDTSC monotonic clock, RADV 2 MiB slab cap & piecewise-DM heap guard, single-word `_umtx_op` RW lock, unlocked texture write-back copies, per-user PS5 save isolation, and single-file **ShadowMountPlus `.ffpkg` (UFS2)** packaging.
 
 ---
 
@@ -13,10 +13,10 @@
 
 | Field | Value |
 |---|---|
-| **Title ID** | `PPSA99200` (`v0.5.0`) |
+| **Title ID** | `PPSA99200` (`v0.6.0`) |
 | **Target ABI / Toolchain** | `x86_64-sie-ps5` (`clang 23.1.5`, `-march=znver2`, `ld.lld`, `third_party/ps5-sdk/`) |
 | **Memory Profile (`attribute3`)** | `attribute3 = 0x140040` — `12,016 MiB` DMEM + `720 MiB` FMEM (`has_swap = 0`, `DKB_PS5_MEM_FLOOR_MB = 220`, `DKB_SHADOW=0` zero-copy UMA) |
-| **Graphics Stack** | Mesa RADV `NAVI21` static (`libvulkan_radeon.ps5.a`), Vulkan 1.4, AMD FSR 3.1 (`1280x720→1920x1080` & `1707x960→2560x1440`, optional 2x FrameGen) |
+| **Graphics Stack** | Mesa RADV `NAVI21` static (`libvulkan_radeon.ps5.a`), Vulkan 1.4, AMD FSR 3.1 (`1707x960→2560x1440` locked 60 FPS & `2560x1440→3840x2160` ~55 FPS native, optional 2x FrameGen) |
 | **Packaging Formats** | All-in-one ShadowMountPlus UFS2 `PPSA99200.ffpkg` (`/app0/` read-only) or loose-folder install (`<storage>/homebrew/PPSA99200/` + `<storage>/dkb-ps5/`) |
 | **Per-User Saves** | Isolated automatically per PS5 profile via `sceUserServiceGetInitialUser()` → `<storage>/dkb-ps5/saves/user_<uid_hex>/` |
 | **License** | **`GPL-3.0-or-later`** — see [LICENSE](LICENSE) & [CREDITS.md](CREDITS.md) |
@@ -54,9 +54,9 @@ git clone https://github.com/Cloudiny/dkb-ps5-recomp.git && cd dkb-ps5-recomp
 ```
 
 - **Portable (`--bundle-sdk`) vs. Lightweight AppImage:** Without `--bundle-sdk`, `PS5DkbBuilder` locates `third_party/ps5-sdk/` in the cloned repository directory alongside `out/`. Passing **`--bundle-sdk`** embeds the entire PS5 SDK inside the `.AppImage` so the binary works standalone anywhere, even after deleting the source checkout (`[Bundled]` in the Builder UI).
-- **Prebuilt Releases (`v0.5.0`):**
+- **Prebuilt Releases (`v0.6.0`):**
   - **Windows 10 / 11 (Universal Hub):** Download and launch **[`PS5RecompHub` (`Cloudiny/ps5-recomp-windows`)](https://github.com/Cloudiny/ps5-recomp-windows/releases)** — one shared offline WSL2 + `ps5-kit-v1` hub for all Cloudiny PS5 ports. Select **`PPSA99200` — Donkey Kong Bananza** and click **Launch →** (automatically downloads and SHA-256-verifies this repository's `.AppImage`).
-  - **Linux (`x86_64`):** Download `PS5DkbBuilder-v0.5.0-linux-x64.AppImage` from the [Releases](https://github.com/Cloudiny/dkb-ps5-recomp/releases) page (or launch it through [`PS5RecompHub`](https://github.com/Cloudiny/ps5-recomp-windows/releases)).
+  - **Linux (`x86_64`):** Download `PS5DkbBuilder-v0.6.0-linux-x64.AppImage` from the [Releases](https://github.com/Cloudiny/dkb-ps5-recomp/releases) page (or launch it through [`PS5RecompHub`](https://github.com/Cloudiny/ps5-recomp-windows/releases)).
 
 ---
 

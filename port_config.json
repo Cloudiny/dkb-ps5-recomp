@@ -1,5 +1,5 @@
 {
-  "version": "0.5.3",
+  "version": "0.6.0",
   "slug": "dkb",
   "title": "Donkey Kong Bananza",
   "app_name": "PS5DkbBuilder",
@@ -18,8 +18,8 @@
   "supports_fps_hud": true,
   "supports_hud_position": false,
   "default_res": "2560x1440",
-  "default_fps_cap": 30,
-  "default_framegen": "fsr3",
+  "default_fps_cap": 60,
+  "default_framegen": "off",
   "default_fps_hud": true,
   "default_hud_pos": "top_center",
   "supports_mods": false,
