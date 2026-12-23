@@ -265,25 +265,110 @@ static void copy_view(view_t *dst, uint8_t *has, const NVNtextureView *v) {
 // the submit (NVN itself captured only GPU state). Records therefore point at an immutable host copy per texture
 // initialization (tex_t.serial). The copies are kept for the whole run (MacNativeGames sweeps them for long sessions).
 static PlatMutex pin_lock = PLAT_MUTEX_INIT;
-static nvn_hmap pins = {.klen = 8};         // serial -> tex_t copy
+static nvn_hmap pins = {.klen = 8};         // serial (or, with dedup, the content) -> tex_t copy
+
+// DKB_PIN_DEDUP: Bananza finalizes and initializes transient textures every frame, and every
+// cycle made another pin copy that stayed for the run. With dedup on, the key is the texture's content --
+// descriptor, the captured layout bytes when there are any, storage, pool and offset -- so all cycles of one
+// content share a single copy; swizzle_pad and the layout bytes of a builder without a layout are cleared, they
+// are not part of the content. With it off, the key is the serial, as before. Off unless set on a non-PS5 host
+// (the back ends' tests pin by serial); the literal "0" turns it off on the PS5 build too.
+typedef struct {
+    nvn_texdesc d;
+    uint8_t has_layout;
+    uint8_t layout[8];
+    uint8_t pad_[7];
+    const uint8_t *mem;
+    const pool_t *pool;
+    int64_t off;
+} pin_val_key_t;
+
+static void pin_val_key_init(pin_val_key_t *k, const tex_t *t) {
+    memset(k, 0, sizeof *k);
+    k->d = t->d;
+    k->d.swizzle_pad = 0;
+    k->has_layout = t->has_layout;
+    if (t->has_layout) memcpy(k->layout, t->layout, 8);
+    k->mem = t->mem;
+    k->pool = t->pool;
+    k->off = t->off;
+}
+
+// Read once, before the first pin: -1 unread, else the mode. It decides pins.klen, so every key in the table is
+// of the same kind for the whole run.
+static int pin_mode_ready = -1;
+static uint64_t g_pin_hits, g_pin_misses, g_pin_live;   // telemetry only, relaxed
+
+static int pin_dedup_init(void) {
+    int v = __atomic_load_n(&pin_mode_ready, __ATOMIC_ACQUIRE);
+    if (v >= 0) return v;
+    plat_mutex_lock(&pin_lock);
+    v = __atomic_load_n(&pin_mode_ready, __ATOMIC_RELAXED);
+    if (v < 0) {
+        const char *s = cfg_get("DKB_PIN_DEDUP");
+#if defined(DKB_PS5)
+        v = !(s && !strcmp(s, "0"));
+#else
+        v = (s && *s && strcmp(s, "0")) ? 1 : 0;
+#endif
+        pins.klen = v ? (uint32_t)sizeof(pin_val_key_t) : 8u;
+        __atomic_store_n(&pin_mode_ready, v, __ATOMIC_RELEASE);
+        rt_log("nvn: texture pin dedup: %s (DKB_PIN_DEDUP)", v ? "content-interned" : "by serial");
+    }
+    plat_mutex_unlock(&pin_lock);
+    return v;
+}
+
+// The line itself. The counts are uint64 and bytes = live * sizeof(tex_t), so every field at its maximum keeps
+// "[host] ", the line and the newline inside the 511-byte contract (the buffer takes it with room, as the
+// tex-pool line's does).
+static int pin_stats_line(char *buf, size_t cap, uint64_t frame, int dedup, uint64_t live, uint64_t hits,
+                          uint64_t misses) {
+    return snprintf(buf, cap,
+                    "pin-stats: frame=%llu dedup=%d live=%llu bytes=%llu hits=%llu misses=%llu",
+                    (unsigned long long)frame, dedup, (unsigned long long)live,
+                    (unsigned long long)(live * (uint64_t)sizeof(tex_t)),
+                    (unsigned long long)hits, (unsigned long long)misses);
+}
+
+void nvn_pin_stats_log(uint64_t frame) {
+    char line[256];
+    int dedup = pin_dedup_init();
+    pin_stats_line(line, sizeof line, frame, dedup,
+                   __atomic_load_n(&g_pin_live, __ATOMIC_RELAXED), __atomic_load_n(&g_pin_hits, __ATOMIC_RELAXED),
+                   __atomic_load_n(&g_pin_misses, __ATOMIC_RELAXED));
+    rt_log("%s", line);
+}
 
 static const tex_t *tex_pin(const NVNtexture *nt) {
     const tex_t *t = (const tex_t *)nt;
     if (!t) return NULL;
     uint64_t serial = t->serial;
     if (!serial) rt_fatal("nvn: a recording references the uninitialized texture object %p", (const void *)t);
+    int dedup = pin_dedup_init();
+    pin_val_key_t kb;
+    uint64_t sk = serial;
+    void *kp = &sk;
+    if (dedup) pin_val_key_init(&kb, t), kp = &kb;
     plat_mutex_lock_shared(&pin_lock);
-    const tex_t *r = nvn_hm_get(&pins, &serial);
+    const tex_t *r = nvn_hm_get(&pins, kp);
     plat_mutex_unlock_shared(&pin_lock);
-    if (r) return r;
+    if (r) {
+        __atomic_fetch_add(&g_pin_hits, 1, __ATOMIC_RELAXED);
+        return r;
+    }
     plat_mutex_lock(&pin_lock);
-    r = nvn_hm_get(&pins, &serial);
-    if (!r) {
+    r = nvn_hm_get(&pins, kp);
+    if (r) {
+        __atomic_fetch_add(&g_pin_hits, 1, __ATOMIC_RELAXED);
+    } else {
         tex_t *copy = malloc(sizeof *copy);
         if (!copy) rt_fatal("nvn: texture pin copy");
         *copy = *t;
-        nvn_hm_put(&pins, &serial, copy);
+        nvn_hm_put(&pins, kp, copy);
         r = copy;
+        __atomic_fetch_add(&g_pin_misses, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_pin_live, 1, __ATOMIC_RELAXED);
     }
     plat_mutex_unlock(&pin_lock);
     return r;
