@@ -62,6 +62,12 @@ int plat_random(void *out, size_t size) { (void)out; (void)size; abort(); }
 int plat_file_write_atomic(const char *path, const void *data, size_t size) {
     (void)path; (void)data; (void)size; abort();
 }
+int plat_fs_list(const char *dir, int (*cb)(const char *name, int kind, uint64_t size, void *ctx), void *ctx) {
+    (void)dir; (void)cb; (void)ctx; abort();
+}
+PlatFile *plat_fs_open(const char *path, int write, int *err) { (void)path; (void)write; (void)err; abort(); }
+void plat_file_close(PlatFile *f) { (void)f; abort(); }
+void plat_sleep_ms(uint32_t ms) { (void)ms; abort(); }
 int plat_exe_path(char *out, size_t cap) { (void)out; (void)cap; abort(); }
 int plat_file_exists(const char *path) { (void)path; abort(); }
 
