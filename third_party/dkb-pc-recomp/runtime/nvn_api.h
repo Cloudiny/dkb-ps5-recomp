@@ -76,7 +76,8 @@ uint64_t nvn_tex_view_offset(const tex_t *t, const view_t *v);
 // A command handle (what QueueSubmitCommands receives) points at a host copy of one recording: a flat sequence of
 // 8-byte-aligned records {op_hdr, payload}, OP_BEGIN first and OP_END last. Called recordings are inlined, or with
 // DKB_CALL_REF named by an OP_CALL record (p_jump, nested at most 6 deep); a copy holds no OP_JUMP. Texture pointers in payloads (p_set_rt, p_copy_b2t, p_copy_t2t, p_clear_tex) are
-// immutable host copies that live for the run, one per tex_t.serial. Deferred binds and pushes (payload src != 0)
+// immutable host copies that live for the run, one per tex_t.serial (with DKB_PIN_DEDUP, one per
+// distinct content: the key covers every field the back end reads, serial excluded). Deferred binds and pushes (payload src != 0)
 // hold the source data read at submit (nvn_submit_prepare). Payloads of the ops nvn_obj.h does not define:
 typedef struct { volatile uint32_t *val; uint32_t mode, value; } p_signal_event;   // OP_SIGNAL_EVENT; mode: NVNeventSignalMode
 typedef struct { uint64_t type, addr; } p_report_counter;  // OP_REPORT_COUNTER: NVNcounterType, NVNcounterData address
@@ -106,6 +107,10 @@ static inline const void *nvn_op_payload(const op_hdr *h) { return h + 1; }
 int nvn_handle_live(uint64_t handle);                      // 1 while the handle's copy exists (its control memory was
                                                            // not added again)
 int nvn_call_ref_on(void);                                 // DKB_CALL_REF: CallCommands may record OP_CALL (nvn_api_cmd.c)
+// Texture pin dedup (DKB_PIN_DEDUP, on by default on the PS5 build): pins are keyed by the texture's content instead
+// of its initialization serial, so the transient textures the game finalizes and initializes again each frame share
+// one host copy. vk_mem_census logs the live pins and the hit and miss counts every 1,800 frames.
+void nvn_pin_stats_log(uint64_t frame);
 uint32_t nvn_copy_refs(uint64_t handle);                   // tests: OP_CALL records naming a copy (DKB_CALL_REF)
 uint32_t nvn_copy_depth(uint64_t handle);                  // tests: the longest OP_CALL chain below a copy
 uint32_t nvn_copy_zombies(void);                           // tests: released copies still named or read
