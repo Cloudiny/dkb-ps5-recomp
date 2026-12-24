@@ -215,8 +215,11 @@ int gfx_spirv_lq_folded(const GfxShader *vs) {
     int s = __atomic_load_n(&state[i], __ATOMIC_RELAXED);
     if (!s) {
         uint64_t n = 0;
-        const uint32_t *w = gfx_shader_spirv(vs, &n);
-        s = w && spirv_lq_fold(w, n, lq_fold_rules[i].construct, NULL, NULL, NULL) == 1 ? 1 : 2;
+        int owned = 0;
+        const uint32_t *w = gfx_shader_spirv_acquire(vs, &n, &owned);
+        if (!w) return 0;
+        s = spirv_lq_fold(w, n, lq_fold_rules[i].construct, NULL, NULL, NULL) == 1 ? 1 : 2;
+        gfx_shader_spirv_release(w, owned);
         __atomic_store_n(&state[i], (int8_t)s, __ATOMIC_RELAXED);
         if (s == 2) rt_log("vk: vs origin %016llx: light-quad fold pattern not found; its draws stay skipped", (unsigned long long)lq_fold_rules[i].origin);
     }

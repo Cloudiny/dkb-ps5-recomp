@@ -1038,6 +1038,37 @@ void *plat_mem_alloc(size_t n) {
     return va;
 }
 
+/* A block of direct memory for data that is dropped whole. Unlike plat_mem_alloc it never falls back to flexible
+ * memory (NULL instead), is not cleared, and can be given back. phys is needed to free it. */
+void *dkb_ps5_dmem_block_alloc(size_t n, int64_t *phys) {
+    if (!phys || n == 0) {
+        return NULL;
+    }
+    int64_t limit = dmem_pool_limit();
+    size_t aligned = (size_t)align_up_u64((uint64_t)n, DKB_UNIT_64K);
+    if (limit <= 0 || aligned < n ||
+        sceKernelAllocateDirectMemory(0, limit, aligned, (size_t)DKB_UNIT_64K, PS5_KERNEL_DIRECT_TYPE_CPU, phys) != 0) {
+        return NULL;
+    }
+    void *va = NULL;
+    if (sceKernelMapDirectMemory(&va, aligned, DKB_HW_PROT_RW, 0, *phys, (size_t)DKB_UNIT_64K) == 0 && va) {
+        return va;
+    }
+    (void)sceKernelReleaseDirectMemory(*phys, aligned);
+    return NULL;
+}
+
+/* 1 when the memory went back to the system. The physical range is kept if the unmap fails: releasing memory that is
+ * still mapped would let someone else's data show through it. */
+int dkb_ps5_dmem_block_free(void *va, size_t n, int64_t phys) {
+    size_t aligned = (size_t)align_up_u64((uint64_t)n, DKB_UNIT_64K);
+    if (sceKernelMunmap(va, aligned) != 0 || sceKernelReleaseDirectMemory(phys, aligned) != 0) {
+        dkb_ps5_klog("[dkb-ps5][mem] dkb_ps5_dmem_block_free: block not returned\n");
+        return 0;
+    }
+    return 1;
+}
+
 int plat_mem_commit(uint64_t addr, size_t n) {
     int eager = (__atomic_load_n(&g_demand_commit, __ATOMIC_ACQUIRE) == 0);
     vm_lock();
