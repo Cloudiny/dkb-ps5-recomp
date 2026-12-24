@@ -111,6 +111,9 @@ int nvn_call_ref_on(void);                                 // DKB_CALL_REF: Call
 // of its initialization serial, so the transient textures the game finalizes and initializes again each frame share
 // one host copy. vk_mem_census logs the live pins and the hit and miss counts every 1,800 frames.
 void nvn_pin_stats_log(uint64_t frame);
+// The live recording copies, the released ones still read, the cached blocks, and what the copy marks released; logged
+// with the pins. The counts lag by up to 63 operations per recording thread.
+void nvn_copy_stats_log(uint64_t frame);
 uint32_t nvn_copy_refs(uint64_t handle);                   // tests: OP_CALL records naming a copy (DKB_CALL_REF)
 uint32_t nvn_copy_depth(uint64_t handle);                  // tests: the longest OP_CALL chain below a copy
 uint32_t nvn_copy_zombies(void);                           // tests: released copies still named or read
