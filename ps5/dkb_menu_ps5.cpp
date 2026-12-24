@@ -486,8 +486,8 @@ static void row_ps5_resolution(void) {
     static const char *const vals[] = {"1920x1080", "2560x1440", "3840x2160"};
     static const char *const names[] = {
         "1920x1080 (Full HD)",
-        "2560x1440 (QHD Default)",
-        "3840x2160 (4K Experimental)",
+        "2560x1440 (QHD Locked 60)",
+        "3840x2160 (4K FSR 3.1 Default)",
     };
     if (opt_choice_list("DKB_OUTPUT_RES", UI_MENU_OUTPUT_RES, vals, names, 3, UI_MENU_OUTPUT_RES_DESC)) {
         cfg_set("DKB_WINDOW_SIZE", cfg_value("DKB_OUTPUT_RES"));
@@ -740,8 +740,8 @@ static void reset_ps5_recommended_defaults(void) {
      * resetting NEVER exposes PC-only settings that could exhaust FMEM or panic RADV. */
     cfg_set("DKB_WINDOW_MODE", "fullscreen");
     cfg_set("DKB_FULLSCREEN", "1");
-    cfg_set("DKB_WINDOW_SIZE", "2560x1440");
-    cfg_set("DKB_OUTPUT_RES", "2560x1440");
+    cfg_set("DKB_WINDOW_SIZE", "3840x2160");
+    cfg_set("DKB_OUTPUT_RES", "3840x2160");
     cfg_set("DKB_SCENE_RES", "auto");
     cfg_set("DKB_UPSCALER", "fsr3");
     cfg_set("DKB_DLSS_MODE", "quality");

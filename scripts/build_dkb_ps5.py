@@ -1451,7 +1451,7 @@ def link_and_package(
         caps_data = json.loads(caps_path.read_text(encoding="utf-8"))
         ini_text = gen_ps5_dkb_ini.generate_dkb_ini(
             caps=caps_data,
-            res="2560x1440",
+            res="3840x2160",
             hz=60,
             frame_gen="off",
             storage_root=storage_root,

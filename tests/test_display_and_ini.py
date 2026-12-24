@@ -349,13 +349,13 @@ def test_gen_ps5_dkb_ini_cli_writes_file(tmp_path: Path) -> None:
 
 
 def test_ps5_default_ini_is_1440p_no_splash_and_menu_has_no_pc_controls() -> None:
-    """Verify PS5 default dkb.ini uses 2560x1440 + FPS Badge + splash=0 and minimalist 4-tab English PS5 menu."""
+    """Verify PS5 default dkb.ini uses 3840x2160 (4K FSR 3.1) + FPS Badge + splash=0 and minimalist 4-tab English PS5 menu."""
     gen_ini = _import_gen_ini()
     caps = json.loads(CAPS_JSON.read_text(encoding="utf-8"))
     ini_text = gen_ini.generate_dkb_ini(caps=caps)
     kv = _assert_valid_cfg_ini(ini_text)
-    assert kv["WINDOW_SIZE"] == "2560x1440"
-    assert kv["OUTPUT_RES"] == "2560x1440"
+    assert kv["WINDOW_SIZE"] == "3840x2160"
+    assert kv["OUTPUT_RES"] == "3840x2160"
     assert kv["PERF_OVERLAY"] == "fps"
     assert kv["SPLASH"] == "0"
     assert "3840x2160" in gen_ini.VALID_RES
@@ -373,7 +373,7 @@ def test_ps5_default_ini_is_1440p_no_splash_and_menu_has_no_pc_controls() -> Non
     assert "static_assert(sizeof(roboto_ttf) > 100000" in menu_cpp
     assert '"DKB_PIPE_SYNC", "0"' in menu_cpp
     assert '"DKB_SPLASH", "0"' in menu_cpp
-    assert "3840x2160 (4K Experimental)" in menu_cpp
+    assert "3840x2160 (4K FSR 3.1 Default)" in menu_cpp
     assert "ps5_hud_pos.txt" in menu_cpp
     assert "HUD_POS_TOP_CENTER" in menu_cpp
 

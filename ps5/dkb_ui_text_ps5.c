@@ -35,14 +35,14 @@ static const char *const kPs5TextEn[UI_TEXT_COUNT] = {
     [UI_MENU_OUTPUT_RES_DESC] =
         "Sets both the PS5 display resolution and the game render target.\n\n"
         "1920x1080 (Full HD): extra GPU headroom toward 60 FPS.\n"
-        "2560x1440 (QHD Default): balanced sharpness with AMD FSR 3.1.\n"
-        "3840x2160 (4K Experimental): maximum clarity at higher GPU load.",
+        "2560x1440 (QHD Locked 60): locked 60 FPS with AMD FSR 3.1.\n"
+        "3840x2160 (4K FSR 3.1 Default): 1440p internal upscaled to 4K via AMD FSR 3.1.",
     [UI_MENU_WIDE_RES] = "Output Resolution",
     [UI_MENU_WIDE_RES_DESC] =
         "Sets both the PS5 display resolution and the game render target.\n\n"
         "1920x1080 (Full HD): extra GPU headroom toward 60 FPS.\n"
-        "2560x1440 (QHD Default): balanced sharpness with AMD FSR 3.1.\n"
-        "3840x2160 (4K Experimental): maximum clarity at higher GPU load.",
+        "2560x1440 (QHD Locked 60): locked 60 FPS with AMD FSR 3.1.\n"
+        "3840x2160 (4K FSR 3.1 Default): 1440p internal upscaled to 4K via AMD FSR 3.1.",
 
     [UI_MENU_FPS_LIMIT] = "FPS Limit",
     [UI_MENU_DKB_FPS_LIMIT_DESC] =
@@ -200,7 +200,7 @@ static const char *const kPs5TextEn[UI_TEXT_COUNT] = {
     [UI_MENU_RESET] = "Reset to PS5 Recommended Defaults",
     [UI_MENU_RESET_DESC] =
         "Resets display, graphics, and control settings to the recommended PlayStation 5 defaults "
-        "(2560x1440, FPS Badge at Top Center, AMD FSR 3.1, 60 FPS, and safe RADV settings).",
+        "(3840x2160 4K FSR 3.1, FPS Badge at Top Center, 60 FPS, and safe RADV settings).",
     [UI_MENU_RESET_CONFIRM] = "Reset all settings to the recommended PlayStation 5 defaults?",
     [UI_MENU_RESET_YES] = "Reset Defaults",
     [UI_MENU_RESET_NO] = "Cancel",
