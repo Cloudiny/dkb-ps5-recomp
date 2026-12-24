@@ -16,7 +16,11 @@
 #include "platform/platform.h"
 
 #define RING_WORDS (1u << 21)   // 16 MiB: a part of a submission is ~1-2 MiB of packets in the town
+#ifdef DKB_PS5
+static uint64_t *ring;
+#else
 static uint64_t ring[RING_WORDS];
+#endif
 // head and tail each own a cache line: the recorder spins on head, so head must be written only when published and
 // share its line with nothing the producer writes per packet (put_h, unpub, RS_).
 typedef struct { _Alignas(64) volatile uint64_t v; } CacheLine;   // sizeof 64: nothing else shares the line
@@ -199,7 +203,12 @@ int rec_owns(VkCommandBuffer cb) { return rec_live && cb == rec_cb; }
 
 // A call whose packet no longer fits a capture without the recorder: spill ends the capture, and nothing reads the
 // ring, so the packet goes to solo and pub makes it into the command buffer at once, after what the spill made.
-static uint64_t solo[RING_WORDS / 4 + 1];
+#define SOLO_WORDS (RING_WORDS / 4 + 1)
+#ifdef DKB_PS5
+static uint64_t *solo;
+#else
+static uint64_t solo[SOLO_WORDS];
+#endif
 static VkCommandBuffer solo_cb;
 static uint32_t solo_op;
 
@@ -210,6 +219,12 @@ static void *put(uint32_t op, size_t bytes) {
         spill();
         if (alone) {
             if (n > RING_WORDS / 4) rt_fatal("vk_rec: a packet of %llu bytes", (unsigned long long)bytes);
+#ifdef DKB_PS5
+            if (!solo) {
+                solo = plat_mem_alloc((size_t)SOLO_WORDS * sizeof(uint64_t));
+                if (!solo) rt_fatal("vk_rec: out of memory for solo spill buffer");
+            }
+#endif
             solo_cb = alone, solo_op = op;
             return &solo[1];
         }
@@ -275,6 +290,15 @@ void rec_begin(VkCommandBuffer cb) {
         // players on three GPU generations: a Radeon 610M (#84), a ROG Xbox Ally X (#155) and an RX 9070 XT (#142).
         // RADV keeps the recorder: its hangs (#122, #204) were not tested with it off.
         mode = rt_knob("VK_RECORDER", vk_caps.amd && !vk_caps.radv ? "0" : "1");
+#ifdef DKB_PS5
+        if (mode) {
+            if (!ring) ring = plat_mem_alloc((size_t)RING_WORDS * sizeof(uint64_t));
+            if (!ring) {
+                rt_log("vk_rec: ring allocation failed: the replay makes its Vulkan calls itself");
+                mode = 0;
+            }
+        }
+#endif
         if (mode) {
             rec_batch = cfg_int("DKB_REC_BATCH");
             if (rec_batch < 0) rec_batch = 0;
