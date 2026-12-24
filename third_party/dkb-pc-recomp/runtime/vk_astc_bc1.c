@@ -16,9 +16,10 @@
 // and img->format and through io_alloc, out_format and io_bc to the parts of the entry outside VkTexImage.
 // 0 and nothing changed when the entry is not an ASTC image kept as BC (*io_bc 0), or the image cannot be made
 // again: not a 2D single-sample image, one bound into pool memory, one with no memory of its own, or no memory
-// for the new image.
+// for the new image. io_alloc_bytes is where the caller keeps the entry's memory size: it gets the new image's.
 static int vk_astc_bc_remake(VkTexImage *img, VkImageCreateFlags flags, VkImageUsageFlags usage, int srgb,
-                             int to_bc1, VmaAllocation *io_alloc, VkFormat *out_format, uint8_t *io_bc) {
+                             int to_bc1, VmaAllocation *io_alloc, VkFormat *out_format, uint8_t *io_bc,
+                             uint64_t *io_alloc_bytes) {
     static volatile int32_t n_to_bc1, n_to_bc3, n_failed;
     VkCtx *c = vk_ctx();
     if (!*io_bc || !c || img->type != VK_IMAGE_TYPE_2D || img->samples != 1) return 0;
@@ -32,8 +33,9 @@ static int vk_astc_bc_remake(VkTexImage *img, VkImageCreateFlags flags, VkImageU
                             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
     VkImage new_img;
     VmaAllocation new_alloc;
-    VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
-    if (vmaCreateImage(c->vma, &ci, &ai, &new_img, &new_alloc, NULL) != VK_SUCCESS) {
+    VmaAllocationInfo ai = {0};
+    VmaAllocationCreateInfo aci = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+    if (vmaCreateImage(c->vma, &ci, &aci, &new_img, &new_alloc, &ai) != VK_SUCCESS) {
         int32_t k = __atomic_add_fetch(&n_failed, 1, __ATOMIC_RELAXED);
         if (k <= 4)
             rt_log("vk: ASTC texture %#llx %ux%u: its image could not be made again as %s; it stays as it is",
@@ -46,6 +48,7 @@ static int vk_astc_bc_remake(VkTexImage *img, VkImageCreateFlags flags, VkImageU
     vk_defer_image(img->image, *io_alloc);
     img->image = new_img, img->format = f;
     *io_alloc = new_alloc, *out_format = f, *io_bc = (uint8_t)(to_bc1 ? 2 : 1);
+    if (io_alloc_bytes) *io_alloc_bytes = ai.size;
     int32_t k = __atomic_add_fetch(to_bc1 ? &n_to_bc1 : &n_to_bc3, 1, __ATOMIC_RELAXED);
     if (k <= 4 || (k & (k - 1)) == 0)
         rt_log("vk: ASTC texture %#llx %ux%u x%u: %s (%d opaque textures kept as BC1, %d back to BC3; "
@@ -77,10 +80,10 @@ void vk_astc_bc_scan(AstcOpaqueScan *s, const uint8_t *p, uint64_t n) {
 // again, so its owner transitions it and uploads every level and layer into it.
 int vk_astc_bc_choice(VkTexImage *img, VkImageCreateFlags flags, VkImageUsageFlags usage, int srgb,
                       const AstcOpaqueScan *s, VmaAllocation *io_alloc, VkFormat *out_format, uint8_t *io_bc,
-                      uint8_t *io_settled) {
+                      uint8_t *io_settled, uint64_t *io_alloc_bytes) {
     int was = *io_bc, choice = astc_bc_choice(was, s), remade = 0;
     if (choice != ASTC_BC_KEEP) remade = vk_astc_bc_remake(img, flags, usage, srgb, choice == ASTC_BC_TO_BC1,
-                                                     io_alloc, out_format, io_bc);
+                                                     io_alloc, out_format, io_bc, io_alloc_bytes);
     if (astc_bc_settled(was, choice, remade, s)) *io_settled = 1;
     return remade;
 }
@@ -91,9 +94,10 @@ int vk_astc_bc_choice(VkTexImage *img, VkImageCreateFlags flags, VkImageUsageFla
 // caller writes. bc_settled is set on the entry when the texture is to stay BC3 for good and its blocks are not
 // counted again.
 int vk_astc_bc3(VkTexImage *img, VkImageCreateFlags flags, VkImageUsageFlags usage, int srgb,
-                VmaAllocation *io_alloc, VkFormat *out_format, uint8_t *io_bc, uint8_t *io_settled) {
+                VmaAllocation *io_alloc, VkFormat *out_format, uint8_t *io_bc, uint8_t *io_settled,
+                uint64_t *io_alloc_bytes) {
     if (*io_bc != 2) return 1;   // not an ASTC image kept as BC1: it is already what the caller wants
-    if (!vk_astc_bc_remake(img, flags, usage, srgb, 0, io_alloc, out_format, io_bc)) return 0;
+    if (!vk_astc_bc_remake(img, flags, usage, srgb, 0, io_alloc, out_format, io_bc, io_alloc_bytes)) return 0;
     *io_settled = 1;
     return 1;
 }

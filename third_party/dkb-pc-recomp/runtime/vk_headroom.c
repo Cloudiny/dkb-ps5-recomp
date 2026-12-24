@@ -56,7 +56,9 @@ const VmaDeviceMemoryCallbacks *vk_headroom_callbacks(void) {
 
 static VkDeviceSize block_size(const VkCtx *c, uint32_t type) {
     VkDeviceSize heap = c->mem_props.memoryHeaps[c->mem_props.memoryTypes[type].heapIndex].size;
-    return heap <= HR_SMALL_HEAP ? heap / 8 : 256ull << 20;   // VMA's default preferredLargeHeapBlockSize
+    if (heap <= HR_SMALL_HEAP) return heap / 8;
+    VkDeviceSize pick = vk_vma_block_bytes();   // the allocator's preferredLargeHeapBlockSize (vk_device.c)
+    return pick ? pick : 256ull << 20;          // VMA's default, when DKB_VMA_BLOCK_MB is 0 or unset
 }
 
 static int room(const VkCtx *c, uint32_t type, VkDeviceSize block) {

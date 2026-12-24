@@ -500,6 +500,9 @@ int vk_mem_vram(uint64_t *used, uint64_t *budget, int *exact);
 // VRAM headroom (vk_headroom.c): the VMA callbacks that see new device memory, and the thread that allocates the next
 // block of each memory type in use ahead of the render thread.
 const VmaDeviceMemoryCallbacks *vk_headroom_callbacks(void);
+// The VMA's block size for large heaps in bytes (DKB_VMA_BLOCK_MB, vk_device.c): 0 = the VMA's default. The allocator
+// and vk_headroom.c's block_size both use it.
+VkDeviceSize vk_vma_block_bytes(void);
 void vk_headroom_start(void);
 void vk_headroom_stop(void);   // before vmaDestroyAllocator
 int vk_mem_resolve(uint64_t addr, uint64_t size, VkMemSpan *out);   // 1 when all of [addr, addr+size) is backed
@@ -624,18 +627,22 @@ typedef struct VkTexImage {
 // change a write into a BC1 image needs. Each takes what it needs from the entry and puts what it changes back:
 // the new memory through io_alloc, the new format through out_format, the kind the entry is kept in through
 // io_bc, the "stay as it is for good" flag through io_settled; the image itself and its format go to img->image
-// and img->format. Each returns 1 when the caller may go on with the image and 0 when it could not be made again:
+// and img->format, and the new image's memory size through io_alloc_bytes (the released-texture cap, vk_texture.c).
+// Each returns 1 when the caller may go on with the image and 0 when it could not be made again:
 // not a 2D single-sample one, one bound into pool memory, one with no memory of its own, or no memory for the new
 // image. A new image holds nothing and is in VK_IMAGE_LAYOUT_UNDEFINED: its owner transitions it, uploads every
 // level and layer into it and bumps the generation the descriptor memos look it up by.
 int vk_astc_bc_kinds(int agpu, uint8_t astc_bc, const VkTexImage *img, VmaAllocation alloc,
                      VmaAllocation bound_to, uint8_t bc_settled);
 void vk_astc_bc_scan(AstcOpaqueScan *s, const uint8_t *p, uint64_t n);
+// The image's own memory changes size when its image is made again as BC1 or BC3: through io_alloc_bytes the caller
+// hands over where its entry keeps the size and gets it updated with the new image's (NULL leaves it alone).
 int vk_astc_bc_choice(VkTexImage *img, VkImageCreateFlags flags, VkImageUsageFlags usage, int srgb,
                       const AstcOpaqueScan *s, VmaAllocation *io_alloc, VkFormat *out_format, uint8_t *io_bc,
-                      uint8_t *io_settled);
+                      uint8_t *io_settled, uint64_t *io_alloc_bytes);
 int vk_astc_bc3(VkTexImage *img, VkImageCreateFlags flags, VkImageUsageFlags usage, int srgb,
-                VmaAllocation *io_alloc, VkFormat *out_format, uint8_t *io_bc, uint8_t *io_settled);
+                VmaAllocation *io_alloc, VkFormat *out_format, uint8_t *io_bc, uint8_t *io_settled,
+                uint64_t *io_alloc_bytes);
 // fb_learned is set by the replay thread (vk_exec_draw.c feedback_prepare) while the helper threads (vk_spec.h) read
 // it for the draws they translate and the passes they begin, so it is loaded and stored atomically. A helper part that
 // read it before the store is dropped: the store is followed by vk_spec_world_changed.
@@ -719,6 +726,8 @@ void vk_texture_stats(uint64_t *images, uint64_t *uploads, uint64_t *reuploads);
 // (images not bound into pool memory).
 typedef struct { uint64_t live, released, own_live, own_released, bytes_live, bytes_released; } VkTexCensus;
 void vk_texture_census(VkTexCensus *s);
+typedef struct { uint64_t released_b, cap_b, dropped_n, dropped_b; } VkTexCapStats;
+void vk_tex_cap_stats(VkTexCapStats *out);           // the released-texture cap (DKB_TEX_RELEASED_MB)
 void vk_texture_shutdown(void);                     // vk_mem_shutdown calls it
 void vk_texture_new_submit(void);                   // a queue submit starts: draw bindings check storage again
 uint32_t vk_texture_epoch(void);                    // the write-watch snapshot epoch vk_texture_new_submit started
