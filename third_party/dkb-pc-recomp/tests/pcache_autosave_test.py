@@ -7,6 +7,7 @@ Compiles the real autosave_once with a fake clock, fake pipeline counts and a fa
 4. DKB_PCACHE_QUIET=0 saves at the first tick past 20 s, as before.
 5. A save the cache gate refused (pipeline_save(1) returns 0) is retried at the next tick.
 6. GPL stage libraries built into the cache count as builds: a stream of them alone holds the save back.
+7. DKB_PCACHE_EVERY sets the least time between saves; without it the PS5 build waits 300 s.
 """
 import argparse
 import os
@@ -31,7 +32,10 @@ HEAD = r'''
 static uint64_t fake_now;
 static uint64_t plat_now_ms(void) { return fake_now; }
 static const char *fake_quiet;
-static const char *cfg_get(const char *name) { return !strcmp(name, "DKB_PCACHE_QUIET") ? fake_quiet : NULL; }
+static const char *fake_every;
+static const char *cfg_get(const char *name) {
+    return !strcmp(name, "DKB_PCACHE_QUIET") ? fake_quiet : !strcmp(name, "DKB_PCACHE_EVERY") ? fake_every : NULL;
+}
 static void rt_log(const char *fmt, ...) { (void)fmt; }
 enum { LIB_VI, LIB_PR, LIB_FS, LIB_FO };
 static struct { int ready; int lock; struct { uint64_t lib_n[4]; } g; } P = {.ready = 1};
@@ -87,6 +91,15 @@ int main(int argc, char **argv) {
         run(130000, 0, 0);
         CHECK(saves == 2 && save_at[1] == 123000, "second save at %llu, %d saves", (unsigned long long)save_at[1],
               saves);
+    } else if (!strcmp(mode, "every") || !strcmp(mode, "ps5")) {
+        if (!strcmp(mode, "every")) fake_every = "60";
+        uint64_t gap = fake_every ? 60000 : 300000;
+        fake_now = 1000000;   // past the longest gap, so the first save waits only for the quiet period
+        run(1000000, 1000000, 1000001);
+        run(1010000, 1008000, 1008001);
+        run(1400000, 0, 0);
+        CHECK(saves == 2 && save_at[0] == 1003000 && save_at[1] == 1003000 + gap, "saves at %llu, %llu (%d)",
+              (unsigned long long)save_at[0], (unsigned long long)save_at[1], saves);
     } else if (!strcmp(mode, "zero")) {
         fake_quiet = "0";
         run(100000, 100000, 100001);
@@ -130,17 +143,19 @@ class PcacheAutosaveTest(unittest.TestCase):
         src = work / 'pcache_autosave_harness.c'
         cls.exe = work / ('pcache_autosave_harness.exe' if os.name == 'nt' else 'pcache_autosave_harness')
         src.write_text(HEAD + extract_function(text, 'autosave_once') + TAIL, encoding='utf-8')
-        res = subprocess.run([find_cc(cls.cc), '-std=gnu11', '-O2', '-Wall', '-Wextra', str(src), '-o', str(cls.exe)],
-                             capture_output=True, text=True)
-        if res.returncode:
-            raise AssertionError(f'compile failed:\n{res.stderr}')
+        cls.exe_ps5 = cls.exe.with_name('ps5_' + cls.exe.name)
+        for exe, flags in ((cls.exe, []), (cls.exe_ps5, ['-DDKB_PS5'])):
+            res = subprocess.run([find_cc(cls.cc), '-std=gnu11', '-O2', '-Wall', '-Wextra', *flags, str(src), '-o', str(exe)],
+                                 capture_output=True, text=True)
+            if res.returncode:
+                raise AssertionError(f'compile failed:\n{res.stderr}')
 
     @classmethod
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def scenario(self, mode):
-        run = subprocess.run([str(self.exe), mode], capture_output=True, text=True, timeout=15)
+    def scenario(self, mode, exe=None):
+        run = subprocess.run([str(exe or self.exe), mode], capture_output=True, text=True, timeout=15)
         self.assertEqual(run.returncode, 0, f'{mode}: {run.stderr}')
 
     def test_save_waits_for_a_quiet_period(self):
@@ -160,6 +175,13 @@ class PcacheAutosaveTest(unittest.TestCase):
 
     def test_stage_libraries_count_as_builds(self):
         self.scenario('libs')
+
+    def test_every_sets_the_least_time_between_saves(self):
+        self.scenario('every')
+        self.scenario('every', self.exe_ps5)
+
+    def test_ps5_saves_stay_five_minutes_apart(self):
+        self.scenario('ps5', self.exe_ps5)
 
 
 if __name__ == '__main__':

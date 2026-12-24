@@ -4109,7 +4109,7 @@ static int pipeline_save(int try_only) {
 // The exit's save. Under the cache gate (pcache_gate_on, Intel's Windows driver) the copy waits for every build in
 // flight, and one pipeline library there took 148 s: Quit game left the game running that long (#3), as the exit
 // watchdog only starts after the saves (gfx_window.c gfx_exit_release). So the copy is tried for 5 s without blocking
-// new builds, then left: the cache file keeps what the last autosave (every 20 s) wrote, and the keys are flushed by
+// new builds, then left: the cache file keeps what the last autosave (DKB_PCACHE_EVERY) wrote, and the keys are flushed by
 // each try. Without the gate the first try copies at once, as before.
 void vk_pipeline_save(void) {
     plat_xchg32(&LB.stop, 1);
@@ -4122,7 +4122,10 @@ void vk_pipeline_save(void) {
 }
 
 // The game never shuts the device down (boot.c and the window end the process), so the cache is saved while it
-// runs: at most every 20 s, and only after new pipelines were built. New pipeline keys are appended every 2 s.
+// runs: at most every DKB_PCACHE_EVERY seconds (default 20, 300 on the PS5), and only after new pipelines were built.
+// On the PS5 the file is about 79 MiB, and reads made while it is written wait for it, the SPIR-V read back by
+// gfx_shader_spirv_acquire among them. A process that dies before a save loses compiled code only: the pipeline keys are
+// kept, and the next start builds those pipelines again. New pipeline keys are appended every 2 s.
 // The save also waits until nothing was built into the cache for DKB_PCACHE_QUIET ms (default 3000; 0 saves as soon as
 // something was), or for 2 minutes after the first build since the last save. vkGetPipelineCacheData holds the
 // driver's lock on the cache while it copies it (75-100 ms for 157-181 MiB on NVIDIA's Linux driver), and a build into
@@ -4133,7 +4136,7 @@ void vk_pipeline_save(void) {
 // the ones vk_pipeline_stats counts, come later at low priority.
 static void autosave_once(void) {
     static uint64_t last_n, last_ms, last_keys, seen_n, seen_ms, burst_ms;
-    static int quiet = -1;
+    static int quiet = -1, every;
     if (!P.ready) return;
     uint64_t now = plat_now_ms();
     if (*(volatile uint32_t *)&K.pend_n && now - last_keys >= 2000) last_keys = now, keys_flush();
@@ -4147,6 +4150,13 @@ static void autosave_once(void) {
         const char *e = cfg_get("DKB_PCACHE_QUIET");
         quiet = e && *e ? atoi(e) : 3000;
         if (quiet < 0) quiet = 0;
+#ifdef DKB_PS5
+        every = 300;
+#else
+        every = 20;
+#endif
+        const char *ev = cfg_get("DKB_PCACHE_EVERY");
+        if (ev && atoi(ev) > 0) every = atoi(ev) < 3600 ? atoi(ev) : 3600;
         if (quiet != 3000)
             rt_log("vk_pipeline: the cache autosave waits %d ms without a new pipeline or stage library (DKB_PCACHE_QUIET)", quiet);
     }
@@ -4154,7 +4164,7 @@ static void autosave_once(void) {
         if (!burst_ms) burst_ms = now;   // the first build since the last save
         seen_n = n, seen_ms = now;
     }
-    if (now - last_ms < 20000 || n == last_n) return;
+    if (now - last_ms < (uint64_t)every * 1000 || n == last_n) return;
     if (now - seen_ms < (uint64_t)quiet && now - burst_ms < 120000) return;
     if (!pipeline_save(1)) return;   // a build is in flight under the cache gate; retry on the next tick
     last_n = n, last_ms = now, burst_ms = 0;
