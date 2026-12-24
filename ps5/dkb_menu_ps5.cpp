@@ -508,49 +508,7 @@ static void row_ps5_fps_limit(void) {
         names[N - 1] = disp;
     }
     if (!rt_game_version && !frame_step_realtime()) opt_disable_next(UI_MENU_FPS_NEEDS_REALTIME);
-    bool is_60hz = hz <= 0.0 || hz < 90.0;
-    bool fg_on = strcmp(cfg_value("DKB_FRAME_GEN"), "off") != 0;
-    int lim_v = atoi(cfg_value("DKB_FPS_LIMIT"));
-    const char *note = (fg_on && is_60hz && lim_v != 30) ? menu_text((UiTextId)PS5_UI_FG_LIMIT_WARN) : nullptr;
-    opt_choice_list("DKB_FPS_LIMIT", UI_MENU_FPS_LIMIT, vals, names, N, UI_MENU_DKB_FPS_LIMIT_DESC, -1, note);
-}
-
-static void row_ps5_frame_gen(void) {
-    static const char *const vals[] = {"off", "2x"};
-    const char *names[] = {menu_text(UI_MENU_OFF), menu_text(UI_MENU_FRAME_GEN_2X)};
-    const char *cur_v = cfg_value("DKB_FRAME_GEN");
-    int cur = strcmp(cur_v, "off") ? 1 : 0;
-    double hz = gfx_window_refresh_hz();
-    bool is_60hz = hz <= 0.0 || hz < 90.0;
-    int lim_v = atoi(cfg_value("DKB_FPS_LIMIT"));
-    const char *note = nullptr;
-    if (cur == 0) {
-        note = menu_text((UiTextId)PS5_UI_FG_OFF_NOTE);
-    } else if (is_60hz && lim_v != 30) {
-        note = menu_text((UiTextId)PS5_UI_FG_LIMIT_WARN);
-    } else if (is_60hz) {
-        note = menu_text(UI_MENU_FRAME_GEN_VSYNC);
-    }
-    if (opt_choice_list("DKB_FRAME_GEN", UI_MENU_FRAME_GEN, vals, names, 2, UI_MENU_FRAME_GEN_DESC, cur, note)) {
-        const char *next = cfg_value("DKB_FRAME_GEN");
-        if (strcmp(next, "off") != 0) {
-            cfg_set("DKB_FRAME_GEN_BY", "fsr3");
-            cfg_set("DKB_VK_PRESENT", "mailbox");
-            const char *lim = cfg_value("DKB_FPS_LIMIT");
-            int next_lim = atoi(lim);
-            if (is_60hz) {
-                if (next_lim != 30) cfg_set("DKB_FPS_LIMIT", "30");
-            } else if (!*lim || !strcmp(lim, "display") || next_lim > 60) {
-                cfg_set("DKB_FPS_LIMIT", "60");
-            }
-            opt_save_soon();
-        } else {
-            if (atoi(cfg_value("DKB_FPS_LIMIT")) == 30) {
-                cfg_set("DKB_FPS_LIMIT", "60");
-            }
-            opt_save_soon();
-        }
-    }
+    opt_choice_list("DKB_FPS_LIMIT", UI_MENU_FPS_LIMIT, vals, names, N, UI_MENU_DKB_FPS_LIMIT_DESC, -1, nullptr);
 }
 
 static void row_ps5_hud_position(float scale) {
@@ -595,10 +553,6 @@ static void tab_display(float scale) {
     if (settings_section(UI_MENU_FRAME_RATE_GROUP, "frame_rate")) {
         row_ps5_fps_limit();
         opt_toggle("DKB_REALTIME", UI_MENU_DKB_REALTIME, UI_MENU_DKB_REALTIME_DESC);
-        /* Note: PS5 wsi_common_videoout only exposes VK_PRESENT_MODE_FIFO_KHR (hardware VSync);
-         * 2x AMD FSR 3.1 Frame Generation runs directly over FIFO via staged runtime pacing
-         * (30->60 FPS @ 60 Hz or up to 60->120 FPS @ 120 Hz). */
-        row_ps5_frame_gen();
         static const char *const replay_vals[] = {"0", "2", "3", "4"};
         const char *replay_names[] = {
             menu_text((UiTextId)PS5_UI_REPLAY_SAFE_DEFAULT),
@@ -799,15 +753,13 @@ static void reset_ps5_recommended_defaults(void) {
     cfg_set("DKB_WINDOW_FILTER", "fsr1");
     cfg_set("DKB_SHARPNESS", "80");
     cfg_set("DKB_SMAA", "fxaa");
-    cfg_set("DKB_DRAW_DISTANCE", "75");
+    cfg_set("DKB_DRAW_DISTANCE", "100");
     cfg_set("DKB_ZSTD_NATIVE", "1");
     cfg_set("DKB_FOV", "100");
-    double hz = gfx_window_refresh_hz();
-    bool is_60hz = hz <= 0.0 || hz < 90.0;
-    cfg_set("DKB_FRAME_GEN", "2x");
-    cfg_set("DKB_FRAME_GEN_BY", "fsr3");
-    cfg_set("DKB_VK_PRESENT", "mailbox");
-    cfg_set("DKB_FPS_LIMIT", is_60hz ? "30" : "60");
+    cfg_set("DKB_FRAME_GEN", "off");
+    cfg_set("DKB_FRAME_GEN_BY", "builtin");
+    cfg_set("DKB_VK_PRESENT", "fifo");
+    cfg_set("DKB_FPS_LIMIT", "60");
     cfg_set("DKB_REALTIME", "1");
     cfg_set("DKB_HIGHFPS_FIX", "1");
     cfg_set("DKB_PERF_OVERLAY", "fps");
@@ -832,6 +784,7 @@ static void reset_ps5_recommended_defaults(void) {
     cfg_set("DKB_PS5_LOCK_WAKE_ONE", "1");
     cfg_set("DKB_PS5_COMMIT_BATCH_KIB", "256");
     cfg_set("DKB_PS5_CCX_PIN", "1");
+    cfg_set("DKB_PS5_CFG_VER", "2");
     cfg_set("DKB_WB_AHEAD", "1");
     cfg_set("DKB_MUTEX_SPIN", "0");
     cfg_set("DKB_GPL", "0");

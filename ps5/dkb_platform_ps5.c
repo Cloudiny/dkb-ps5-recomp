@@ -170,15 +170,28 @@ static void ps5_configure_stdio_once(const char *root) {
     __atomic_store_n(&g_stdio_state, 2, __ATOMIC_RELEASE);
 }
 
-/* Seed writable <data_root>/dkb.ini once from /app0/dkb.ini when running from a .ffpkg. */
+/* Seed or migrate writable <data_root>/dkb.ini once from /app0/dkb.ini.
+ * Versioned via ps5_cfg_ver so upgrades from older releases (< 2) replace stale configs
+ * (backing up the previous file to dkb.ini.bak) without ever overwriting user changes on
+ * subsequent boots once ps5_cfg_ver >= DKB_PS5_CFG_VER_CURRENT. */
+#define DKB_PS5_CFG_VER_CURRENT 2
+
 static void ps5_seed_ini_from_app0(const char *root) {
     if (!root || !*root) {
         return;
     }
     char dst_ini[320];
     snprintf(dst_ini, sizeof(dst_ini), "%s/dkb.ini", root);
-    if (ps5_path_readable(dst_ini)) {
-        return;
+    int existed = ps5_path_readable(dst_ini);
+    int old_ver = 0;
+    if (existed) {
+        char ver_buf[32] = {0};
+        if (ps5_read_ini_key(dst_ini, "ps5_cfg_ver", ver_buf, sizeof(ver_buf))) {
+            old_ver = atoi(ver_buf);
+        }
+        if (old_ver >= DKB_PS5_CFG_VER_CURRENT) {
+            return;
+        }
     }
     const char *src_ini = "/app0/dkb.ini";
     int sfd = open(src_ini, O_RDONLY | O_CLOEXEC);
@@ -220,13 +233,26 @@ static void ps5_seed_ini_from_app0(const char *root) {
         ok = 0;
     }
     close(sfd);
-    if (ok && rename(tmp_ini, dst_ini) == 0) {
-        char msg[384];
-        snprintf(msg, sizeof(msg), "[dkb-ps5] seeded %s from %s\n", dst_ini, src_ini);
-        dkb_ps5_klog(msg);
-    } else {
-        (void)unlink(tmp_ini);
+    if (ok) {
+        if (existed) {
+            char bak_ini[360];
+            snprintf(bak_ini, sizeof(bak_ini), "%s/dkb.ini.bak", root);
+            (void)rename(dst_ini, bak_ini);
+        }
+        if (rename(tmp_ini, dst_ini) == 0) {
+            char msg[448];
+            if (existed) {
+                snprintf(msg, sizeof(msg),
+                         "[dkb-ps5] migrated stale %s (ps5_cfg_ver %d -> %d; backup at %s/dkb.ini.bak)\n",
+                         dst_ini, old_ver, DKB_PS5_CFG_VER_CURRENT, root);
+            } else {
+                snprintf(msg, sizeof(msg), "[dkb-ps5] seeded %s from %s\n", dst_ini, src_ini);
+            }
+            dkb_ps5_klog(msg);
+            return;
+        }
     }
+    (void)unlink(tmp_ini);
 }
 
 const char *dkb_ps5_data_root(void) {

@@ -99,8 +99,10 @@ def test_stage_appdir_hygiene_and_desktop(tmp_path: Path) -> None:
     cfg = json.loads((share_root / "port_config.json").read_text(encoding="utf-8"))
     assert cfg["has_gui"] is False
     assert cfg["headless"] is True
-    assert cfg["supports_framegen"] is True
+    assert cfg["supports_framegen"] is False
     assert cfg["default_res"] == "2560x1440"
+    assert cfg["default_upscaler"] == "fsr3"
+    assert cfg["default_render_res"] == "1707x960"
     assert cfg["default_fps_cap"] == 60
     assert cfg["default_framegen"] == "off"
     assert cfg["default_fps_hud"] is True

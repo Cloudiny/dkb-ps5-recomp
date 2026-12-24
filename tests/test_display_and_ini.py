@@ -263,9 +263,10 @@ def test_gen_ps5_dkb_ini_variants_are_valid_for_cfg_c(
     assert kv["PS5_LOCK_WAKE_ONE"] == "1"
     assert kv["PS5_COMMIT_BATCH_KIB"] == "256"
     assert kv["PS5_CCX_PIN"] == "1"
+    assert kv["PS5_CFG_VER"] == "2"
     assert kv["WB_AHEAD"] == "1"
     assert kv["ZSTD_NATIVE"] == "1"
-    assert kv["DRAW_DISTANCE"] == "75"
+    assert kv["DRAW_DISTANCE"] == "100"
     assert kv["SMAA"] == "fxaa"
     assert kv["ASTC_BC"] == "1"
     assert kv["ASTC_BC1"] == "1"
@@ -416,8 +417,11 @@ def test_ps5_default_ini_is_1440p_no_splash_and_menu_has_no_pc_controls() -> Non
     assert "int vk_splash_hold(" in splash_c
     assert "return 0;" in splash_c
 
-    # PS5 FrameGen 2x is restored over FIFO via staged runtime overrides; Mailbox UI toggle remains omitted
-    assert "row_ps5_frame_gen" in menu_cpp
+    # Native 60 FPS on PS5: FrameGen toggle and Mailbox UI toggle remain omitted from the PS5 menu
+    assert "row_ps5_frame_gen" not in menu_cpp
+    assert 'cfg_set("DKB_FRAME_GEN", "off")' in menu_cpp
+    assert 'cfg_set("DKB_DRAW_DISTANCE", "100")' in menu_cpp
+    assert 'cfg_set("DKB_PS5_CFG_VER", "2")' in menu_cpp
     assert 'opt_choice_list("DKB_VK_PRESENT"' not in menu_cpp
 
     display_c = (PROJECT_ROOT / "ps5" / "dkb_display_ps5.c").read_text(encoding="utf-8")
@@ -463,7 +467,7 @@ def test_ps5_default_ini_is_1440p_no_splash_and_menu_has_no_pc_controls() -> Non
         'cfg_set("DKB_PS5_COMMIT_BATCH_KIB", "256")',
         'cfg_set("DKB_PS5_CCX_PIN", "1")',
         'cfg_set("DKB_WB_AHEAD", "1")',
-        'cfg_set("DKB_DRAW_DISTANCE", "75")',
+        'cfg_set("DKB_DRAW_DISTANCE", "100")',
         'cfg_set("DKB_SMAA", "fxaa")',
         'cfg_set("DKB_ZSTD_NATIVE", "1")',
     ):
