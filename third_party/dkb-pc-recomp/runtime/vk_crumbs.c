@@ -25,7 +25,12 @@ static volatile uint32_t *words;   // 0 and 1: the newest crumb reached and fini
 enum { BIND_RING = 1 << 16, BIND_VALID = 1 << 28 };
 static int bind_on;
 static uint32_t bind_n;
-static struct { uint32_t seq; VkPipeline pipe; uint64_t stage[3]; } bind_ring[BIND_RING];
+typedef struct { uint32_t seq; VkPipeline pipe; uint64_t stage[3]; } BindRingEnt;
+#ifdef DKB_PS5
+static BindRingEnt *bind_ring;
+#else
+static BindRingEnt bind_ring[BIND_RING];
+#endif
 
 // NVIDIA (VK_NV_device_diagnostic_checkpoints, DKB_GPU_CHECKPOINTS=1): every pipeline bind sets a checkpoint whose marker
 // is the VkPipeline; after a device loss the queue reports the checkpoints the GPU reached. The registry maps a pipeline
@@ -52,7 +57,11 @@ static uint32_t cp_slot(const void *p) { return (uint32_t)(((uint64_t)(uintptr_t
 // runs on driver threads, so one spinlock guards both; the device-lost report only try-locks it.
 enum { AB_LIVE = 1 << 17, AB_UNBINDS = 8192 };
 typedef struct { uint64_t seq, base, size, handle; uint32_t flags, type; } AbEvent;   // seq 0 marks a free slot
+#ifdef DKB_PS5
+static AbEvent *ab_live;
+#else
 static AbEvent ab_live[AB_LIVE];
+#endif
 static AbEvent ab_unb[AB_UNBINDS];
 static uint64_t ab_n, ab_nlive, ab_dropped, ab_nunb;   // events seen, live entries, binds not stored, unbinds seen
 static volatile int ab_lock;
@@ -64,6 +73,7 @@ static void ab_release(void) { __atomic_store_n(&ab_lock, 0, __ATOMIC_RELEASE); 
 
 // Caller holds the lock.
 static void ab_bind(const AbEvent *e) {
+    if (!ab_live) return;
     if (ab_nlive >= AB_LIVE - 1) { ab_dropped++; return; }   // keep one slot free so probes terminate
     uint32_t i = ab_home(e->base);
     while (ab_live[i].seq) i = (i + 1) & (AB_LIVE - 1);
@@ -72,6 +82,7 @@ static void ab_bind(const AbEvent *e) {
 }
 
 static void ab_unbind(const AbEvent *e) {
+    if (!ab_live) return;
     uint32_t i = ab_home(e->base), hit = AB_LIVE;
     for (; ab_live[i].seq; i = (i + 1) & (AB_LIVE - 1)) {
         if (ab_live[i].base != e->base) continue;
@@ -125,9 +136,9 @@ static void ab_print(const char *why, const AbEvent *e, uint64_t a) {
 }
 
 void vk_crumbs_report_address(uint64_t a) {
-    if (!ab_messenger) return;
+    if (!ab_messenger || !ab_live) return;
     // The device is lost, but a driver thread may still hold the lock (or have died holding it): spin briefly, then read
-    // without it. An unlocked read can show a torn entry, never crash: the tables are static.
+    // without it. An unlocked read can show a torn entry, never crash: the tables live for the whole process.
     int locked = 0;
     for (uint32_t spin = 0; spin < 200000 && !locked; spin++) locked = !__atomic_exchange_n(&ab_lock, 1, __ATOMIC_ACQUIRE);
     uint64_t total = ab_n;
@@ -169,6 +180,9 @@ void vk_crumbs_report_address(uint64_t a) {
 
 void vk_crumbs_init(VkCtx *c) {
     if (c->has_address_binding_report) {
+#ifdef DKB_PS5
+        if (!ab_live) ab_live = plat_mem_alloc((size_t)AB_LIVE * sizeof(*ab_live));
+#endif
         PFN_vkCreateDebugUtilsMessengerEXT f =
             (PFN_vkCreateDebugUtilsMessengerEXT)vkGetInstanceProcAddr(c->instance, "vkCreateDebugUtilsMessengerEXT");
         VkDebugUtilsMessengerCreateInfoEXT mi = {
@@ -177,7 +191,7 @@ void vk_crumbs_init(VkCtx *c) {
                                VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
             .messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_DEVICE_ADDRESS_BINDING_BIT_EXT,
             .pfnUserCallback = ab_callback};
-        if (f && f(c->instance, &mi, NULL, &ab_messenger) == VK_SUCCESS)
+        if (ab_live && f && f(c->instance, &mi, NULL, &ab_messenger) == VK_SUCCESS)
             rt_log("vk: device address bindings recorded (VK_EXT_device_address_binding_report)");
         else rt_log("vk: device address binding report unavailable");
     } else if (c->has_nv_checkpoints) {
@@ -207,6 +221,12 @@ void vk_crumbs_init(VkCtx *c) {
     words[0] = words[1] = words[2] = words[3] = 0;
     const char *bind = cfg_get("DKB_CRUMB_BIND");
     bind_on = bind && !strcmp(bind, "1");
+#ifdef DKB_PS5
+    if (bind_on && !bind_ring) {
+        bind_ring = plat_mem_alloc((size_t)BIND_RING * sizeof(*bind_ring));
+        if (!bind_ring) bind_on = 0;
+    }
+#endif
     rt_log("vk: GPU breadcrumbs on (VK_AMD_buffer_marker)%s", bind_on ? ", pipeline binds marked (DKB_CRUMB_BIND=1)" : "");
 }
 
@@ -227,14 +247,14 @@ void vk_crumbs_release(void) {
     ab_messenger = VK_NULL_HANDLE;
     ab_acquire();
     ab_n = ab_nlive = ab_dropped = ab_nunb = 0;
-    memset(ab_live, 0, sizeof ab_live);
+    if (ab_live) memset(ab_live, 0, (size_t)AB_LIVE * sizeof(*ab_live));
     memset(ab_unb, 0, sizeof ab_unb);
     ab_release();
     cp_tag_n = 0;
     if (buf && c) vmaDestroyBuffer(c->vma, buf, alloc);
     buf = VK_NULL_HANDLE, alloc = NULL, words = NULL, write_marker = NULL;
     bind_on = 0, bind_n = 0;
-    memset(bind_ring, 0, sizeof bind_ring);
+    if (bind_ring) memset(bind_ring, 0, (size_t)BIND_RING * sizeof(*bind_ring));
     set_cp = NULL, get_cp = NULL, get_cp2 = NULL;
     get_props = NULL, get_stats = NULL, get_irs = NULL, pipes = 0, written = 0;
     plat_mutex_lock(&cp_lock);
@@ -439,7 +459,7 @@ void vk_crumb(VkCommandBuffer cb, int kind, uint64_t n) {
 int vk_crumb_bind_on(void) { return bind_on; }
 
 uint32_t vk_crumb_bind_note(VkPipeline p, uint64_t vs, uint64_t gs, uint64_t fs) {
-    if (!bind_on) return 0;
+    if (!bind_on || !bind_ring) return 0;
     uint32_t seq = __atomic_add_fetch(&bind_n, 1, __ATOMIC_RELAXED) & 0x0fffffff;   // the crumb's 28 bits; 2^28 is a multiple of BIND_RING
     uint32_t i = seq & (BIND_RING - 1);
     __atomic_store_n(&bind_ring[i].seq, 0, __ATOMIC_RELAXED);
@@ -466,7 +486,7 @@ void vk_crumbs_report(void) {
     describe(words[0], reached, sizeof reached);
     describe(words[1], finished, sizeof finished);
     rt_log("vk: GPU breadcrumbs: the GPU last reached %s; everything before %s had finished", reached, finished);
-    if (!bind_on) return;
+    if (!bind_on || !bind_ring) return;
     describe(words[2], reached, sizeof reached);
     describe(words[3], finished, sizeof finished);
     rt_log("vk: GPU bind breadcrumbs: the GPU last reached %s; everything before %s had finished", reached, finished);

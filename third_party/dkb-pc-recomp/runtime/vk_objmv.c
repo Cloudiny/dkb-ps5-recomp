@@ -143,7 +143,12 @@ typedef struct {
     uint64_t comp;
     uint32_t c4dyn;
 } ProgEnt;
+#ifdef DKB_PS5
+static ProgEnt *progs;
+static PlatMutex progs_init_lock = PLAT_MUTEX_INIT;
+#else
 static ProgEnt progs[PROGS];
+#endif
 static uint32_t progs_mask = PROGS - 1;   // DKB_OBJMV_PROGS
 static int progs_full;
 static uint32_t progs_used;   // entries claimed
@@ -156,6 +161,24 @@ static PlatMutex prog_lock = PLAT_MUTEX_INIT;   // an entry's facts: their write
 #ifndef OBJMV_TEST_SEAM
 #define OBJMV_TEST_SEAM(point, e) ((void)0)
 #endif
+
+static ProgEnt *progs_table(void) {
+#ifdef DKB_PS5
+    ProgEnt *p = __atomic_load_n(&progs, __ATOMIC_ACQUIRE);
+    if (p) return p;
+    plat_mutex_lock(&progs_init_lock);
+    p = __atomic_load_n(&progs, __ATOMIC_RELAXED);
+    if (!p) {
+        p = plat_mem_alloc((size_t)PROGS * sizeof(ProgEnt));
+        if (!p) rt_fatal("objmv: out of memory for program table");
+        __atomic_store_n(&progs, p, __ATOMIC_RELEASE);
+    }
+    plat_mutex_unlock(&progs_init_lock);
+    return p;
+#else
+    return progs;
+#endif
+}
 
 static uint64_t prog_frame(void) { return __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED); }
 
@@ -208,12 +231,13 @@ static ProgEnt *prog_fill(ProgEnt *e, const prog_t *p) {
 static ProgEnt *prog_ent(const prog_t *p) {
     uint64_t s = p ? p->serial : 0;
     if (!s || s == PROG_BUSY) return NULL;
+    ProgEnt *tbl = progs_table();
     const uint32_t mask = progs_mask;
     uint32_t i = (uint32_t)mix(0, s) & mask;
     ProgEnt *stale = NULL;
     uint64_t stale_used = UINT64_MAX;
     for (int k = 0; k < PROG_PROBE; k++, i = (i + 1) & mask) {
-        ProgEnt *e = &progs[i];
+        ProgEnt *e = &tbl[i];
         uint64_t q = __atomic_load_n(&e->serial, __ATOMIC_ACQUIRE);
         if (q == s) return prog_touch(e), e;
         if (q) {
