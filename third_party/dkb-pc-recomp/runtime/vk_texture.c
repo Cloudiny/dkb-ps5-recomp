@@ -70,6 +70,8 @@ typedef struct Tex {
     uint32_t wt_n;                // WriteTexels into the storage since the last upload
     uint64_t live_seq;            // non-waiting takeback sequence (0 on creation or after hold_barrier)
     struct Tex *rel_prev, *rel_next;   // while released: the list of released entries, oldest first
+    uint64_t alloc_bytes;         // bytes of its own VmaAllocation (0 bound into pool memory; the released cap)
+    uint64_t gpu_frame;           // gfx_counters.frames when the GPU last wrote it (rel_keep)
 } Tex;
 
 // A slot keeps what vk_texture_by_id resolved for it, so a draw binding skips the key lookup and the address chain: the
@@ -601,15 +603,16 @@ static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
             }
         }
         VkResult r = VK_ERROR_INITIALIZATION_FAILED;
+        VmaAllocationInfo vai = {0};
         if (use_host) {
             VmaAllocationCreateInfo hai = {.usage = VMA_MEMORY_USAGE_UNKNOWN, .memoryTypeBits = host_bits,
                                            .preferredFlags = VK_MEMORY_PROPERTY_HOST_CACHED_BIT};
-            r = vmaCreateImage(c->vma, &ci, &hai, &img, &e->alloc, NULL);
+            r = vmaCreateImage(c->vma, &ci, &hai, &img, &e->alloc, &vai);
             if (r != VK_SUCCESS) img = VK_NULL_HANDLE;
         }
         if (!img) {
             VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
-            r = vmaCreateImage(c->vma, &ci, &ai, &img, &e->alloc, NULL);
+            r = vmaCreateImage(c->vma, &ci, &ai, &img, &e->alloc, &vai);
         }
         if (r != VK_SUCCESS) {
             log_limited(&n_failed, "image creation failed (%d): nvn fmt %#x %ux%ux%u target %d levels %u layers %u", (int)r,
@@ -617,6 +620,7 @@ static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
             free(e);
             return NULL;
         }
+        e->alloc_bytes = vai.size;
     }
     VkTexImage *p = &e->pub;
     p->image = img;
@@ -689,7 +693,13 @@ static void own_remove(Tex *e) {
     plat_mutex_unlock(&owned_lock);
 }
 
+// Bytes of the released entries' own memory (tex_lock). The cap below counts these: the number of entries alone let
+// them hold gigabytes.
+static uint64_t rel_own_bytes;
+static int rel_underflow_logged;
+
 static void rel_append(Tex *e) {
+    rel_own_bytes += e->alloc_bytes;
     e->rel_next = NULL;
     e->rel_prev = rel_tail;
     if (rel_tail) rel_tail->rel_next = e;
@@ -698,6 +708,16 @@ static void rel_append(Tex *e) {
 }
 
 static void rel_unlink(Tex *e) {
+    if (rel_own_bytes < e->alloc_bytes) {
+        if (!rel_underflow_logged) {
+            rel_underflow_logged = 1;
+            rt_log("vk: rel_own_bytes underflow clamped in rel_unlink (%llu < %llu)",
+                   (unsigned long long)rel_own_bytes, (unsigned long long)e->alloc_bytes);
+        }
+        rel_own_bytes = 0;
+    } else {
+        rel_own_bytes -= e->alloc_bytes;
+    }
     if (e->rel_prev) e->rel_prev->rel_next = e->rel_next;
     else rel_head = e->rel_next;
     if (e->rel_next) e->rel_next->rel_prev = e->rel_prev;
@@ -726,15 +746,164 @@ static void destroy_tex(Tex *e) {
     free(e);
 }
 
+// ---------------------------------------------------------------- the released-texture cap
+// The released entries' own memory is bounded, not their count alone. Adapted from mkw-pit-stop vk_tex_evict.c
+// (released_cap, drop_overwritten and rel_keep; MIT, Copyright (c) 2026 Adrià; THIRD_PARTY_NOTICES.md).
+// DKB_TEX_RELEASED_MB, 0..4096 MiB: 256 by default on the PS5, where the game and the GPU share the memory, and off
+// elsewhere. 0 turns it off; a value out of the range falls back to the default. Read once, under tex_lock.
+static uint64_t tex_released_cap(void) {   // tex_lock held (the first call)
+    static int ready = -1;
+    static uint64_t cap;
+    if (__atomic_load_n(&ready, __ATOMIC_RELAXED) >= 0) return cap;
+    const char *s = cfg_get("DKB_TEX_RELEASED_MB");
+#if defined(DKB_PS5)
+    uint64_t def = 256ull << 20;
+#else
+    uint64_t def = 0;
+#endif
+    cap = def;
+    if (s && *s) {
+        char *end;
+        long long mb = strtoll(s, &end, 10);
+        if (!*end && mb >= 0 && mb <= 4096) cap = (uint64_t)mb << 20;
+    }
+    __atomic_store_n(&ready, 1, __ATOMIC_RELAXED);
+    rt_log("vk: released textures keep at most %llu MiB of their own memory (DKB_TEX_RELEASED_MB%s)",
+           (unsigned long long)(cap >> 20), cap ? "" : "; off");
+    return cap;
+}
+
+// Whether released entries whose storage a newer write covered go too (drop_overwritten_if_due): DKB_TEX_OVERWRITTEN, on
+// by default on the PS5 and off elsewhere. Read once, under tex_lock.
+static int tex_overwritten_on(void) {   // tex_lock held (the first call)
+    static int on = -1;
+    int v = __atomic_load_n(&on, __ATOMIC_RELAXED);
+    if (v >= 0) return v;
+    const char *s = cfg_get("DKB_TEX_OVERWRITTEN");
+#if defined(DKB_PS5)
+    v = !(s && !strcmp(s, "0"));
+#else
+    v = (s && *s && strcmp(s, "0")) ? 1 : 0;
+#endif
+    __atomic_store_n(&on, v, __ATOMIC_RELAXED);
+    rt_log("vk: released textures a newer write covered: dropped until the cap holds (DKB_TEX_OVERWRITTEN=%s)",
+           v ? "on" : "off");
+    return v;
+}
+
+// A released GPU-written entry is kept for what was drawn in it, which the console keeps in the same memory. But
+// only until another image is written over that memory: then the console holds the newer contents there, and the
+// entry has nothing of its own left to come back with. Only up to REL_KEEP_OVER: a scene's shadow map is covered whole
+// by the next scene's, while the small volumes this is for are written through a second descriptor of the same memory,
+// which counts as a newer write over them.
+#define WRITER_SPAN (512ull << 20)
+#define REL_HOT 600
+#define REL_KEEP_OVER (16ull << 20)
+static int rel_keep(const Tex *e, uint64_t now_frame) {
+    return !e->pub.mirrored && (e->pub.gpu_owned || e->gpu_dirty) && e->gpu_frame &&
+           now_frame + 1 >= e->gpu_frame && now_frame + 1 - e->gpu_frame <= REL_HOT;
+}
+
+// The write fences of the live entries, by the storage range each one writes (drop_overwritten's search set).
+typedef struct { uint64_t lo, hi, fence; } TexSpan;
+static int span_by_lo(const void *a, const void *b) {
+    uint64_t x = ((const TexSpan *)a)->lo, y = ((const TexSpan *)b)->lo;
+    return (x > y) - (x < y);
+}
+
+// Totals of drop_overwritten_if_due since the start (tex_lock): the entries dropped and their bytes; where the
+// search stood and when it last ran; and the limits of its log line.
+static uint64_t ov_searched_at, ov_last_frame, ov_drop_n, ov_drop_b;
+static uint32_t ov_logs;
+static uint64_t ov_logged_gib;
+
+// Past the cap, released entries whose storage a newer write (a newer wr_fence; an equal one is not counted)
+// fully covers go, oldest first and only until the cap holds: the game takes many back at the same key, and
+// each one dropped is made again. Partial overlaps stay, since a non-mirrored entry only exists in its image.
+// Writers larger than WRITER_SPAN are left out of the search (the window it scans before each entry): they are
+// textures, not render targets. from_release: called from sweep_released, at most one search per 64 MiB of growth
+// over where the last one stood; from sweep_pressure, at most one per 64 submits and only 60 frames after the last
+// one, so the two sweeps share the work without doubling it.
+static void drop_overwritten_if_due(uint64_t cap, int from_release) {   // tex_lock held
+    uint64_t now_frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    if (rel_own_bytes <= cap) {
+        if (rel_own_bytes < ov_searched_at) ov_searched_at = rel_own_bytes;
+        return;
+    }
+    if (from_release) {
+        if (rel_own_bytes < ov_searched_at) ov_searched_at = rel_own_bytes;
+        if (rel_own_bytes < ov_searched_at + (64ull << 20)) return;
+    } else {
+        if (!(now_frame >= ov_last_frame + 60 || rel_own_bytes >= ov_searched_at + (64ull << 20))) return;
+    }
+    TexSpan *w = malloc(sizeof *w * (size_t)(by_key.n + 1));
+    Tex **gone = malloc(sizeof *gone * (size_t)(nreleased + 1));
+    if (!w || !gone) { free(w); free(gone); return; }
+    int nw = 0, ng = 0;
+    for (uint32_t i = 0; i < by_key.cap; i++) {
+        Tex *e = by_key.vals[i];
+        if (e && e->wr_fence && e->t.L.size && e->t.L.size <= WRITER_SPAN && e->t.L.size <= UINT64_MAX - e->key.addr)
+            w[nw++] = (TexSpan){e->key.addr, e->key.addr + e->t.L.size, e->wr_fence};
+    }
+    qsort(w, (size_t)nw, sizeof *w, span_by_lo);
+    uint64_t over = rel_own_bytes - cap, freed = 0;
+    for (Tex *e = rel_head; e && freed < over; e = e->rel_next) {
+        if ((e->pub.mirrored && !e->pub.gpu_owned && !e->gpu_dirty) ||
+            e->gpu_dirty ||
+            (rel_keep(e, now_frame) && e->t.L.size <= REL_KEEP_OVER) ||
+            !e->wr_fence || !e->t.L.size || !e->alloc_bytes || e->t.L.size > UINT64_MAX - e->key.addr)
+            continue;
+        uint64_t lo = e->key.addr, hi = lo + e->t.L.size, from = lo > WRITER_SPAN ? lo - WRITER_SPAN : 0;
+        int a = 0, b = nw;   // the first writer starting at from or later
+        while (a < b) {
+            int m = (a + b) / 2;
+            if (w[m].lo < from) a = m + 1;
+            else b = m;
+        }
+        for (int k = a; k < nw && w[k].lo <= lo; k++)
+            if (w[k].hi >= hi && w[k].fence > e->wr_fence) { gone[ng++] = e, freed += e->alloc_bytes; break; }
+    }
+    uint64_t dropped_bytes = 0;
+    for (int i = 0; i < ng; i++) dropped_bytes += gone[i]->alloc_bytes, destroy_tex(gone[i]);
+    ov_drop_n += (uint64_t)ng;
+    ov_drop_b += dropped_bytes;
+    ov_searched_at = rel_own_bytes, ov_last_frame = now_frame;
+    if (ng > 0) {
+        uint64_t gib = ov_drop_b >> 30;
+        if (ov_logs < 8 || gib > ov_logged_gib) {
+            ov_logs++, ov_logged_gib = gib;
+            rt_log("vk: %d released textures overwritten by a newer write dropped, %llu bytes; the released ones "
+                   "keep %llu of at most %llu MiB", ng, (unsigned long long)dropped_bytes,
+                   (unsigned long long)(rel_own_bytes >> 20), (unsigned long long)(cap >> 20));
+        }
+    }
+    free(w), free(gone);
+}
+
 // Released entries with another descriptor at the same address are replaced; past RELEASED_MAX released entries the
 // oldest one goes at each release (it comes back on demand, a mirrored one re-uploaded from its storage). TotK
 // finalizes and initializes transient textures every frame, so a released entry is mostly taken back within frames.
 // Dropping all of them at once when the count passed 4096 destroyed thousands of images in one frame: 333-422 ms
 // frames every 40-50 s on a GTX 1050 Ti, then the textures still in use were created and uploaded again.
 #define RELEASED_MAX 2048
+#define PRESSURE_STEP 32
 static void sweep_released(void) {
     if (tex_frozen) return;
     while (nreleased > RELEASED_MAX && rel_head) destroy_tex(rel_head);
+    // Past the cap of bytes the oldest recreatable ones go first (a mirror the GPU never wrote comes back whole,
+    // re-uploaded from its storage), up to PRESSURE_STEP at a pass so a sudden jump over the cap does not destroy
+    // thousands of images in one frame.
+    uint64_t cap = tex_released_cap();
+    if (cap > 0 && rel_own_bytes > cap) {
+        int dropped = 0;
+        for (Tex *e = rel_head, *next; e && dropped < PRESSURE_STEP && rel_own_bytes > cap; e = next) {
+            next = e->rel_next;
+            if (!(e->pub.mirrored && !e->pub.gpu_owned && !e->gpu_dirty)) continue;
+            destroy_tex(e);
+            dropped++;
+        }
+    }
+    if (tex_overwritten_on() && cap > 0 && rel_own_bytes > cap) drop_overwritten_if_due(cap, 1);
 }
 
 // DKB_TEX_VRAM_PRESSURE (percent of the device-local budget, default 90; 0 = off): above it, each submit drops up to
@@ -743,7 +912,6 @@ static void sweep_released(void) {
 // that come back intact are dropped: mirrored ones the GPU never wrote, re-uploaded from their storage. A render target
 // lives only in its image; dropping it brought the texture back empty (black flashes in a Depths boss fight, ~170
 // "left uninitialised" aliases a minute).
-#define PRESSURE_STEP 32
 static int vram_pressure = -1;
 static uint64_t n_pressure_drops;
 
@@ -754,7 +922,14 @@ static void sweep_pressure(void) {   // tex_lock held
         if (vram_pressure < 0 || vram_pressure > 100) vram_pressure = 90;
         rt_log("vk: released textures under VRAM pressure: %s%d%%", vram_pressure ? "dropped above " : "off", vram_pressure);
     }
-    if (!vram_pressure || !rel_head || submit_epoch & 7 || tex_frozen) return;   // the budget query every 8 submits
+    if (!rel_head || tex_frozen) return;
+    // The overwritten rule is not held back by the budget below: a released entry whose memory a newer write
+    // covered holds nothing of its own whatever the driver's own pressure says, so a build with
+    // DKB_TEX_VRAM_PRESSURE=0 or a quiet budget still gets it, once in every 64 submits.
+    uint64_t cap = tex_released_cap();
+    if (tex_overwritten_on() && cap > 0 && rel_own_bytes > cap && !(submit_epoch & 63))
+        drop_overwritten_if_due(cap, 0);
+    if (!vram_pressure || submit_epoch & 7) return;   // the budget query every 8 submits
     uint64_t used, budget;
     int exact;
     if (!vk_mem_vram(&used, &budget, &exact) || used <= budget / 100 * (uint64_t)vram_pressure) return;
@@ -841,8 +1016,22 @@ static void astc_check(const Tex *e, const uint8_t *raw, const VkAstcRegion *ar,
 // format its rule calls for and swapped the entry over to it: the new image's first transition on cb, the open
 // upload batch, the generation bump that makes the texture-descriptor memos (vk_exec_draw.c tex_info_lookup) look
 // the texture up again instead of handing out a view of the old image, and the announcement to the spec helper
-// threads. The new image holds nothing: the caller uploads every level and layer into it.
-static void astc_reformat_done(Tex *e, VkCommandBuffer cb) {
+// threads. The new image holds nothing: the caller uploads every level and layer into it. A released entry's
+// place in the released cap moves with it: old_bytes leaves, the new image's size enters (rel_unlink and
+// rel_append happened around the remake, alloc_bytes changed in between).
+static void astc_reformat_done(Tex *e, VkCommandBuffer cb, uint64_t old_bytes) {
+    if (e->released) {
+        if (rel_own_bytes < old_bytes) {
+            if (!rel_underflow_logged) {
+                rel_underflow_logged = 1;
+                rt_log("vk: rel_own_bytes underflow clamped in astc_reformat_done (%llu < %llu)",
+                       (unsigned long long)rel_own_bytes, (unsigned long long)old_bytes);
+            }
+            rel_own_bytes = e->alloc_bytes;
+        } else {
+            rel_own_bytes = (rel_own_bytes - old_bytes) + e->alloc_bytes;
+        }
+    }
     init_image(e, cb);
     tex_gen_bump(e->key.addr);
     vk_spec_world_changed();
@@ -861,9 +1050,10 @@ int vk_texture_astc_bc3(const VkTexImage *img) {
     if (e->f.astc_bc == 2) {   // the one case with an image to make over
         hold_barrier();   // the old image is retired and the entry swapped below, while held slices may still read it
         VkCommandBuffer cb = vk_upload_begin();
+        uint64_t old_bytes = e->alloc_bytes;
         ok = vk_astc_bc3(&e->pub, e->cflags, e->cusage, e->f.astc_srgb != 0, &e->alloc, &e->f.vk, &e->f.astc_bc,
-                         &e->bc_settled);
-        if (ok) astc_reformat_done(e, cb);
+                         &e->bc_settled, &e->alloc_bytes);
+        if (ok) astc_reformat_done(e, cb, old_bytes);
         vk_upload_end();
         if (ok && e->pub.mirrored && !e->pub.gpu_owned) upload(e);
     }
@@ -942,8 +1132,10 @@ static void upload(Tex *e) {
             free(tmp);
         }
     if (kinds) {   // a remade image is uploaded whole below, every level and layer
+        uint64_t old_bytes = e->alloc_bytes;
         if (vk_astc_bc_choice(&e->pub, e->cflags, e->cusage, e->f.astc_srgb != 0, &sc, &e->alloc, &e->f.vk,
-                              &e->f.astc_bc, &e->bc_settled)) astc_reformat_done(e, cb);
+                              &e->f.astc_bc, &e->bc_settled, &e->alloc_bytes))
+            astc_reformat_done(e, cb, old_bytes);
     }
     uint8_t *raw_copy = acheck ? malloc(total) : NULL;
     if (raw_copy) memcpy(raw_copy, stg, total);
@@ -1459,6 +1651,7 @@ static void gpu_written_entry(Tex *e) {
     {
         if (!e->pub.gpu_owned) hold_barrier(), vk_spec_world_changed();   // a helper part or a held slice may have checked or uploaded it as CPU-owned
         e->pub.gpu_owned = 1;
+        e->gpu_frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
         uint64_t f = vk_exec_recording_fence();
         if (f > e->wr_fence) e->wr_fence = f;
         if (e->pub.mirrored) {
@@ -2135,6 +2328,7 @@ void vk_texture_storage_bound_locked(const VkTexImage *img) {
     Tex *e = (Tex *)img;   // pub is the first member
     uint64_t f = vk_exec_recording_fence();
     if (f > e->wr_fence) e->wr_fence = f;
+    e->gpu_frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
 }
 
 uint64_t vk_texture_last_write(const tex_t *t) {
@@ -3151,6 +3345,14 @@ void vk_texture_census(VkTexCensus *s) {
         if (e->released) s->released++, s->own_released += e->alloc != NULL, s->bytes_released += bytes;
         else s->live++, s->own_live += e->alloc != NULL, s->bytes_live += bytes;
     }
+    unlock();
+}
+
+// The released entries' own memory, their cap, and what drop_overwritten_if_due dropped since the start (the tex-cap
+// line, vk_memory.c).
+void vk_tex_cap_stats(VkTexCapStats *out) {
+    lock();
+    *out = (VkTexCapStats){.released_b = rel_own_bytes, .cap_b = tex_released_cap(), .dropped_n = ov_drop_n, .dropped_b = ov_drop_b};
     unlock();
 }
 

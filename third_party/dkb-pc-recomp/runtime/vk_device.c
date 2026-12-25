@@ -495,6 +495,25 @@ typedef struct {
 #endif
 } FeatureChain;
 
+// DKB_VMA_BLOCK_MB's value in MiB (create_device): digits only; 0 keeps the VMA's own default; 1..256 otherwise.
+// NULL, empty, ill-formed or out of range: deflt (16 MiB on the PS5 build, 0 elsewhere).
+static VkDeviceSize vma_block_mb(const char *s, VkDeviceSize deflt) {
+    if (!s || !*s) return deflt;
+    VkDeviceSize v = 0;
+    const char *p;
+    for (p = s; *p >= '0' && *p <= '9'; p++) {
+        if (v > 256) return deflt;   // the rest of the digits cannot bring it back under the cap
+        v = v * 10 + (VkDeviceSize)(*p - '0');
+    }
+    return *p || v > 256 ? deflt : v;
+}
+
+// The VMA large-block size in use (vk.h): 0 = the VMA's default. Set once in create_device; vk_headroom.c's
+// block_size reads it here, so the allocator and the headroom cannot disagree.
+static VkDeviceSize g_vma_block_bytes;
+
+VkDeviceSize vk_vma_block_bytes(void) { return __atomic_load_n(&g_vma_block_bytes, __ATOMIC_RELAXED); }
+
 static int create_device(void) {
     uint32_t ne = 0;
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, NULL);
@@ -823,10 +842,26 @@ static int create_device(void) {
     vk_dlssg_device(g_vk.phys, g_vk.device, g_vk.gfx_family, idp.deviceLUID, idp.deviceLUIDValid, dlssg_interop);
     vk_caps_init(&g_vk);
 
+    // DKB_VMA_BLOCK_MB (ini vma_block_mb), 1..256 MiB, 0 = the VMA's own default: a block goes back to the driver only when
+    // it is empty, so smaller ones give unused space back sooner. The VMA also prefers a memory of its own for an
+    // allocation of more than half a block.
+#if defined(DKB_PS5)
+    VkDeviceSize vma_block_deflt = 16;
+#else
+    VkDeviceSize vma_block_deflt = 0;
+#endif
+    __atomic_store_n(&g_vma_block_bytes, vma_block_mb(cfg_get("DKB_VMA_BLOCK_MB"), vma_block_deflt) << 20,
+                     __ATOMIC_RELAXED);
+    if (g_vma_block_bytes)
+        rt_log("vk: VMA large blocks of %llu MiB (DKB_VMA_BLOCK_MB)", (unsigned long long)(g_vma_block_bytes >> 20));
+    else
+        rt_log("vk: VMA large blocks: the VMA default of 256 MiB (DKB_VMA_BLOCK_MB=0 or unset)");
+
     VmaAllocatorCreateInfo ai = {.physicalDevice = g_vk.phys, .device = g_vk.device, .instance = g_vk.instance,
                                  .vulkanApiVersion = VK_API_VERSION_1_3,
                                  .flags = (g_vk.has_buffer_device_address ? VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT : 0) |
                                           (g_vk.has_memory_budget ? VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT : 0),
+                                 .preferredLargeHeapBlockSize = g_vma_block_bytes,
                                  .pDeviceMemoryCallbacks = vk_headroom_callbacks()};
     if ((r = vmaCreateAllocator(&ai, &g_vk.vma)) != VK_SUCCESS) { rt_log("vk: vmaCreateAllocator failed (%d)", (int)r); return 0; }
 
