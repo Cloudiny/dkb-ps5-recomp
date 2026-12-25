@@ -4,6 +4,7 @@
   "title": "Donkey Kong Bananza",
   "app_name": "PS5DkbBuilder",
   "title_id": "PPSA99200",
+  "source_platform": "SW2",
   "github_repo": "Cloudiny/dkb-ps5-recomp",
   "upstream_repo": "dkb-pc-recomp",
   "data_slug": "dkb-ps5",

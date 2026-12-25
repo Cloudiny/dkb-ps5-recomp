@@ -108,6 +108,7 @@ def test_stage_appdir_hygiene_and_desktop(tmp_path: Path) -> None:
     assert cfg["default_fps_hud"] is True
     assert cfg["default_hud_pos"] == "top_center"
     assert cfg["title_id"] == "PPSA99200"
+    assert cfg["source_platform"] == "SW2"
 
     assert not (share_root / "third_party" / "ps5-sdk").exists()
 
