@@ -2367,19 +2367,33 @@ int plat_fs_list(const char *dir, int (*cb)(const char *name, int kind, uint64_t
     if (!d) {
         return map_fs_err(errno);
     }
+    int status = PLAT_FS_OK;
     struct dirent *e;
     char full[PLAT_PATH_MAX];
-    while ((e = ps5_readdir(d)) != NULL) {
+    for (;;) {
+        errno = 0;
+        e = ps5_readdir(d);
+        if (!e) {
+            if (errno != 0) {
+                status = map_fs_err(errno);
+            }
+            break;
+        }
         if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) {
             continue;
         }
         int n = snprintf(full, sizeof(full), "%s/%s", norm, e->d_name);
         if (n < 0 || (size_t)n >= sizeof(full)) {
-            continue;
+            status = PLAT_FS_ERROR;
+            break;
         }
         struct stat st;
         if (lstat(full, &st) != 0 && stat(full, &st) != 0) {
-            continue;
+            int err = errno;
+            int mapped = err ? map_fs_err(err) : PLAT_FS_ERROR;
+            /* An entry already returned by readdir failing stat must not look like a missing directory. */
+            status = (mapped == PLAT_FS_NOT_FOUND) ? PLAT_FS_ERROR : mapped;
+            break;
         }
         int kind = S_ISLNK(st.st_mode) ? PLAT_FS_LINK
                  : S_ISDIR(st.st_mode) ? PLAT_FS_DIR
@@ -2390,7 +2404,7 @@ int plat_fs_list(const char *dir, int (*cb)(const char *name, int kind, uint64_t
         }
     }
     (void)ps5_closedir(d);
-    return PLAT_FS_OK;
+    return status;
 }
 
 PlatFile *plat_fs_open(const char *path, int write_mode, int *err) {
@@ -2402,10 +2416,16 @@ PlatFile *plat_fs_open(const char *path, int write_mode, int *err) {
     normalize_path(path, norm, sizeof(norm));
     int fd = open(norm, (write_mode ? O_RDWR : O_RDONLY) | O_CLOEXEC);
     struct stat st;
-    if (fd >= 0 && (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))) {
+    int why = 0;   /* a file that opens but cannot be queried is an error, not a missing file (ov_system.c load_uid) */
+    if (fd >= 0 && fstat(fd, &st) != 0) {
+        why = errno ? errno : EIO;
+    } else if (fd >= 0 && !S_ISREG(st.st_mode)) {
+        why = ENOENT;
+    }
+    if (why) {
         close(fd);
         fd = -1;
-        errno = ENOENT;
+        errno = why;
     }
     if (fd < 0) {
         if (err) *err = map_fs_err(errno);

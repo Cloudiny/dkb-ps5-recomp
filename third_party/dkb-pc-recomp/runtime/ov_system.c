@@ -398,6 +398,39 @@ static void make_dirs(const char *dir) {
     if (!plat_dir_exists(dir)) rt_fatal("account: cannot create %s", dir);
 }
 
+// The number of a finished commit's directory follows "ready-" (fs_host.c ready_number).
+static int commit_dir(const char *name) {
+    return !strcmp(name, "new") || !strcmp(name, "old") ||
+           (!strncmp(name, "ready-", 6) && name[6] && !name[6 + strspn(name + 6, "0123456789")]);
+}
+
+// A file in a directory below dir; under save-tx only in a commit's (fs_host.c), not in the working copy.
+typedef struct { const char *dir; int tx, below, found, depth; } Kept;
+static int kept_entry(const char *name, int kind, uint64_t size, void *ctx) {
+    Kept *k = ctx;
+    (void)size;
+    if (kind != PLAT_FS_DIR) return !(k->found = k->below);
+    if (k->tx && !commit_dir(name)) return 1;
+    if (k->depth >= 16) return !(k->found = 1);   // too deep to check on the stack: counts as a save
+    char path[2300];
+    Kept in = {path, 0, 1, 0, k->depth + 1};
+    k->found = snprintf(path, sizeof path, "%s/%s", k->dir, name) >= (int)sizeof path ||
+               plat_fs_list(path, kept_entry, &in) || in.found;   // cannot tell: counts as a save
+    return !k->found;
+}
+
+// Whether the profile holds a save, which a new identity would hide. A listing that fails counts as one.
+static int save_kept(const char *profile) {
+    for (int tx = 0; tx < 2; tx++) {
+        char dir[1100];
+        need(snprintf(dir, sizeof dir, "%s/%s", profile, tx ? "save-tx" : "save") < (int)sizeof dir, "account: path too long");
+        Kept k = {dir, tx, 0, 0, 0};
+        int e = plat_fs_list(dir, kept_entry, &k);
+        if (k.found || (e && e != PLAT_FS_NOT_FOUND)) return 1;
+    }
+    return 0;
+}
+
 // Holding account_lock.
 static void load_uid(void) {
     if (local.lo || local.hi) return;
@@ -405,16 +438,32 @@ static void load_uid(void) {
     char path[1100];
     make_dirs(dir);
     need(snprintf(path, sizeof path, "%s/account.uid", dir) < (int)sizeof path, "account: path too long");
-    int64_t size = plat_file_size(path);
+    // A new identity only when there is no file: the save directory is named after it, so one made because the disk
+    // failed for a moment would start the game without its save, and replace the identity that leads to it.
+    int64_t size = -1;
+    for (int i = 1, err = 0; (size = plat_file_size(path)) < 0; i++) {
+        PlatFile *f = plat_fs_open(path, 0, &err);
+        if (f) plat_file_close(f);
+        else if (err == PLAT_FS_NOT_FOUND) break;
+        if (i == 20) rt_fatal("account: cannot read %s; nothing was changed, start the game again", path);
+        plat_sleep_ms(50);
+    }
     if (size <= 0) {
+        if (save_kept(dir))
+            rt_fatal("account: %s is %s, but %s holds a save made under it; nothing was changed. Put the file back, or move "
+                     "save and save-tx away to start a new game", path, size ? "missing" : "empty", dir);
         do need(plat_random(&local, sizeof local), "account: random uid");
         while (!local.lo && !local.hi);
         need(plat_file_write_atomic(path, &local, sizeof local), "account: persist the local account identity");
         rt_log("account: new local account in %s", path);
     } else {
         uint64_t got = 0;
-        uint8_t *b = plat_file_read(path, &got);
-        if (b && got == sizeof local) memcpy(&local, b, sizeof local);
+        uint8_t *b = NULL;
+        for (int i = 1; !(b = plat_file_read(path, &got)); i++) {
+            if (i == 20) rt_fatal("account: cannot read %s; nothing was changed, start the game again", path);
+            plat_sleep_ms(50);
+        }
+        if (got == sizeof local) memcpy(&local, b, sizeof local);
         free(b);
         if (got != sizeof local || (!local.lo && !local.hi))
             rt_fatal("account: %s is not a local account identity (16 bytes)", path);
