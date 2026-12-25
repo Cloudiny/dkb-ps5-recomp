@@ -833,15 +833,24 @@ def build_ps5_shader_prep_tool(
         .replace("__GATHER_BITS__", str(int(vk_caps["gather_bits"])))
     )
 
-    # In AppImage mode, resolved_xlate_dir lives inside a read-only SquashFS mount.
-    # Reuse a pre-bundled executable dkb_ps5_shader_prep immediately when available.
+    # In AppImage mode, pre-bundled binaries live inside a read-only SquashFS mount.
+    # Search both resolved_xlate_dir and DEFAULT_XLATE_DIR / PROJECT_ROOT/build/xlate so a
+    # pre-bundled executable dkb_ps5_shader_prep is always reused before falling back to host compile.
     xlate_writable = resolved_xlate_dir.is_dir() and os.access(resolved_xlate_dir, os.W_OK)
-    if not force and bundled_bin.is_file() and os.access(bundled_bin, os.X_OK):
-        stub_in_xlate = resolved_xlate_dir / "ps5_shader_prep_main.c"
-        if not xlate_writable or (
-            stub_in_xlate.is_file() and stub_in_xlate.read_text(encoding="utf-8") == src_text
-        ):
-            return bundled_bin
+    if not force:
+        seen_dirs: set[Path] = set()
+        for cand_dir in (resolved_xlate_dir, DEFAULT_XLATE_DIR.resolve(), (PROJECT_ROOT / "build" / "xlate").resolve()):
+            if cand_dir in seen_dirs:
+                continue
+            seen_dirs.add(cand_dir)
+            cand_bin = cand_dir / "dkb_ps5_shader_prep"
+            if cand_bin.is_file() and os.access(cand_bin, os.X_OK):
+                cand_writable = cand_dir.is_dir() and os.access(cand_dir, os.W_OK)
+                stub_in_dir = cand_dir / "ps5_shader_prep_main.c"
+                if not cand_writable or (
+                    stub_in_dir.is_file() and stub_in_dir.read_text(encoding="utf-8") == src_text
+                ):
+                    return cand_bin
 
     # Choose a guaranteed writable build directory for compiling dkb_ps5_shader_prep.
     if work_dir is not None:
@@ -1385,14 +1394,27 @@ def prepare_offline_ps5_shader_cache(
                 shutil.copy2(origin_src, target_dir / "nvn2-origins.bin")
                 break
 
+        seed_stage_count = 0
+        if seed_bin.is_file() and seed_bin.stat().st_size >= 12:
+            with open(seed_bin, "rb") as sf:
+                shead = sf.read(12)
+            if len(shead) == 12 and shead[:8] == b"DKBN2SD1":
+                seed_stage_count = int(struct.unpack_from("<I", shead, 8)[0])
+
         _log(f"[shaders] Packing TKSPACK1 shader-cache.pack -> {target_dir}...")
-        return pack_ps5_shader_cache(
+        manifest = pack_ps5_shader_cache(
             cache_dir=fast_sc_dir,
             out_dir=target_dir,
             keep=False,
             caps=resolved_caps,
             base_xlate_id=base_id,
         )
+        if seed_stage_count > 0 and int(manifest.get("packed_count", 0)) == 0:
+            raise RuntimeError(
+                f"Offline PS5 shader preparation produced an empty shader-cache.pack "
+                f"(packed_count=0) despite {seed_stage_count} stages in {seed_bin}"
+            )
+        return manifest
     finally:
         shutil.rmtree(fast_sc_dir, ignore_errors=True)
 
