@@ -885,11 +885,503 @@ struct PlatThread {
     pthread_cond_t cv;
     int done;
     int detached;
+    int queued;
+    int stack_slot;
+    void *stack_va;
+    int64_t stack_phys;
+    size_t stack_map_sz;
+    struct PlatThread *reap_next;
     char name[32];
 };
 
 static _Thread_local uint32_t tl_tid = 0;
 static volatile uint32_t g_next_tid = 1;
+
+/* Thread stacks in direct memory, placed in a
+ * reserved [2^39, 2^40) host VA pool (PS5_KERNEL_MAP_FIXED) with mandatory 64 KiB guard,
+ * serialized uncached 220 MiB DMEM floor check, and process-lifetime exit-driven reaper. */
+static volatile int g_dmem_stacks_enabled = 0;
+static pthread_mutex_t g_reaper_init_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_reaper_state = 0; /* 0 = uninit, 1 = ready, -1 = failed (fail-closed to FMEM) */
+static volatile int g_reaper_stop = 0;
+static pthread_mutex_t g_reap_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_reap_cv = PTHREAD_COND_INITIALIZER;
+static struct PlatThread *g_reap_head = NULL;
+static struct PlatThread *g_reap_tail = NULL;
+
+static pthread_mutex_t g_dstack_alloc_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_dstack_va_base = 0;
+static int g_dstack_va_failed = 0;
+static uint64_t g_dstack_slot_used[DKB_PS5_DSTACK_MAX_SLOTS / 64u] = {0};
+
+static volatile uint64_t g_dstack_alloc_ok = 0;
+static volatile uint64_t g_dstack_alloc_fallback = 0;
+static volatile uint64_t g_dstack_reaped = 0;
+static volatile uint64_t g_dstack_joined = 0;
+static volatile uint64_t g_dstack_live = 0;
+static volatile uint64_t g_dstack_peak = 0;
+static volatile uint64_t g_dstack_live_bytes = 0;
+static volatile uint64_t g_dstack_retained_bytes = 0;
+static volatile uint64_t g_dstack_unmap_failed = 0;
+static volatile uint64_t g_dstack_release_failed = 0;
+static volatile uint64_t g_dstack_join_failed = 0;
+static volatile uint64_t g_dstack_va_min = 0;
+static volatile uint64_t g_dstack_va_max = 0;
+
+void dkb_ps5_apply_dmem_stacks(int enabled) {
+    __atomic_store_n(&g_dmem_stacks_enabled, enabled ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+int dkb_ps5_get_dmem_stacks(void) {
+    return __atomic_load_n(&g_dmem_stacks_enabled, __ATOMIC_ACQUIRE);
+}
+
+void dkb_ps5_dmem_stack_stats(DkbPs5DmemStackStats *out) {
+    if (!out) {
+        return;
+    }
+    out->alloc_ok = __atomic_load_n(&g_dstack_alloc_ok, __ATOMIC_ACQUIRE);
+    out->alloc_fallback = __atomic_load_n(&g_dstack_alloc_fallback, __ATOMIC_ACQUIRE);
+    out->reaped = __atomic_load_n(&g_dstack_reaped, __ATOMIC_ACQUIRE);
+    out->joined = __atomic_load_n(&g_dstack_joined, __ATOMIC_ACQUIRE);
+    out->live_count = __atomic_load_n(&g_dstack_live, __ATOMIC_ACQUIRE);
+    out->peak_count = __atomic_load_n(&g_dstack_peak, __ATOMIC_ACQUIRE);
+    out->live_bytes = __atomic_load_n(&g_dstack_live_bytes, __ATOMIC_ACQUIRE);
+    out->retained_bytes = __atomic_load_n(&g_dstack_retained_bytes, __ATOMIC_ACQUIRE);
+    out->unmap_failed = __atomic_load_n(&g_dstack_unmap_failed, __ATOMIC_ACQUIRE);
+    out->release_failed = __atomic_load_n(&g_dstack_release_failed, __ATOMIC_ACQUIRE);
+    out->join_failed = __atomic_load_n(&g_dstack_join_failed, __ATOMIC_ACQUIRE);
+    out->va_min = __atomic_load_n(&g_dstack_va_min, __ATOMIC_ACQUIRE);
+    out->va_max = __atomic_load_n(&g_dstack_va_max, __ATOMIC_ACQUIRE);
+}
+
+int dkb_ps5_dmem_stack_format_summary(char *out, size_t cap) {
+    if (!out || cap == 0u) {
+        return 0;
+    }
+    DkbPs5DmemStackStats st;
+    dkb_ps5_dmem_stack_stats(&st);
+    if (!dkb_ps5_get_dmem_stacks() && st.alloc_ok == 0ULL && st.alloc_fallback == 0ULL) {
+        out[0] = '\0';
+        return 0;
+    }
+    (void)snprintf(
+        out, cap,
+        "ps5_stack: ok=%llu fb=%llu reaped=%llu joined=%llu live=%llu/%llu bytes=%.2fMiB retained=%lluKiB "
+        "fail=%llu/%llu/%llu va=0x%llx..0x%llx",
+        (unsigned long long)st.alloc_ok,
+        (unsigned long long)st.alloc_fallback,
+        (unsigned long long)st.reaped,
+        (unsigned long long)st.joined,
+        (unsigned long long)st.live_count,
+        (unsigned long long)st.peak_count,
+        (double)st.live_bytes / 1048576.0,
+        (unsigned long long)(st.retained_bytes >> 10),
+        (unsigned long long)st.unmap_failed,
+        (unsigned long long)st.release_failed,
+        (unsigned long long)st.join_failed,
+        (unsigned long long)st.va_min,
+        (unsigned long long)st.va_max
+    );
+    return 1;
+}
+
+static void ps5_dstack_note_fallback(const char *reason) {
+    uint64_t fb = __atomic_add_fetch(&g_dstack_alloc_fallback, 1ULL, __ATOMIC_RELAXED);
+    if (fb == 1ULL) {
+        char msg[160];
+        (void)snprintf(msg, sizeof(msg), "[dkb-ps5][stack] DMEM stack fallback to FMEM (first reason: %s)\n",
+                       reason ? reason : "unknown");
+        dkb_ps5_klog(msg);
+    }
+}
+
+static void ps5_dmem_stack_free_locked(void *va, int64_t phys, size_t map_sz, int slot, int track_live) {
+    if (!va || map_sz == 0u) {
+        return;
+    }
+    if (track_live) {
+        __atomic_sub_fetch(&g_dstack_live, 1ULL, __ATOMIC_RELAXED);
+    }
+    if (sceKernelMunmap(va, map_sz) != 0) {
+        __atomic_add_fetch(&g_dstack_unmap_failed, 1ULL, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&g_dstack_retained_bytes, (uint64_t)map_sz, __ATOMIC_RELAXED);
+        static int logged_unmap = 0;
+        if (__atomic_exchange_n(&logged_unmap, 1, __ATOMIC_RELAXED) == 0) {
+            dkb_ps5_klog("[dkb-ps5][stack] sceKernelMunmap failed; retaining physical DMEM owner and VA slot safely\n");
+        }
+        return;
+    }
+    /* Re-reserve the freed sub-range before returning the VA slot to the bitmap. */
+    if (slot >= 0 && (uint32_t)slot < DKB_PS5_DSTACK_MAX_SLOTS) {
+        void *re_va = va;
+        int32_t rrc = sceKernelReserveVirtualRange(&re_va, map_sz, 0, (size_t)DKB_PS5_DIRECT_UNIT);
+        if (rrc == 0 && re_va == va) {
+            uint32_t u = (uint32_t)slot;
+            g_dstack_slot_used[u >> 6] &= ~(1ULL << (u & 63u));
+        } else if (rrc == 0 && re_va != NULL) {
+            (void)sceKernelMunmap(re_va, map_sz);
+        }
+    }
+    if (sceKernelReleaseDirectMemory(phys, map_sz) != 0) {
+        __atomic_add_fetch(&g_dstack_release_failed, 1ULL, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&g_dstack_retained_bytes, (uint64_t)map_sz, __ATOMIC_RELAXED);
+        static int logged_rel = 0;
+        if (__atomic_exchange_n(&logged_rel, 1, __ATOMIC_RELAXED) == 0) {
+            dkb_ps5_klog("[dkb-ps5][stack] sceKernelReleaseDirectMemory failed after successful munmap\n");
+        }
+        return;
+    }
+    if (track_live) {
+        __atomic_sub_fetch(&g_dstack_live_bytes, (uint64_t)map_sz, __ATOMIC_RELAXED);
+    }
+}
+
+static void ps5_dmem_stack_free_raw(void *va, int64_t phys, size_t map_sz, int slot, int track_live) {
+    if (!va || map_sz == 0u) {
+        return;
+    }
+    pthread_mutex_lock(&g_dstack_alloc_mu);
+    ps5_dmem_stack_free_locked(va, phys, map_sz, slot, track_live);
+    pthread_mutex_unlock(&g_dstack_alloc_mu);
+}
+
+static int ps5_dstack_pool_init_locked(void) {
+    if (g_dstack_va_base != 0ULL) {
+        return 1;
+    }
+    if (g_dstack_va_failed) {
+        return 0;
+    }
+    /* PS5 maps unplaced direct memory into [256, 512) GiB (RADV/guest window) and refuses >= 1 TiB.
+     * Reserve a 2 GiB host VA pool in [2^39, 2^40) = [512 GiB, 1 TiB) so every stack VA is safely
+     * outside guest space (< 2^39) and below the 1 TiB kernel ceiling. */
+    static const uint64_t kHints[] = {
+        0x8400000000ULL, /* 528 GiB */
+        0x9000000000ULL, /* 576 GiB */
+        0xA000000000ULL, /* 640 GiB */
+        0xC000000000ULL  /* 768 GiB */
+    };
+    const size_t pool_sz = (size_t)DKB_PS5_DSTACK_MAX_SLOTS * (size_t)DKB_PS5_DSTACK_SLOT_STRIDE;
+    const size_t unit = (size_t)DKB_PS5_DIRECT_UNIT;
+    for (size_t i = 0; i < sizeof(kHints) / sizeof(kHints[0]); ++i) {
+        void *va = (void *)(uintptr_t)kHints[i];
+        int32_t rc = sceKernelReserveVirtualRange(&va, pool_sz, 0, unit);
+        if (rc == 0 && va != NULL) {
+            uint64_t va_u = (uint64_t)(uintptr_t)va;
+            if ((va_u & ((uint64_t)unit - 1ULL)) == 0ULL &&
+                va_u >= DKB_PS5_GUEST_VA_LIMIT &&
+                va_u + (uint64_t)pool_sz > va_u &&
+                va_u + (uint64_t)pool_sz <= DKB_PS5_HOST_VA_LIMIT) {
+                g_dstack_va_base = va_u;
+                char msg[192];
+                (void)snprintf(
+                    msg, sizeof(msg),
+                    "[dkb-ps5][stack] reserved DMEM stack VA pool: va=0x%llx..0x%llx (%u slots x %uMiB)\n",
+                    (unsigned long long)va_u,
+                    (unsigned long long)(va_u + (uint64_t)pool_sz),
+                    (unsigned)DKB_PS5_DSTACK_MAX_SLOTS,
+                    (unsigned)(DKB_PS5_DSTACK_SLOT_STRIDE >> 20)
+                );
+                dkb_ps5_klog(msg);
+                return 1;
+            }
+            (void)sceKernelMunmap(va, pool_sz);
+        }
+    }
+    g_dstack_va_failed = 1;
+    dkb_ps5_klog("[dkb-ps5][stack] failed to reserve [2^39, 2^40) host VA pool; fallback FMEM\n");
+    return 0;
+}
+
+static void ps5_reaper_enqueue(struct PlatThread *t) {
+    t->reap_next = NULL;
+    pthread_mutex_lock(&g_reap_mu);
+    if (g_reap_tail) {
+        g_reap_tail->reap_next = t;
+    } else {
+        g_reap_head = t;
+    }
+    g_reap_tail = t;
+    pthread_cond_signal(&g_reap_cv);
+    pthread_mutex_unlock(&g_reap_mu);
+}
+
+static void *ps5_stack_reaper_main(void *arg) {
+    (void)arg;
+    (void)plat_thread_id();
+    (void)pthread_set_name_np(pthread_self(), "dkb_stack_reap");
+
+    int clock_fail_streak = 0;
+    while (!__atomic_load_n(&g_reaper_stop, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_lock(&g_reap_mu);
+        while (!g_reap_head && !__atomic_load_n(&g_reaper_stop, __ATOMIC_ACQUIRE)) {
+            pthread_cond_wait(&g_reap_cv, &g_reap_mu);
+        }
+        if (!g_reap_head) {
+            pthread_mutex_unlock(&g_reap_mu);
+            break;
+        }
+        struct PlatThread *t = g_reap_head;
+        g_reap_head = t->reap_next;
+        if (!g_reap_head) {
+            g_reap_tail = NULL;
+        }
+        t->reap_next = NULL;
+        int queue_empty_now = (g_reap_head == NULL);
+        pthread_mutex_unlock(&g_reap_mu);
+
+        /* Check clock_gettime before constructing
+         * the 200 ms absolute CLOCK_REALTIME deadline for pthread_timedjoin_np. */
+        struct timespec ts;
+        if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+            static int logged_clk = 0;
+            if (__atomic_exchange_n(&logged_clk, 1, __ATOMIC_RELAXED) == 0) {
+                dkb_ps5_klog("[dkb-ps5][stack] reaper clock_gettime(CLOCK_REALTIME) failed; backing off\n");
+            }
+            if (++clock_fail_streak >= 8) {
+                __atomic_store_n(&g_dmem_stacks_enabled, 0, __ATOMIC_RELEASE);
+            }
+            (void)sceKernelUsleep(1000u);
+            ps5_reaper_enqueue(t);
+            continue;
+        }
+        clock_fail_streak = 0;
+        uint64_t nsec = (uint64_t)ts.tv_nsec + 200000000ULL; /* 200 ms */
+        ts.tv_sec += (time_t)(nsec / 1000000000ULL);
+        ts.tv_nsec = (long)(nsec % 1000000000ULL);
+
+        int jrc = pthread_timedjoin_np(t->pt, NULL, &ts);
+        if (jrc == ETIMEDOUT) {
+            if (queue_empty_now) {
+                (void)sceKernelUsleep(1000u);
+            }
+            ps5_reaper_enqueue(t);
+            continue;
+        }
+        if (jrc != 0) {
+            __atomic_add_fetch(&g_dstack_join_failed, 1ULL, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&g_dstack_retained_bytes, (uint64_t)t->stack_map_sz, __ATOMIC_RELAXED);
+            static int logged_rjoin = 0;
+            if (__atomic_exchange_n(&logged_rjoin, 1, __ATOMIC_RELAXED) == 0) {
+                char msg[128];
+                (void)snprintf(msg, sizeof(msg), "[dkb-ps5][stack] reaper pthread_timedjoin_np failed rc=%d; retaining stack\n", jrc);
+                dkb_ps5_klog(msg);
+            }
+            continue;
+        }
+        ps5_dmem_stack_free_raw(t->stack_va, t->stack_phys, t->stack_map_sz, t->stack_slot, 1);
+        __atomic_add_fetch(&g_dstack_reaped, 1ULL, __ATOMIC_RELAXED);
+        pthread_mutex_destroy(&t->mu);
+        pthread_cond_destroy(&t->cv);
+        free(t);
+    }
+    return NULL;
+}
+
+/* Process-lifetime reaper thread: created lazily before the first DMEM stack
+ * admission; any creation failure permanently fails-closed to FMEM. */
+static int ps5_ensure_stack_reaper(void) {
+    if (__atomic_load_n(&g_reaper_state, __ATOMIC_ACQUIRE) == 1) {
+        return 1;
+    }
+    pthread_mutex_lock(&g_reaper_init_mu);
+    if (g_reaper_state == 0) {
+        pthread_attr_t rattr;
+        int ok = 0;
+        if (pthread_attr_init(&rattr) == 0) {
+            if (pthread_attr_setstacksize(&rattr, (size_t)DKB_PS5_MIN_STACK_B) == 0 &&
+                pthread_attr_setdetachstate(&rattr, PTHREAD_CREATE_DETACHED) == 0) {
+                pthread_t rpt;
+                if (pthread_create(&rpt, &rattr, ps5_stack_reaper_main, NULL) == 0) {
+                    ok = 1;
+                }
+            }
+            (void)pthread_attr_destroy(&rattr);
+        }
+        if (ok) {
+            __atomic_store_n(&g_reaper_state, 1, __ATOMIC_RELEASE);
+        } else {
+            __atomic_store_n(&g_reaper_state, -1, __ATOMIC_RELEASE);
+            /* Fail-closed to FMEM so detached DMEM stacks can never leak without a reaper. */
+            __atomic_store_n(&g_dmem_stacks_enabled, 0, __ATOMIC_RELEASE);
+            dkb_ps5_klog("[dkb-ps5][stack] reaper pthread_create failed; disabling DMEM stacks (fallback FMEM)\n");
+        }
+    }
+    int ready = (g_reaper_state == 1);
+    pthread_mutex_unlock(&g_reaper_init_mu);
+    return ready;
+}
+
+static int ps5_dmem_stack_alloc(size_t requested_usable, void **va_out, int64_t *phys_out,
+                                size_t *map_sz_out, size_t *usable_out, int *slot_out,
+                                const char **fail_reason) {
+    const size_t unit = (size_t)DKB_PS5_DIRECT_UNIT; /* 64 KiB guard + alignment */
+    if (requested_usable == 0u || requested_usable > (SIZE_MAX - unit * 2u)) {
+        if (fail_reason) *fail_reason = "bad_size";
+        return 0;
+    }
+    size_t usable = (requested_usable + unit - 1u) & ~(unit - 1u);
+    size_t map_sz = usable + unit;
+    if (usable < requested_usable || map_sz <= usable || map_sz > (size_t)DKB_PS5_DSTACK_SLOT_STRIDE) {
+        if (fail_reason) *fail_reason = "size_overflow";
+        return 0;
+    }
+
+    int64_t dmem_limit = sceKernelGetDirectMemorySize();
+    if (dmem_limit <= 0) {
+        if (fail_reason) *fail_reason = "dmem_limit";
+        return 0;
+    }
+
+    pthread_mutex_lock(&g_dstack_alloc_mu);
+    if (!ps5_dstack_pool_init_locked()) {
+        pthread_mutex_unlock(&g_dstack_alloc_mu);
+        if (fail_reason) *fail_reason = "va_pool";
+        return 0;
+    }
+
+    int slot = -1;
+    for (uint32_t w = 0; w < (DKB_PS5_DSTACK_MAX_SLOTS / 64u); ++w) {
+        uint64_t free_bits = ~g_dstack_slot_used[w];
+        if (free_bits != 0ULL) {
+            uint32_t b = (uint32_t)__builtin_ctzll(free_bits);
+            slot = (int)((w << 6) + b);
+            break;
+        }
+    }
+    if (slot < 0) {
+        pthread_mutex_unlock(&g_dstack_alloc_mu);
+        if (fail_reason) *fail_reason = "va_slots_full";
+        return 0;
+    }
+
+    /* Fail-closed, uncached 220 MiB DMEM floor check serialized
+     * with allocation, followed by post-allocation fresh revalidation. */
+    const uint64_t floor_b = (uint64_t)DKB_PS5_MEM_FLOOR_MB << 20;
+    DkbPs5Arena arena;
+    if (!dkb_mem_query_arena(&arena) || arena.dmem_free_bytes < floor_b + (uint64_t)map_sz) {
+        pthread_mutex_unlock(&g_dstack_alloc_mu);
+        if (fail_reason) *fail_reason = "dmem_floor";
+        return 0;
+    }
+
+    int64_t phys = 0;
+    if (sceKernelAllocateDirectMemory(0, dmem_limit, map_sz, unit,
+                                      PS5_KERNEL_DIRECT_TYPE_CPU, &phys) != 0) {
+        pthread_mutex_unlock(&g_dstack_alloc_mu);
+        if (fail_reason) *fail_reason = "dmem_alloc";
+        return 0;
+    }
+    DkbPs5Arena post_arena;
+    if (!dkb_mem_query_arena(&post_arena) || post_arena.dmem_free_bytes < floor_b) {
+        if (sceKernelReleaseDirectMemory(phys, map_sz) != 0) {
+            __atomic_add_fetch(&g_dstack_release_failed, 1ULL, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&g_dstack_retained_bytes, (uint64_t)map_sz, __ATOMIC_RELAXED);
+        }
+        pthread_mutex_unlock(&g_dstack_alloc_mu);
+        if (fail_reason) *fail_reason = "dmem_floor_post";
+        return 0;
+    }
+
+    uint64_t slot_base = g_dstack_va_base + (uint64_t)(uint32_t)slot * (uint64_t)DKB_PS5_DSTACK_SLOT_STRIDE;
+    void *va = (void *)(uintptr_t)slot_base;
+    int32_t mrc = sceKernelMapDirectMemory(
+        &va, map_sz,
+        PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE,
+        PS5_KERNEL_MAP_FIXED, phys, unit
+    );
+    if (mrc != 0) {
+        if (sceKernelReleaseDirectMemory(phys, map_sz) != 0) {
+            __atomic_add_fetch(&g_dstack_release_failed, 1ULL, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&g_dstack_retained_bytes, (uint64_t)map_sz, __ATOMIC_RELAXED);
+        }
+        pthread_mutex_unlock(&g_dstack_alloc_mu);
+        if (fail_reason) *fail_reason = "dmem_map";
+        return 0;
+    }
+    if (va == NULL) {
+        /* Unexpected rc==0 with NULL VA: never release physical backing without unmap proof. */
+        __atomic_add_fetch(&g_dstack_retained_bytes, (uint64_t)map_sz, __ATOMIC_RELAXED);
+        pthread_mutex_unlock(&g_dstack_alloc_mu);
+        if (fail_reason) *fail_reason = "dmem_map_null";
+        return 0;
+    }
+
+    /* Require exact slot placement in [2^39, 2^40). */
+    uint64_t va_u = (uint64_t)(uintptr_t)va;
+    if (va_u != slot_base ||
+        (va_u & ((uint64_t)unit - 1ULL)) != 0ULL ||
+        va_u < DKB_PS5_GUEST_VA_LIMIT ||
+        va_u + (uint64_t)map_sz <= va_u ||
+        va_u + (uint64_t)map_sz > DKB_PS5_HOST_VA_LIMIT) {
+        static int logged_va = 0;
+        if (__atomic_exchange_n(&logged_va, 1, __ATOMIC_RELAXED) == 0) {
+            char msg[160];
+            (void)snprintf(msg, sizeof(msg),
+                           "[dkb-ps5][stack] rejected DMEM stack VA=0x%llx (expected 0x%llx) map_sz=%zu; fallback FMEM\n",
+                           (unsigned long long)va_u, (unsigned long long)slot_base, map_sz);
+            dkb_ps5_klog(msg);
+        }
+        ps5_dmem_stack_free_locked(va, phys, map_sz, (va_u == slot_base) ? slot : -1, 0);
+        pthread_mutex_unlock(&g_dstack_alloc_mu);
+        if (fail_reason) *fail_reason = "va_mismatch";
+        return 0;
+    }
+
+    /* Mark slot used before guard protection so rollback cleanly restores/retires it. */
+    g_dstack_slot_used[(uint32_t)slot >> 6] |= (1ULL << ((uint32_t)slot & 63u));
+
+    /* Mandatory 64 KiB guard page at the bottom of the mapping. */
+    if (sceKernelMprotect(va, unit, 0) != 0) {
+        static int logged_guard = 0;
+        if (__atomic_exchange_n(&logged_guard, 1, __ATOMIC_RELAXED) == 0) {
+            dkb_ps5_klog("[dkb-ps5][stack] guard sceKernelMprotect(64 KiB, NONE) failed; fallback FMEM\n");
+        }
+        ps5_dmem_stack_free_locked(va, phys, map_sz, slot, 0);
+        pthread_mutex_unlock(&g_dstack_alloc_mu);
+        if (fail_reason) *fail_reason = "guard_mprotect";
+        return 0;
+    }
+
+    pthread_mutex_unlock(&g_dstack_alloc_mu);
+    *va_out = va;
+    *phys_out = phys;
+    *map_sz_out = map_sz;
+    *usable_out = usable;
+    *slot_out = slot;
+    return 1;
+}
+
+static void ps5_dmem_stack_record_live(void *va, size_t map_sz, size_t usable_sz) {
+    uint64_t va_u = (uint64_t)(uintptr_t)va;
+    uint64_t va_end = va_u + (uint64_t)map_sz;
+    __atomic_add_fetch(&g_dstack_alloc_ok, 1ULL, __ATOMIC_RELAXED);
+    uint64_t live = __atomic_add_fetch(&g_dstack_live, 1ULL, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_dstack_live_bytes, (uint64_t)map_sz, __ATOMIC_RELAXED);
+
+    uint64_t cur_peak = __atomic_load_n(&g_dstack_peak, __ATOMIC_RELAXED);
+    while (live > cur_peak &&
+           !__atomic_compare_exchange_n(&g_dstack_peak, &cur_peak, live, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+    }
+    uint64_t cur_min = __atomic_load_n(&g_dstack_va_min, __ATOMIC_RELAXED);
+    while ((cur_min == 0ULL || va_u < cur_min) &&
+           !__atomic_compare_exchange_n(&g_dstack_va_min, &cur_min, va_u, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+    }
+    uint64_t cur_max = __atomic_load_n(&g_dstack_va_max, __ATOMIC_RELAXED);
+    while (va_end > cur_max &&
+           !__atomic_compare_exchange_n(&g_dstack_va_max, &cur_max, va_end, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+    }
+
+    static int logged_first = 0;
+    if (__atomic_exchange_n(&logged_first, 1, __ATOMIC_RELAXED) == 0) {
+        char msg[192];
+        (void)snprintf(msg, sizeof(msg),
+                       "[dkb-ps5][stack] first DMEM thread stack: va=0x%llx..0x%llx usable=%zuKiB (guard=64KiB)\n",
+                       (unsigned long long)va_u, (unsigned long long)va_end, usable_sz >> 10);
+        dkb_ps5_klog(msg);
+    }
+}
 
 uint32_t plat_thread_id(void) {
     if (!tl_tid) {
@@ -973,6 +1465,45 @@ static void ps5_apply_tier2_thread_policy(const char *name) {
     }
 }
 
+static int ps5_dmem_maybe_enqueue_locked(PlatThread *t) {
+    if (t->done && t->detached && !t->queued) {
+        t->queued = 1;
+        return 1;
+    }
+    return 0;
+}
+
+static void ps5_thread_cleanup(void *p) {
+    PlatThread *t = (PlatThread *)p;
+
+    int has_dmem = (t->stack_va != NULL);
+    int det = 0;
+    int do_reap = 0;
+
+    pthread_mutex_lock(&t->mu);
+    t->done = 1;
+    det = t->detached;
+    if (has_dmem) {
+        do_reap = ps5_dmem_maybe_enqueue_locked(t);
+    }
+    pthread_cond_broadcast(&t->cv);
+    pthread_mutex_unlock(&t->mu);
+
+    if (has_dmem) {
+        /* Never free(t) or unmap stack_va from inside the dying thread; hand off to reaper once. */
+        if (do_reap) {
+            ps5_reaper_enqueue(t);
+        }
+        return;
+    }
+
+    if (det) {
+        pthread_mutex_destroy(&t->mu);
+        pthread_cond_destroy(&t->cv);
+        free(t);
+    }
+}
+
 static void *ps5_thread_entry(void *p) {
     PlatThread *t = (PlatThread *)p;
     (void)plat_thread_id();
@@ -980,19 +1511,11 @@ static void *ps5_thread_entry(void *p) {
         (void)pthread_set_name_np(pthread_self(), t->name);
         ps5_apply_tier2_thread_policy(t->name);
     }
+    /* Cleanup handler guarantees done=1, and reaper handoff even on
+     * pthread_exit() or deferred cancellation. */
+    pthread_cleanup_push(ps5_thread_cleanup, t);
     t->fn(t->arg);
-
-    pthread_mutex_lock(&t->mu);
-    t->done = 1;
-    int det = t->detached;
-    pthread_cond_broadcast(&t->cv);
-    pthread_mutex_unlock(&t->mu);
-
-    if (det) {
-        pthread_mutex_destroy(&t->mu);
-        pthread_cond_destroy(&t->cv);
-        free(t);
-    }
+    pthread_cleanup_pop(1);
     return NULL;
 }
 
@@ -1007,24 +1530,81 @@ PlatThread *plat_thread_new_ex(PlatThreadFn fn, void *arg, const char *name, siz
     }
     t->fn = fn;
     t->arg = arg;
+    t->stack_slot = -1;
     if (name && name[0]) {
         snprintf(t->name, sizeof(t->name), "%s", name);
     }
-    pthread_mutex_init(&t->mu, NULL);
-    pthread_cond_init(&t->cv, NULL);
-
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    size_t st = dkb_ps5_stack_cap_for_name(name, stack);
-    pthread_attr_setstacksize(&attr, st);
-
-    int rc = pthread_create(&t->pt, &attr, ps5_thread_entry, t);
-    if (rc != 0 && st > (512u << 10)) {
-        st = (512u << 10);
-        pthread_attr_setstacksize(&attr, st);
-        rc = pthread_create(&t->pt, &attr, ps5_thread_entry, t);
+    if (pthread_mutex_init(&t->mu, NULL) != 0) {
+        free(t);
+        return NULL;
     }
-    pthread_attr_destroy(&attr);
+    if (pthread_cond_init(&t->cv, NULL) != 0) {
+        pthread_mutex_destroy(&t->mu);
+        free(t);
+        return NULL;
+    }
+
+    size_t st = dkb_ps5_stack_cap_for_name(name, stack);
+    int rc = -1;
+
+    /* DMEM stack path with dedicated attr (never reused for FMEM fallback). */
+    if (__atomic_load_n(&g_dmem_stacks_enabled, __ATOMIC_ACQUIRE)) {
+        if (!ps5_ensure_stack_reaper()) {
+            ps5_dstack_note_fallback("reaper_init");
+        } else {
+            void *va = NULL;
+            int64_t phys = 0;
+            size_t map_sz = 0;
+            size_t usable_sz = 0;
+            int slot = -1;
+            const char *fail_reason = NULL;
+            if (ps5_dmem_stack_alloc(st, &va, &phys, &map_sz, &usable_sz, &slot, &fail_reason)) {
+                pthread_attr_t attr_dmem;
+                int attr_ok = (pthread_attr_init(&attr_dmem) == 0);
+                if (attr_ok) {
+                    if (pthread_attr_setguardsize(&attr_dmem, 0u) == 0 &&
+                        pthread_attr_setstack(&attr_dmem, (char *)va + (size_t)DKB_PS5_DIRECT_UNIT, usable_sz) == 0) {
+                        /* Publish immutable DMEM stack fields before pthread_create starts the thread. */
+                        t->stack_slot = slot;
+                        t->stack_va = va;
+                        t->stack_phys = phys;
+                        t->stack_map_sz = map_sz;
+                        rc = pthread_create(&t->pt, &attr_dmem, ps5_thread_entry, t);
+                    }
+                    (void)pthread_attr_destroy(&attr_dmem);
+                }
+                if (rc == 0) {
+                    ps5_dmem_stack_record_live(va, map_sz, usable_sz);
+                } else {
+                    t->stack_slot = -1;
+                    t->stack_va = NULL;
+                    t->stack_phys = 0;
+                    t->stack_map_sz = 0;
+                    ps5_dmem_stack_free_raw(va, phys, map_sz, slot, 0);
+                    ps5_dstack_note_fallback("pthread_create");
+                }
+            } else {
+                ps5_dstack_note_fallback(fail_reason);
+            }
+        }
+    }
+
+    /* Fresh FMEM pthread_attr_t path (default when disabled, or clean fallback after DMEM failure). */
+    if (rc != 0) {
+        pthread_attr_t attr;
+        if (pthread_attr_init(&attr) == 0) {
+            if (pthread_attr_setstacksize(&attr, st) == 0) {
+                rc = pthread_create(&t->pt, &attr, ps5_thread_entry, t);
+            }
+            if (rc != 0 && st > (512u << 10)) {
+                size_t reduced = (512u << 10);
+                if (pthread_attr_setstacksize(&attr, reduced) == 0) {
+                    rc = pthread_create(&t->pt, &attr, ps5_thread_entry, t);
+                }
+            }
+            (void)pthread_attr_destroy(&attr);
+        }
+    }
 
     if (rc != 0) {
         pthread_mutex_destroy(&t->mu);
@@ -1051,14 +1631,36 @@ int plat_thread_spawn(PlatThreadFn fn, void *arg, const char *name, size_t stack
     return 1;
 }
 
-void plat_thread_join(PlatThread *t) {
+static int ps5_thread_join_internal(PlatThread *t) {
     if (!t) {
-        return;
+        return 1;
     }
-    (void)pthread_join(t->pt, NULL);
+    int jrc = pthread_join(t->pt, NULL);
+    if (jrc != 0) {
+        __atomic_add_fetch(&g_dstack_join_failed, 1ULL, __ATOMIC_RELAXED);
+        if (t->stack_va != NULL) {
+            __atomic_add_fetch(&g_dstack_retained_bytes, (uint64_t)t->stack_map_sz, __ATOMIC_RELAXED);
+        }
+        static int logged_join = 0;
+        if (__atomic_exchange_n(&logged_join, 1, __ATOMIC_RELAXED) == 0) {
+            char msg[128];
+            (void)snprintf(msg, sizeof(msg), "[dkb-ps5][stack] pthread_join failed rc=%d; retaining thread/stack safely\n", jrc);
+            dkb_ps5_klog(msg);
+        }
+        return 0;
+    }
+    if (t->stack_va != NULL) {
+        ps5_dmem_stack_free_raw(t->stack_va, t->stack_phys, t->stack_map_sz, t->stack_slot, 1);
+        __atomic_add_fetch(&g_dstack_joined, 1ULL, __ATOMIC_RELAXED);
+    }
     pthread_mutex_destroy(&t->mu);
     pthread_cond_destroy(&t->cv);
     free(t);
+    return 1;
+}
+
+void plat_thread_join(PlatThread *t) {
+    (void)ps5_thread_join_internal(t);
 }
 
 int plat_thread_join_ns(PlatThread *t, uint64_t ns) {
@@ -1066,13 +1668,18 @@ int plat_thread_join_ns(PlatThread *t, uint64_t ns) {
         return 1;
     }
     struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    uint64_t nsec = (uint64_t)ts.tv_nsec + (ns % 1000000000ULL);
-    ts.tv_sec += (time_t)(ns / 1000000000ULL + nsec / 1000000000ULL);
-    ts.tv_nsec = (long)(nsec % 1000000000ULL);
+    int clk_ok = (clock_gettime(CLOCK_REALTIME, &ts) == 0);
+    if (clk_ok) {
+        uint64_t nsec = (uint64_t)ts.tv_nsec + (ns % 1000000000ULL);
+        ts.tv_sec += (time_t)(ns / 1000000000ULL + nsec / 1000000000ULL);
+        ts.tv_nsec = (long)(nsec % 1000000000ULL);
+    }
 
     pthread_mutex_lock(&t->mu);
     while (!t->done) {
+        if (!clk_ok) {
+            break;
+        }
         if (pthread_cond_timedwait(&t->cv, &t->mu, &ts) == ETIMEDOUT) {
             break;
         }
@@ -1080,7 +1687,9 @@ int plat_thread_join_ns(PlatThread *t, uint64_t ns) {
     int ok = t->done;
     pthread_mutex_unlock(&t->mu);
     if (ok) {
-        plat_thread_join(t);
+        /* Thread body already completed; never return 0 (timeout)
+         * into while (!plat_thread_join_ns(...)) loops if pthread_join permanently fails. */
+        (void)ps5_thread_join_internal(t);
         return 1;
     }
     return 0;
@@ -1088,6 +1697,18 @@ int plat_thread_join_ns(PlatThread *t, uint64_t ns) {
 
 void plat_thread_detach(PlatThread *t) {
     if (!t) {
+        return;
+    }
+    if (t->stack_va != NULL) {
+        /* Never pthread_detach a DMEM-stack thread; transfer to reaper once done && detached. */
+        int do_reap = 0;
+        pthread_mutex_lock(&t->mu);
+        t->detached = 1;
+        do_reap = ps5_dmem_maybe_enqueue_locked(t);
+        pthread_mutex_unlock(&t->mu);
+        if (do_reap) {
+            ps5_reaper_enqueue(t);
+        }
         return;
     }
     (void)pthread_detach(t->pt);

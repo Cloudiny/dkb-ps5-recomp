@@ -30,8 +30,11 @@ _Static_assert(sizeof(wchar_t) == 2, "PS5 x86_64-sie-ps5 ABI requires 16-bit wch
 #define DKB_PS5_PAGE_SIZE 0x4000u
 #define DKB_PS5_DIRECT_UNIT 0x10000u
 #define DKB_PS5_GUEST_VA_LIMIT (1ULL << 39)
+#define DKB_PS5_HOST_VA_LIMIT (1ULL << 40)   /* thread stacks stay below this */
 #define DKB_PS5_HOST_STACK_B (2u << 20)
 #define DKB_PS5_GUEST_STACK_B (4u << 20)
+#define DKB_PS5_DSTACK_SLOT_STRIDE (8u << 20)
+#define DKB_PS5_DSTACK_MAX_SLOTS 256u
 #define DKB_PS5_MIN_STACK_B (256u << 10)
 
 #define DKB_PS5_DATA_ROOT "/data/dkb-ps5"
@@ -85,6 +88,29 @@ size_t dkb_ps5_stack_cap_for_name(const char *name, size_t requested);
 int dkb_ps5_user_save_dir(char *out, size_t cap);
 void dkb_ps5_klog(const char *msg);
 void dkb_ps5_klog_signal_safe(const char *msg);
+
+/* Thread stacks in direct memory (DKB_PS5_DMEM_STACKS, on by default; 0 = flexible memory). Applied once after
+ * cfg_init(). Each stack has a 64 KiB PROT_NONE guard; a dedicated thread frees the ones of detached threads. */
+typedef struct DkbPs5DmemStackStats {
+    uint64_t alloc_ok;
+    uint64_t alloc_fallback;
+    uint64_t reaped;
+    uint64_t joined;
+    uint64_t live_count;
+    uint64_t peak_count;
+    uint64_t live_bytes;
+    uint64_t retained_bytes;
+    uint64_t unmap_failed;
+    uint64_t release_failed;
+    uint64_t join_failed;
+    uint64_t va_min;
+    uint64_t va_max;
+} DkbPs5DmemStackStats;
+
+void dkb_ps5_apply_dmem_stacks(int enabled);
+int dkb_ps5_get_dmem_stacks(void);
+void dkb_ps5_dmem_stack_stats(DkbPs5DmemStackStats *out);
+int dkb_ps5_dmem_stack_format_summary(char *out, size_t cap);
 
 int dkb_display_probe_init(void);
 int dkb_input_probe_init(void);

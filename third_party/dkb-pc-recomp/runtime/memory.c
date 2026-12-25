@@ -916,6 +916,15 @@ void mem_init(void) {
     // dkb.ini is read here, once the address space is claimed and before the first setting: the pool size below
     // depends on DKB_APP_POOL and on the resolution settings (resolution.c decides them once, on this first call).
     cfg_init();
+#ifdef DKB_PS5
+    {   // before the threads of the game and the runtime start
+        extern void dkb_ps5_apply_dmem_stacks(int enabled);
+        const char *ds = cfg_get("DKB_PS5_DMEM_STACKS");
+        int on = !ds || strcmp(ds, "0") != 0;
+        dkb_ps5_apply_dmem_stacks(on);
+        rt_log("mem: thread stacks in %s memory (DKB_PS5_DMEM_STACKS=%d)", on ? "direct" : "flexible", on);
+    }
+#endif
     const char *pool = cfg_get("DKB_APP_POOL");
     L = (RtGuestLayout){
         .aslr = {low, RT_ADDRESS_LIMIT - low},
@@ -966,6 +975,13 @@ void mem_commit_report(const char *when) {
            "%.0f, image %.0f; process commit %.0f MiB (limit %.0f), guest heap+stack resident %.0f MiB%s", when, s[B_LOW] / M,
            s[B_ALIAS] / M, s[B_MODS] / M, s[B_KERNEL] / M, s[B_PRIVATE] / M, s[B_MAPPED] / M, s[B_IMAGE] / M, proc, limit,
            resident / M, gpu);
+#ifdef DKB_PS5
+    {
+        extern int dkb_ps5_dmem_stack_format_summary(char *out, size_t cap);
+        char sbuf[256];
+        if (dkb_ps5_dmem_stack_format_summary(sbuf, sizeof sbuf)) rt_log("%s", sbuf);
+    }
+#endif
 }
 
 // DKB_WW_FAST (on by default; 0 off, ab alternates with the A/B blocks of DKB_AB): the write-watch queries take the
