@@ -64,6 +64,11 @@ static int ps5_path_readable(const char *path) {
     return stat(path, &st) == 0;
 }
 
+static int ps5_dir_readable(const char *path) {
+    struct stat st;
+    return path && path[0] && stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
 static int write_all_fd(int fd, const void *data, size_t n);
 
 static int ps5_strieq(const char *a, const char *b) {
@@ -698,18 +703,46 @@ static void ps5_init_user_save_dir_once(void) {
     ps5_seed_ini_from_app0(root);
 
     /* Read-only /app0 .ffpkg assets with automatic fallback to writable <data_root>. */
+    char probe[384];
     if (ps5_path_readable("/app0/game/exefs/main.npdm")) {
         snprintf(exefs_dir, sizeof(exefs_dir), "/app0/game/exefs");
+    } else if (ps5_path_readable("/app0/exefs/main.npdm")) {
+        snprintf(exefs_dir, sizeof(exefs_dir), "/app0/exefs");
     } else {
-        snprintf(exefs_dir, sizeof(exefs_dir), "%s/game/exefs", root);
+        snprintf(probe, sizeof(probe), "%s/game/exefs/main.npdm", root);
+        if (ps5_path_readable(probe)) {
+            snprintf(exefs_dir, sizeof(exefs_dir), "%s/game/exefs", root);
+        } else {
+            snprintf(probe, sizeof(probe), "%s/exefs/main.npdm", root);
+            if (ps5_path_readable(probe)) {
+                snprintf(exefs_dir, sizeof(exefs_dir), "%s/exefs", root);
+            } else {
+                snprintf(exefs_dir, sizeof(exefs_dir), "%s/game/exefs", root);
+            }
+        }
     }
 
-    int app0_romfs = ps5_path_readable("/app0/game/romfs/romfs.bin") ||
-                     ps5_path_readable("/app0/game/romfs/index.json");
-    if (app0_romfs) {
+    int app0_romfs = 0;
+    if (ps5_path_readable("/app0/game/romfs/romfs.bin") ||
+        ps5_path_readable("/app0/game/romfs/index.json")) {
         snprintf(romfs_dir, sizeof(romfs_dir), "/app0/game/romfs");
+        app0_romfs = 1;
+    } else if (ps5_path_readable("/app0/romfs/romfs.bin") ||
+               ps5_path_readable("/app0/romfs/index.json")) {
+        snprintf(romfs_dir, sizeof(romfs_dir), "/app0/romfs");
+        app0_romfs = 1;
     } else {
-        snprintf(romfs_dir, sizeof(romfs_dir), "%s/game/romfs", root);
+        snprintf(probe, sizeof(probe), "%s/game/romfs", root);
+        if (ps5_dir_readable(probe)) {
+            snprintf(romfs_dir, sizeof(romfs_dir), "%s/game/romfs", root);
+        } else {
+            snprintf(probe, sizeof(probe), "%s/romfs", root);
+            if (ps5_dir_readable(probe)) {
+                snprintf(romfs_dir, sizeof(romfs_dir), "%s/romfs", root);
+            } else {
+                snprintf(romfs_dir, sizeof(romfs_dir), "%s/game/romfs", root);
+            }
+        }
     }
 
     if (app0_romfs && ps5_path_readable("/app0/romfs-index.bin")) {
