@@ -233,6 +233,12 @@ void mem_decommit_hook(void (*fn)(uint64_t a, uint64_t n)) {
     __atomic_store_n(&decommit_hook, fn, __ATOMIC_RELEASE);
 }
 
+/* Holds frz_lock across copy-mark page-state checks and 16-byte mark reads (nvn_api_cmd.c copy_mark_slice).
+ * On PS5, sealing is unsupported and demand-commit read faults back via g_vm_mu alone without taking frz_lock. */
+void mem_hold_layout(void) { frz_lock_take(); }
+void mem_release_layout(void) { plat_mutex_unlock(&frz_lock); }
+int mem_page_state(uint64_t addr, uint64_t limit, uint64_t *end) { return plat_mem_state(addr, limit, end); }
+
 static int prb_mode;
 static int (*volatile own_hook)(uint64_t page, int write, uint64_t rip, int kernel);
 static void prb_release(uint64_t a, uint64_t n, uintptr_t caller, int counted);
@@ -434,9 +440,10 @@ static void prb_record(int kind, uint64_t addr, uint32_t v, int write, int guest
 // - mem_probe_copy's read-only window over an owned page is closed again under the lock, after any thaw that ran in it.
 // Lock order: a page's claim (prb_claim, PRB_BUSY), then vk_memory.c own_lock (staged_fetch), then frz_lock.
 // mem_guard_tryclaim's claim under own_lock never waits. frz_lock is a leaf: a thread that holds it waits for no claim
-// and no other lock and touches no guest memory (only system calls on protections and commits), so the fault handler
-// (probe_fault, thaw_fault), which takes it on whatever thread faulted, never finds it held by its own thread, and no
-// thread that holds it can fault. The guards claim their pages first and take frz_lock only around the protection
+// and no other lock and touches no guest memory (only system calls on protections and commits; the sole exception is
+// nvn_api_cmd.c copy_mark_intact reading a verified readable control-memory mark under mem_hold_layout), so the fault
+// handler (probe_fault, thaw_fault), which takes it on whatever thread faulted, never finds it held by its own thread,
+// and no thread that holds it can fault. The guards claim their pages first and take frz_lock only around the protection
 // change, never the other way round.
 
 // frz_lock held: the frozen FRZ_WHOLE regions over [a, a+n) become FRZ_HOLES, before a page of them is guarded.

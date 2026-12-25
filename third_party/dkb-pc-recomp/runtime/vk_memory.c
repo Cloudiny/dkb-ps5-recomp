@@ -1135,6 +1135,7 @@ static void vram_log(uint64_t frame);
 
 // The texture pin line. The NVN front end defines it; the census runs without it too (weak).
 extern void nvn_pin_stats_log(uint64_t frame) __attribute__((weak));
+extern void nvn_copy_stats_log(uint64_t frame) __attribute__((weak));
 
 static void tex_cap_log(uint64_t frame) {
     VkTexCapStats s;
@@ -1161,6 +1162,7 @@ void vk_mem_census(uint64_t frame) {
     }
     if (frame > 0 && frame % 1800 == 0 && nvn_pin_stats_log) nvn_pin_stats_log(frame);
     if (frame > 0 && frame % 1800 == 0) tex_cap_log(frame);
+    if (frame > 0 && frame % 1800 == 0 && nvn_copy_stats_log) nvn_copy_stats_log(frame);
     if ((rt_trace & RT_TRACE_PERF) && frame % 600 == 0) vram_log(frame);
     if ((rt_trace & RT_TRACE_DIRTY) && !vk_mirror_on) dirty_frame(frame);
     if ((rt_trace & RT_TRACE_PERF) ? frame % 60 == 0 : frame == 600 || frame == 1800)
