@@ -109,6 +109,13 @@ size_t gfx_shader_warm_list(GfxWarmEnt **out);              // malloc'd; recorde
 const GfxShader *gfx_shader_load_private(const uint8_t iid[32], int *owned);
 void gfx_shader_release_private(const GfxShader *s);
 const uint32_t *gfx_shader_spirv(const GfxShader *s, uint64_t *words);
+// The same for any shader. With DKB_SPIRV_STREAM (on by default on the PS5) the SPIR-V of a shader loaded from
+// shader-cache.pack is not kept: gfx_shader_spirv returns NULL for it, and acquire returns a copy read back from the
+// pack (*owned 1), which release frees. NULL when it cannot be read. prewarm_end: the boot prewarm no longer needs the
+// modules it holds.
+const uint32_t *gfx_shader_spirv_acquire(const GfxShader *s, uint64_t *words, int *owned);
+void gfx_shader_spirv_release(const uint32_t *spirv, int owned);
+void gfx_shader_spirv_prewarm_end(void);
 // A copy of vertex or fragment stage s that reads uniform block c4 at gl_InstanceIndex * 256 bytes (spirv_instance_c4.c,
 // for vk_exec_draw.c vk_exec_draw_merge). The vertex copy writes the instance to a flat int at Location
 // GFX_INSTANCE_C4_LOC and the fragment copy reads it there. Made on the first call and kept with s; NULL when the

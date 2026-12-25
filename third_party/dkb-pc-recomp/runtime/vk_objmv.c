@@ -318,11 +318,17 @@ static int prog_facts(const prog_t *p, ProgFacts *out, ProgEnt **ent) {
 // c4 reads at computed offsets are 12 times its influences: 84 in Donkey Kong's head shader (7 influences, bone
 // indices from Locations 6 and 7, weights from 4 and 5), 60 (5) and 96 (8) in two others disassembled for issue #580.
 // Once per program, at its first prepared draw.
-static void spv_scan(const GfxShader *s, uint64_t *comp, uint32_t *c4dyn) {
+static int spv_scan(const GfxShader *s, uint64_t *comp, uint32_t *c4dyn) {
     *comp = 0, *c4dyn = 0;
+    if (!s) return 1;
     uint64_t nw = 0;
-    const uint32_t *w = s ? gfx_shader_spirv(s, &nw) : NULL;
-    if (!w || nw < 5 || w[0] != 0x07230203u || !w[3] || w[3] > (1u << 22)) return;
+    int owned = 0;
+    const uint32_t *w = gfx_shader_spirv_acquire(s, &nw, &owned);
+    if (!w) return 0;
+    if (nw < 5 || w[0] != 0x07230203u || !w[3] || w[3] > (1u << 22)) {
+        gfx_shader_spirv_release(w, owned);
+        return 1;
+    }
     uint32_t bound = w[3], c4 = 0;
     // per id: 1 + the Location of an Input variable (0: none); constants: 1 + the value (0: not a constant)
     uint8_t *loc = calloc(bound, 1), *input = calloc(bound, 1);
@@ -357,6 +363,8 @@ static void spv_scan(const GfxShader *s, uint64_t *comp, uint32_t *c4dyn) {
     }
 done:
     free(loc), free(input), free(cval);
+    gfx_shader_spirv_release(w, owned);
+    return 1;
 }
 
 // Every recording thread calls it at every draw it prepares: after the first, one compare with the thread's last entry
@@ -391,7 +399,8 @@ void vk_objmv_note_info(const prog_t *prog, const VkPipeInfo *info, const GfxSha
     // the program is learnt at its next draw.
     uint64_t comp = 0;
     uint32_t c4dyn = 0;
-    if (vk_objmv_mode >= VK_OBJMV_MODE_VECTORS && (ubo >> 3 & 1) && (ubo >> 4 & 1)) spv_scan(vs, &comp, &c4dyn);
+    if (vk_objmv_mode >= VK_OBJMV_MODE_VECTORS && (ubo >> 3 & 1) && (ubo >> 4 & 1) && !spv_scan(vs, &comp, &c4dyn))
+        return;   // the streamed SPIR-V could not be read back: learnt at the next draw
     OBJMV_TEST_SEAM(1, e);
     plat_mutex_lock(&prog_lock);
     const int mine = __atomic_load_n(&e->serial, __ATOMIC_ACQUIRE) == prog->serial;

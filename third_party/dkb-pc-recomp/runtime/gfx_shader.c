@@ -103,6 +103,10 @@ struct GfxShader {
     uint64_t words;
     char *reflection;                                      // the service's .res.json text, parsed into the fields below
     uint64_t reflection_size;
+    uint32_t queried_mask;                                 // tex_queried | img_queried extracted in reflect()
+    uint32_t gs_input_locs;                                // cached spirv_gs_input_locs() when gs_input_locs_valid
+    uint8_t spv_packed;                                    // 1: spirv was dropped after reflect(); reload from PACK_SPV
+    uint8_t gs_input_locs_valid;
     // Reflection (reflect(), once per shader before it enters the cache)
     int stage;                                             // GFX_STAGE_*
     GfxShaderRes *res[GFX_RES_KINDS];
@@ -602,6 +606,7 @@ static int out_components_on(void) {
 }
 
 static int reflect(GfxShader *s, int flags);
+static uint32_t json_slot_mask(const char *js, const char *name);
 
 // Inserts s, or frees it and returns the entry another thread inserted first.
 static GfxShader *mem_insert(GfxShader *s) {
@@ -654,6 +659,287 @@ static int spirv_complete(const uint32_t *w, uint64_t n) {
     return i == n;
 }
 
+// ---- on-demand SPIR-V streaming from shader-cache.pack (DKB_SPIRV_STREAM, default 1 on PS5)
+// After reflect() completes, packed shaders drop s->spirv (and all shaders drop s->reflection). Pipeline/variant
+// builds call gfx_shader_spirv_acquire/release; pipeline hits never touch SPIR-V. A 24 MiB copy-LRU avoids repeated
+// SSD reads during vk_pipeline_prewarm and is freed by gfx_shader_spirv_prewarm_end().
+#define SPV_LRU_CAP (24u * 1024u * 1024u)
+#define SPV_LRU_BUCKETS 1024u
+
+typedef struct SpvLruEnt {
+    struct SpvLruEnt *prev, *next, *hnext;
+    uint8_t key[32];
+    uint8_t *data;
+    size_t size;
+} SpvLruEnt;
+
+static PlatMutex spv_lru_lock = PLAT_MUTEX_INIT;
+static SpvLruEnt *spv_lru_head, *spv_lru_tail;             // MRU -> LRU
+static SpvLruEnt *spv_lru_tab[SPV_LRU_BUCKETS];
+static size_t spv_lru_bytes;
+static int spv_lru_active;
+static volatile int64_t spv_stream_dropped_n, spv_stream_dropped_bytes, spv_stream_reloads, spv_stream_lru_hits;
+
+static int spirv_stream_on(void) {
+    static int mode = -1;
+    int m = __atomic_load_n(&mode, __ATOMIC_ACQUIRE);
+    if (m < 0) {
+        const char *e = cfg_get("DKB_SPIRV_STREAM");
+#if defined(DKB_PS5)
+        m = !(e && !strcmp(e, "0"));
+#else
+        m = e && !strcmp(e, "1");
+#endif
+        __atomic_store_n(&mode, m, __ATOMIC_RELEASE);
+    }
+    return m;
+}
+
+static uint64_t spirv_fnv_bytes(const uint32_t *w, uint64_t words) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    const uint8_t *b = (const uint8_t *)w;
+    for (uint64_t i = 0; b && i < words * 4; i++) h = (h ^ b[i]) * 0x100000001b3ull;
+    return h;
+}
+
+static unsigned spv_lru_bucket(const uint8_t key[32]) {
+    return (unsigned)(key[0] | (key[1] << 8)) & (SPV_LRU_BUCKETS - 1u);
+}
+
+static void spv_lru_unlink(SpvLruEnt *e) {
+    if (e->prev) e->prev->next = e->next;
+    else spv_lru_head = e->next;
+    if (e->next) e->next->prev = e->prev;
+    else spv_lru_tail = e->prev;
+    e->prev = e->next = NULL;
+}
+
+static void spv_lru_push_front(SpvLruEnt *e) {
+    e->prev = NULL;
+    e->next = spv_lru_head;
+    if (spv_lru_head) spv_lru_head->prev = e;
+    else spv_lru_tail = e;
+    spv_lru_head = e;
+}
+
+static void spv_lru_drop_hash(SpvLruEnt *e) {
+    SpvLruEnt **p = &spv_lru_tab[spv_lru_bucket(e->key)];
+    while (*p && *p != e) p = &(*p)->hnext;
+    if (*p) *p = e->hnext;
+    e->hnext = NULL;
+}
+
+static uint8_t *spv_lru_lookup_copy(const uint8_t key[32], size_t expected_bytes) {
+    uint8_t *out = NULL;
+    plat_mutex_lock(&spv_lru_lock);
+    if (spv_lru_active) {
+        for (SpvLruEnt *e = spv_lru_tab[spv_lru_bucket(key)]; e; e = e->hnext) {
+            if (memcmp(e->key, key, 32)) continue;
+            if (e->size == expected_bytes) {
+                out = malloc(expected_bytes);
+                if (out) {
+                    memcpy(out, e->data, expected_bytes);
+                    if (e != spv_lru_head) spv_lru_unlink(e), spv_lru_push_front(e);
+                }
+            }
+            break;
+        }
+    }
+    plat_mutex_unlock(&spv_lru_lock);
+    return out;
+}
+
+static void spv_lru_insert_copy(const uint8_t key[32], const void *data, size_t bytes) {
+    if (!bytes || bytes > SPV_LRU_CAP) return;
+    plat_mutex_lock(&spv_lru_lock);
+    if (!spv_lru_active) {
+        plat_mutex_unlock(&spv_lru_lock);
+        return;
+    }
+    unsigned b = spv_lru_bucket(key);
+    for (SpvLruEnt *e = spv_lru_tab[b]; e; e = e->hnext) {
+        if (!memcmp(e->key, key, 32)) {
+            if (e != spv_lru_head) spv_lru_unlink(e), spv_lru_push_front(e);
+            plat_mutex_unlock(&spv_lru_lock);
+            return;
+        }
+    }
+    while (spv_lru_tail && spv_lru_bytes + bytes > SPV_LRU_CAP) {
+        SpvLruEnt *old = spv_lru_tail;
+        spv_lru_unlink(old);
+        spv_lru_drop_hash(old);
+        spv_lru_bytes -= old->size;
+        free(old->data);
+        free(old);
+    }
+    SpvLruEnt *e = malloc(sizeof *e);
+    uint8_t *copy = e ? malloc(bytes) : NULL;
+    if (e && copy) {
+        memcpy(copy, data, bytes);
+        memcpy(e->key, key, 32);
+        e->data = copy;
+        e->size = bytes;
+        e->prev = e->next = NULL;
+        e->hnext = spv_lru_tab[b];
+        spv_lru_tab[b] = e;
+        spv_lru_push_front(e);
+        spv_lru_bytes += bytes;
+    } else {
+        free(copy);
+        free(e);
+    }
+    plat_mutex_unlock(&spv_lru_lock);
+}
+
+// While the boot prewarm runs, the SPIR-V that streaming drops is held here instead of being read back from the pack
+// for each pipeline (16,000 reads, 12 s of a 31 s start). The blocks lie outside the heap, so all of it goes back to the
+// system at gfx_shader_spirv_prewarm_end. DKB_SPIRV_HOLD_MB: the most to hold (0: off); past it, or when no block can
+// be had, the copy-LRU and the pack serve as before. Guarded by spv_lru_lock, live only while spv_lru_active.
+#define SPV_HOLD_BLOCK (16u * 1024u * 1024u)
+#define SPV_HOLD_BLOCKS 64u
+typedef struct SpvHeld {
+    struct SpvHeld *next;
+    uint8_t key[32];
+    size_t size;                                           // the bytes follow
+} SpvHeld;
+static struct { uint8_t *va; int64_t phys; } spv_hold_blk[SPV_HOLD_BLOCKS];
+static unsigned spv_hold_n;
+static size_t spv_hold_used = SPV_HOLD_BLOCK;              // in the last block; full: the next put opens one
+static int spv_hold_full;
+static SpvHeld *spv_hold_tab[SPV_LRU_BUCKETS];
+static int64_t spv_hold_items, spv_hold_bytes, spv_hold_hits;
+
+#if defined(DKB_PS5)
+void *dkb_ps5_dmem_block_alloc(size_t n, int64_t *phys);
+int dkb_ps5_dmem_block_free(void *va, size_t n, int64_t phys);
+#else
+static void *dkb_ps5_dmem_block_alloc(size_t n, int64_t *phys) { *phys = 0; return malloc(n); }
+static int dkb_ps5_dmem_block_free(void *va, size_t n, int64_t phys) { (void)n, (void)phys; free(va); return 1; }
+#endif
+
+static unsigned spv_hold_max_blocks(void) {
+    const unsigned default_blocks = 512u / (SPV_HOLD_BLOCK >> 20);
+    const char *e = cfg_get("DKB_SPIRV_HOLD_MB");
+    if (!e || !*e) return default_blocks;
+    char *end = NULL;
+    long mb = strtol(e, &end, 10);
+    if (end == e || *end != '\0') return default_blocks;
+    if (mb <= 0) return 0;
+    long blocks = (mb + (long)(SPV_HOLD_BLOCK >> 20) - 1) / (long)(SPV_HOLD_BLOCK >> 20);
+    return blocks > (long)SPV_HOLD_BLOCKS ? SPV_HOLD_BLOCKS : (unsigned)blocks;
+}
+
+// Copies a validated module in; without room it is simply not held.
+static void spv_hold_put(const uint8_t key[32], const void *data, size_t bytes) {
+    size_t need = (sizeof(SpvHeld) + bytes + 15) & ~(size_t)15;
+    if (!bytes || bytes > SPV_HOLD_BLOCK / 2) return;
+    unsigned max_blocks = spv_hold_max_blocks();
+    uint8_t *new_va = NULL;
+    int64_t new_phys = 0;
+    plat_mutex_lock(&spv_lru_lock);
+    for (;;) {
+        if (!spv_lru_active || spv_hold_full) goto out;
+        if (max_blocks == 0) {
+            spv_hold_full = 1;
+            goto out;
+        }
+        SpvHeld **slot = &spv_hold_tab[spv_lru_bucket(key)];
+        for (SpvHeld *h = *slot; h; h = h->next)
+            if (!memcmp(h->key, key, 32)) goto out;
+        if (need <= SPV_HOLD_BLOCK - spv_hold_used) {
+            SpvHeld *h = (SpvHeld *)(void *)(spv_hold_blk[spv_hold_n - 1].va + spv_hold_used);
+            spv_hold_used += need;
+            memcpy(h->key, key, 32);
+            h->size = bytes;
+            memcpy(h + 1, data, bytes);
+            h->next = *slot;
+            *slot = h;
+            spv_hold_items++, spv_hold_bytes += (int64_t)bytes;
+            goto out;
+        }
+        if (spv_hold_n >= max_blocks) {
+            /* Keep trying for smaller modules if the last block still has usable tail space. */
+            if (SPV_HOLD_BLOCK - spv_hold_used < sizeof(SpvHeld) + 64u) spv_hold_full = 1;
+            goto out;
+        }
+        if (new_va) {
+            spv_hold_blk[spv_hold_n].va = new_va;
+            spv_hold_blk[spv_hold_n++].phys = new_phys;
+            spv_hold_used = 0;
+            new_va = NULL;
+            continue;
+        }
+        plat_mutex_unlock(&spv_lru_lock);
+        new_va = dkb_ps5_dmem_block_alloc(SPV_HOLD_BLOCK, &new_phys);
+        plat_mutex_lock(&spv_lru_lock);
+        if (!new_va) {
+            spv_hold_full = 1;
+            goto out;
+        }
+    }
+out:
+    plat_mutex_unlock(&spv_lru_lock);
+    if (new_va) (void)dkb_ps5_dmem_block_free(new_va, SPV_HOLD_BLOCK, new_phys);
+}
+
+// A copy the caller frees (the blocks may go away as soon as the lock is dropped); NULL when not held.
+static uint8_t *spv_hold_copy(const uint8_t key[32], size_t bytes) {
+    if (!__atomic_load_n(&spv_lru_active, __ATOMIC_ACQUIRE)) return NULL;
+    uint8_t *buf = malloc(bytes);
+    if (!buf) return NULL;
+    int found = 0;
+    plat_mutex_lock(&spv_lru_lock);
+    for (SpvHeld *h = spv_lru_active ? spv_hold_tab[spv_lru_bucket(key)] : NULL; h; h = h->next) {
+        if (memcmp(h->key, key, 32)) continue;
+        if (h->size == bytes) memcpy(buf, h + 1, bytes), spv_hold_hits++, found = 1;
+        break;
+    }
+    plat_mutex_unlock(&spv_lru_lock);
+    if (!found) {
+        free(buf);
+        return NULL;
+    }
+    return buf;
+}
+
+// Caller holds spv_lru_lock.
+static void spv_hold_drop_locked(void) {
+    unsigned lost = 0;
+    if (!spv_hold_n && !spv_hold_full) return;
+    for (unsigned i = 0; i < spv_hold_n; i++)
+        lost += !dkb_ps5_dmem_block_free(spv_hold_blk[i].va, SPV_HOLD_BLOCK, spv_hold_blk[i].phys);
+    rt_log("gfx_shader: spirv-hold: %lld modules, %.1f MiB in %u blocks of 16 MiB%s, %lld hits; %u blocks not given back "
+           "(DKB_SPIRV_HOLD_MB=0: off)", (long long)spv_hold_items, (double)spv_hold_bytes / (1024.0 * 1024.0), spv_hold_n,
+           spv_hold_full ? " (limit reached)" : "", (long long)spv_hold_hits, lost);
+    memset(spv_hold_tab, 0, sizeof spv_hold_tab);
+    spv_hold_n = 0, spv_hold_used = SPV_HOLD_BLOCK, spv_hold_full = 0;
+    spv_hold_items = spv_hold_bytes = spv_hold_hits = 0;
+}
+
+void gfx_shader_spirv_prewarm_end(void) {
+    plat_mutex_lock(&spv_lru_lock);
+    __atomic_store_n(&spv_lru_active, 0, __ATOMIC_RELEASE);
+    for (SpvLruEnt *e = spv_lru_head, *next; e; e = next) {
+        next = e->next;
+        free(e->data);
+        free(e);
+    }
+    spv_lru_head = spv_lru_tail = NULL;
+    memset(spv_lru_tab, 0, sizeof spv_lru_tab);
+    spv_lru_bytes = 0;
+    spv_hold_drop_locked();
+    plat_mutex_unlock(&spv_lru_lock);
+    if (spirv_stream_on()) {
+        int64_t n = __atomic_load_n(&spv_stream_dropped_n, __ATOMIC_RELAXED);
+        int64_t bytes = __atomic_load_n(&spv_stream_dropped_bytes, __ATOMIC_RELAXED);
+        int64_t reloads = __atomic_load_n(&spv_stream_reloads, __ATOMIC_RELAXED);
+        int64_t hits = __atomic_load_n(&spv_stream_lru_hits, __ATOMIC_RELAXED);
+        rt_log("gfx_shader: spirv-stream: prewarm end (streamed=%lld dropped=%.1f MiB reloads=%lld lru_hits=%lld; "
+               "DKB_SPIRV_STREAM=0: off)", (long long)n, (double)bytes / (1024.0 * 1024.0), (long long)reloads,
+               (long long)hits);
+    }
+}
+
 // Reads <key>.spv and <key>.res.json from the pack (packed 1) or the loose files; NULL if either is missing or
 // malformed. iid: the input id, NULL when the caller sets it.
 static GfxShader *disk_load_from(const uint8_t key[32], const uint8_t *iid, int packed, int flags) {
@@ -686,7 +972,24 @@ static GfxShader *disk_load_from(const uint8_t key[32], const uint8_t *iid, int 
     s->reflection = (char *)res;
     s->reflection_size = res_size;
     if (!reflect(s, flags)) { shader_free(s); return NULL; }
+    // Before the streaming below may drop s->spirv.
     if (s->stage == GFX_STAGE_FS && out_components_on()) s->out_unstored = ~spirv_output_components(s->spirv, s->words);
+    free(s->reflection);
+    s->reflection = NULL;
+    s->reflection_size = 0;
+    if (packed && spirv_stream_on()) {
+        s->spirv_fnv = spirv_fnv_bytes(s->spirv, s->words);
+        if (s->stage == GFX_STAGE_GS) {
+            s->gs_input_locs = spirv_gs_input_locs(s->spirv, s->words);
+            s->gs_input_locs_valid = 1;
+        }
+        s->spv_packed = 1;
+        spv_hold_put(s->key, s->spirv, (size_t)(s->words * 4));   // boot prewarm only
+        free(s->spirv);
+        s->spirv = NULL;
+        plat_inc64(&spv_stream_dropped_n);
+        __atomic_add_fetch(&spv_stream_dropped_bytes, (int64_t)(s->words * 4), __ATOMIC_RELAXED);
+    }
     return s;
 }
 
@@ -1232,6 +1535,7 @@ static int reflect(GfxShader *s, int flags) {
                 a->packed || b->packed || a->type > GFX_TYPE_UINT || a->type != b->type) return 0;
         }
     }
+    s->queried_mask = json_slot_mask(js, "tex_queried") | json_slot_mask(js, "img_queried");
     return 1;
 }
 
@@ -1256,7 +1560,8 @@ static uint32_t json_slot_mask(const char *js, const char *name) {
 }
 
 static UseMask use_of(const GfxShader *s) {
-    UseMask m = {json_slot_mask(s->reflection, "tex_queried") | json_slot_mask(s->reflection, "img_queried"), 0, 0};
+    UseMask m = {s->reflection ? (json_slot_mask(s->reflection, "tex_queried") | json_slot_mask(s->reflection, "img_queried"))
+                               : s->queried_mask, 0, 0};
     if (s->stage == GFX_STAGE_VS) m.attrs = s->in_mask;
     else if (s->stage == GFX_STAGE_FS) m.fouts = s->out_mask & 0xff;
     return m;
@@ -2711,6 +3016,11 @@ void gfx_shader_prewarm(const uint8_t (*iids)[32], size_t n, const GfxShader **o
     double t0 = (double)plat_now_ms();
     memset(out, 0, n * sizeof *out);
     if (!cache_dir[0]) return;
+    if (spirv_stream_on()) {
+        plat_mutex_lock(&spv_lru_lock);
+        __atomic_store_n(&spv_lru_active, 1, __ATOMIC_RELEASE);
+        plat_mutex_unlock(&spv_lru_lock);
+    }
     uint64_t xl0 = (uint64_t)n_xlated, fail0 = (uint64_t)n_failures;
     uint8_t (*sorted)[32] = n ? malloc(n * 32) : NULL;
     if (sorted) memcpy(sorted, iids, n * 32), qsort(sorted, n, 32, iid_cmp);
@@ -2745,15 +3055,64 @@ const uint32_t *gfx_shader_spirv(const GfxShader *s, uint64_t *words) {
     return s->spirv;
 }
 
+const uint32_t *gfx_shader_spirv_acquire(const GfxShader *s, uint64_t *words, int *owned) {
+    if (owned) *owned = 0;
+    if (words) *words = 0;
+    if (!s) return NULL;
+    if (s->spirv) {
+        if (words) *words = s->words;
+        return s->spirv;
+    }
+    if (!s->spv_packed || !s->words) return NULL;
+    if (s->words > (uint64_t)SIZE_MAX / 4) return NULL;
+    size_t expected = (size_t)(s->words * 4);
+    if (__atomic_load_n(&spv_lru_active, __ATOMIC_ACQUIRE)) {
+        uint8_t *cached = spv_hold_copy(s->key, expected);
+        if (!cached && (cached = spv_lru_lookup_copy(s->key, expected))) plat_inc64(&spv_stream_lru_hits);
+        if (cached) {
+            if (words) *words = s->words;
+            if (owned) *owned = 1;
+            return (const uint32_t *)cached;
+        }
+    }
+    uint64_t sz = 0;
+    uint8_t *buf = pack_read(PACK_SPV, s->key, &sz);
+    uint32_t magic = 0;
+    if (buf && sz >= 20) memcpy(&magic, buf, 4);
+    if (!buf || sz != (uint64_t)expected || sz < 20 || magic != 0x07230203u ||
+        !spirv_complete((const uint32_t *)buf, s->words)) {
+        free(buf);
+        return NULL;
+    }
+    uint64_t want = __atomic_load_n(&s->spirv_fnv, __ATOMIC_RELAXED);
+    if (want && spirv_fnv_bytes((const uint32_t *)buf, s->words) != want) {
+        free(buf);
+        return NULL;
+    }
+    plat_inc64(&spv_stream_reloads);
+    if (__atomic_load_n(&spv_lru_active, __ATOMIC_ACQUIRE)) spv_lru_insert_copy(s->key, buf, expected);
+    if (words) *words = s->words;
+    if (owned) *owned = 1;
+    return (const uint32_t *)buf;
+}
+
+void gfx_shader_spirv_release(const uint32_t *spirv, int owned) {
+    if (owned && spirv) free((void *)spirv);
+}
+
 // The SPIR-V never changes after the shader is made, so the hash is taken on the first call and kept with the shader.
 // Threads that race on the first call compute the same value; 0 marks "not taken yet" (a real hash of 0 is just taken
 // again each time).
 uint64_t gfx_shader_spirv_fnv(const GfxShader *s) {
+    if (!s) return 0;
     uint64_t h = __atomic_load_n(&s->spirv_fnv, __ATOMIC_RELAXED);
     if (h) return h;
-    h = 0xcbf29ce484222325ull;
-    const uint8_t *b = (const uint8_t *)s->spirv;
-    for (uint64_t i = 0; b && i < s->words * 4; i++) h = (h ^ b[i]) * 0x100000001b3ull;
+    uint64_t words = 0;
+    int owned = 0;
+    const uint32_t *w = gfx_shader_spirv_acquire(s, &words, &owned);
+    if (!w) return 0;
+    h = spirv_fnv_bytes(w, words);
+    gfx_shader_spirv_release(w, owned);
     __atomic_store_n(&((GfxShader *)s)->spirv_fnv, h, __ATOMIC_RELAXED);
     return h;
 }
@@ -2783,13 +3142,17 @@ const GfxShader *gfx_shader_instance_c4(const GfxShader *s) {
             }
         }
         if (ok && ((vertex ? s->out_mask : s->in_mask) >> loc & 1)) ok = 0;
-        uint64_t words = 0;
+        uint64_t words = 0, swords = 0;
+        int sown = 0;
         unsigned chains = 0;
-        uint32_t *w = ok ? spirv_instance_c4(s->spirv, s->words, vertex, set, binding, loc, &words, &chains) : NULL;
+        const uint32_t *sw = ok ? gfx_shader_spirv_acquire(s, &swords, &sown) : NULL;
+        uint32_t *w = sw ? spirv_instance_c4(sw, swords, vertex, set, binding, loc, &words, &chains) : NULL;
+        gfx_shader_spirv_release(sw, sown);
         GfxShader *v = w ? malloc(sizeof *v) : NULL;
         if (v) {
             *v = *s;
             v->next = NULL, v->spirv = w, v->words = words, v->spirv_fnv = 0;
+            v->reflection = NULL, v->reflection_size = 0, v->spv_packed = 0, v->gs_input_locs_valid = 0;
             v->inst_c4 = NULL, v->inst_c4_state = 2, v->variant_of = s;
             GfxShaderIo io = {GFX_TYPE_SINT, 1, 0, 32};
             if (vertex) v->out[loc] = io, v->out_mask |= 1u << loc;
@@ -2808,7 +3171,14 @@ int gfx_shader_is_variant(const GfxShader *s) { return s && s->variant_of; }
 int gfx_shader_res_stage(const GfxShader *s) { return s->res_stage ? s->res_stage - 1 : s->stage; }
 
 uint32_t gfx_shader_gs_input_locs(const GfxShader *s) {
-    return s && s->stage == GFX_STAGE_GS ? spirv_gs_input_locs(s->spirv, s->words) : ~0u;
+    if (!s || s->stage != GFX_STAGE_GS) return ~0u;
+    if (s->gs_input_locs_valid) return s->gs_input_locs;
+    uint64_t words = 0;
+    int owned = 0;
+    const uint32_t *w = gfx_shader_spirv_acquire(s, &words, &owned);
+    uint32_t locs = w ? spirv_gs_input_locs(w, words) : ~0u;
+    gfx_shader_spirv_release(w, owned);
+    return locs;
 }
 
 // The copies behind vk_exec_draw.c gs_fallback (spirv_gs_fallback.h): of a vertex stage, the one that also stores its
@@ -2849,15 +3219,19 @@ const GfxShader *gfx_shader_gs_fallback(const GfxShader *s, uint32_t locs) {
                 uint32_t end = r->binding + (r->count ? r->count : 1u);
                 if (end > binding) binding = end;
             }
-        uint64_t words = 0;
-        int emits = 0;
-        uint32_t *w = s->stage == GFX_STAGE_VS ? spirv_gs_capture_vs(s->spirv, s->words, binding, locs, &words)
-                                               : spirv_gs_compute(s->spirv, s->words, binding, locs, &words, &emits);
+        uint64_t words = 0, swords = 0;
+        int emits = 0, sown = 0;
+        const uint32_t *sw = gfx_shader_spirv_acquire(s, &swords, &sown);
+        uint32_t *w = !sw ? NULL : s->stage == GFX_STAGE_VS ? spirv_gs_capture_vs(sw, swords, binding, locs, &words)
+                                                            : spirv_gs_compute(sw, swords, binding, locs, &words, &emits);
+        gfx_shader_spirv_release(sw, sown);
         GfxShader *v = calloc(1, sizeof *v);
         GfxShaderRes *res = w && v ? malloc(sizeof *res * (size_t)(s->nres[GFX_RES_SSBO] + 1)) : NULL;
+        if (!v) free(w);
         if (res) {
             *v = *s;
             v->next = NULL, v->spirv = w, v->words = words, v->spirv_fnv = 0;
+            v->reflection = NULL, v->reflection_size = 0, v->spv_packed = 0, v->gs_input_locs_valid = 0;
             v->inst_c4 = NULL, v->inst_c4_state = 2, v->gsfb = NULL, v->variant_of = s;
             v->gsfb_state = s->stage == GFX_STAGE_VS ? 0 : 2;   // the capture copy's depth stage: not made yet
             v->gsfb_emits = emits, v->gsfb_copy = 1;
@@ -2910,6 +3284,7 @@ const GfxShader *gfx_shader_gs_fallback_depth(const GfxShader *cap, const GfxSha
         if (v) {
             *v = *cap;
             v->next = NULL, v->spirv = w, v->words = words, v->spirv_fnv = 0;
+            v->reflection = NULL, v->reflection_size = 0, v->spv_packed = 0, v->gs_input_locs_valid = 0;
             v->gsfb = NULL, v->gsfb_state = 2, v->out_mask = 0;
             m->gsfb = v;
         } else {

@@ -893,12 +893,16 @@ static int geometry_subgroup_extension(const uint32_t *words, uint32_t count) {
 // evidence for either. Admit only the group families currently emitted here.
 static int geometry_subgroups(const GfxShader *s, uint8_t system_inputs) {
     uint64_t words = 0;
-    const uint32_t *w = gfx_shader_spirv(s, &words);
-    if (!w || words < 5 || !w[3] || w[3] > (1u << 16)) return 0;
+    int owned = 0;
+    const uint32_t *w = gfx_shader_spirv_acquire(s, &words, &owned);
+    if (!w || words < 5 || !w[3] || w[3] > (1u << 16)) {
+        gfx_shader_spirv_release(w, owned);
+        return 0;
+    }
     uint32_t bound = w[3], declared = 0, operations = 0;
     GeometryId *id = calloc(bound, sizeof *id);
     int ok = 0;
-    if (!id) return 0;
+    if (!id) goto done;
     for (uint64_t i = 5; i < words;) {
         uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
         if (!n || n > words - i) goto done;
@@ -945,6 +949,7 @@ static int geometry_subgroups(const GfxShader *s, uint8_t system_inputs) {
     ok = 1;
 done:
     free(id);
+    gfx_shader_spirv_release(w, owned);
     return ok;
 }
 
@@ -1000,8 +1005,13 @@ static int geometry_member(const uint32_t *w, uint64_t words, uint32_t type, uin
 static int geometry_interface(const GfxShader *s, uint32_t storage, uint32_t vertices, GeometryInterface *out) {
     memset(out, 0, sizeof *out);
     uint64_t words = 0, fixed_words = 0;
-    const uint32_t *w = gfx_shader_spirv(s, &words);
-    if (!w || words < 5 || words > (1u << 20) || !w[3] || w[3] > (1u << 16)) return 0;
+    int owned = 0;
+    const uint32_t *acquired = gfx_shader_spirv_acquire(s, &words, &owned);
+    const uint32_t *w = acquired;
+    if (!w || words < 5 || words > (1u << 20) || !w[3] || w[3] > (1u << 16)) {
+        gfx_shader_spirv_release(acquired, owned);
+        return 0;
+    }
     int stage = gfx_shader_stage(s);
     uint32_t *fixed = spirv_fixup_linked(w, words, &fixed_words, stage == GFX_STAGE_VS, clip_cull_limit());
     if (fixed) w = fixed, words = fixed_words;
@@ -1119,6 +1129,7 @@ static int geometry_interface(const GfxShader *s, uint32_t storage, uint32_t ver
     ok = 1;
 done:
     free(id), free(fixed);
+    gfx_shader_spirv_release(acquired, owned);
     return ok;
 }
 
@@ -1336,18 +1347,21 @@ static int add_stage(Bindings *B, const GfxShader *s, uint32_t off) {
 // by off), or -1. A reflection that misses a resource would otherwise hand the driver an invalid layout.
 static int module_binding_missing(const GfxShader *s, const VkDescriptorSetLayoutBinding *b, uint32_t n, uint32_t off) {
     uint64_t words = 0;
-    const uint32_t *w = gfx_shader_spirv(s, &words);
-    for (uint64_t i = 5; w && i < words;) {
+    int owned = 0, missing = -1;
+    const uint32_t *w = gfx_shader_spirv_acquire(s, &words, &owned);
+    if (!w) return 0;
+    for (uint64_t i = 5; i < words;) {
         uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
         if (!len || i + len > words) break;
         if (op == SPV_OP_DECORATE && len >= 4 && w[i + 2] == SPV_DEC_BINDING) {
             uint32_t want = w[i + 3] + (w[i + 3] >= 1 ? off : 0), j = 0;
             while (j < n && b[j].binding != want) j++;
-            if (j == n) return (int)w[i + 3];
+            if (j == n) { missing = (int)w[i + 3]; break; }
         }
         i += len;
     }
-    return -1;
+    gfx_shader_spirv_release(w, owned);
+    return missing;
 }
 
 // Checks every stage against its layout; 0 with why filled for a missing binding.
@@ -1811,10 +1825,15 @@ static uint32_t vs_union_missing(const VkPipeState *s, GfxShaderIo fin[32]) {
 
 static VkPipeline create_graphics(const VkPipeState *s, const GKey *k, const Layout *l, uint32_t fs_off) {
     if (s->gs && (l->set1 || !k->geometry_input || k->geometry_input > GFX_GEOMETRY_TRIANGLES_ADJACENCY)) return VK_NULL_HANDLE;
+    VkPipeline pipe = VK_NULL_HANDLE;
     VkShaderModule vm = VK_NULL_HANDLE, fm = VK_NULL_HANDLE, gm = VK_NULL_HANDLE;
-    uint64_t vw, fw;
-    const uint32_t *vcode = gfx_shader_spirv(s->vs, &vw);
+    uint64_t vw = 0, fw = 0, gw = 0, vw_raw = 0, fw_raw = 0, gw_raw = 0;
+    int vown = 0, fown = 0, gown = 0;
+    const uint32_t *vcode_raw = gfx_shader_spirv_acquire(s->vs, &vw_raw, &vown), *vcode = vcode_raw;
+    const uint32_t *fcode_raw = NULL, *gcode_raw = NULL;
     uint32_t *vpatched = NULL, *fpatched = NULL;
+    if (!vcode_raw) goto out;
+    vw = vw_raw;
     if (!s->gs && l->set1) {   // independent layouts: outputs from the vertex shader's union
         GfxShaderIo fin[32];
         uint32_t missing = vs_union_missing(s, fin);
@@ -1842,7 +1861,10 @@ static VkPipeline create_graphics(const VkPipeState *s, const GKey *k, const Lay
                 else vcode = vpatched, vw = n2;
             }
         }
-        const uint32_t *fcode = gfx_shader_spirv(s->fs, &fw);
+        fcode_raw = gfx_shader_spirv_acquire(s->fs, &fw_raw, &fown);
+        if (!fcode_raw) { free(vpatched); goto out; }
+        const uint32_t *fcode = fcode_raw;
+        fw = fw_raw;
         if (k->alpha && fcode) {   // before spirv_dual_source, which adds a second output at Location 0
             uint64_t n2 = 0;
             uint32_t *a = spirv_alpha_test(fcode, fw, k->alpha, k->alpha_ref, &n2);
@@ -1864,8 +1886,10 @@ static VkPipeline create_graphics(const VkPipeState *s, const GKey *k, const Lay
         if (fcode) fm = make_module(s->fs, fcode, fw);
     }
     if (s->gs) {
-        uint64_t gw = 0;
-        const uint32_t *gcode = gfx_shader_spirv(s->gs, &gw);
+        gcode_raw = gfx_shader_spirv_acquire(s->gs, &gw_raw, &gown);
+        if (!gcode_raw) { free(vpatched); free(fpatched); goto out; }
+        const uint32_t *gcode = gcode_raw;
+        gw = gw_raw;
         uint32_t off = binding_span(s->vs) - 1;
         uint32_t *patched = off && gcode ? spirv_rebind(gcode, gw, off) : NULL;
         if (gcode && (!off || patched)) gm = make_module(s->gs, patched ? patched : gcode, gw);
@@ -1875,21 +1899,20 @@ static VkPipeline create_graphics(const VkPipeState *s, const GKey *k, const Lay
     // Plain VS/FS modules retain their original fixup path and uploaded bytes.
     vm = make_module_linked(s->vs, vcode, vw, s->gs != NULL, 0);
     free(vpatched), free(fpatched);
-    VkPipeline pipe = VK_NULL_HANDLE;
     if (!vm || (s->fs && !fm) || (s->gs && !gm)) goto out;
 
     VkPipelineShaderStageCreateInfo stages[3];
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rq[3];
     const GfxShader *shaders[3] = {s->vs, s->gs, s->fs};
+    const uint32_t *raw_codes[3] = {vcode_raw, gcode_raw, fcode_raw};
+    uint64_t raw_words[3] = {vw_raw, gw_raw, fw_raw};
     VkShaderModule modules[3] = {vm, gm, fm};
     uint32_t stage_count = 0;
     for (int i = 0; i < 3; i++) if (shaders[i]) {
         VkPipelineShaderStageCreateInfo *st = &stages[stage_count];
         *st = (VkPipelineShaderStageCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
             .stage = stage_bit(gfx_shader_stage(shaders[i])), .module = modules[i], .pName = "main"};
-        uint64_t sw = 0;
-        const uint32_t *scode = gfx_shader_spirv(shaders[i], &sw);
-        pin_subgroup32(st, &rq[stage_count], scode, sw);
+        pin_subgroup32(st, &rq[stage_count], raw_codes[i], raw_words[i]);
         stage_count++;
     }
     VkVertexInputAttributeDescription va[32];
@@ -1972,6 +1995,9 @@ out:
     if (vm) vkDestroyShaderModule(P.device, vm, NULL);
     if (fm) vkDestroyShaderModule(P.device, fm, NULL);
     if (gm) vkDestroyShaderModule(P.device, gm, NULL);
+    gfx_shader_spirv_release(vcode_raw, vown);
+    gfx_shader_spirv_release(fcode_raw, fown);
+    gfx_shader_spirv_release(gcode_raw, gown);
     return pipe;
 }
 
@@ -2054,6 +2080,8 @@ static VkPipeline lib_create_in(int kind, const VkPipeState *s, const GKey *k, V
     VkPipelineColorBlendAttachmentState cba[8];
     VkPipelineColorBlendStateCreateInfo cb = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     uint32_t *patched = NULL;
+    const uint32_t *raw_code = NULL;
+    int raw_owned = 0;
     VkPipeline pipe = VK_NULL_HANDLE;
     if (kind == LIB_VI) {
         if (!P.dyn_vi) {
@@ -2070,7 +2098,9 @@ static VkPipeline lib_create_in(int kind, const VkPipeState *s, const GKey *k, V
     } else if (kind == LIB_PR) {
         const PrKey *pk = key;
         uint64_t vw, sw, n2 = 0;
-        const uint32_t *vcode = gfx_shader_spirv(s->vs, &vw), *scode = vcode;
+        raw_code = gfx_shader_spirv_acquire(s->vs, &vw, &raw_owned);
+        if (!raw_code) goto out;
+        const uint32_t *vcode = raw_code, *scode = vcode;
         sw = vw;
         if (pk->missing && (patched = spirv_add_outputs(vcode, vw, pk->missing, pk->fin, &n2))) vcode = patched, vw = n2;
         else if (pk->missing) LOG_ONCE("vk_pipeline: cannot add missing vertex outputs (mask %#x)", pk->missing);
@@ -2082,7 +2112,9 @@ static VkPipeline lib_create_in(int kind, const VkPipeState *s, const GKey *k, V
     } else if (kind == LIB_FS) {
         if (s->fs) {
             uint64_t fw, sw, n2 = 0;
-            const uint32_t *fcode = gfx_shader_spirv(s->fs, &fw), *scode = fcode;
+            raw_code = gfx_shader_spirv_acquire(s->fs, &fw, &raw_owned);
+            if (!raw_code) goto out;
+            const uint32_t *fcode = raw_code, *scode = fcode;
             sw = fw;
             uint32_t *d = NULL, *at = NULL;
             if (k->alpha && fcode) {   // before spirv_dual_source, which adds a second output at Location 0
@@ -2124,6 +2156,7 @@ static VkPipeline lib_create_in(int kind, const VkPipeState *s, const GKey *k, V
 out:
     if (m) vkDestroyShaderModule(P.device, m, NULL);
     free(patched);
+    gfx_shader_spirv_release(raw_code, raw_owned);
     return pipe;
 }
 
@@ -3135,6 +3168,7 @@ void vk_pipeline_prewarm(void) {
     free(K.file);
     K.file = NULL;
     plat_mutex_unlock(&P.lock);
+    gfx_shader_spirv_prewarm_end();
     lb_start(pr_hist, fs_hist);
 }
 
@@ -3153,16 +3187,22 @@ static void prebuild_start(void) {
 
 // A compute pipeline for cs in layout l; VK_NULL_HANDLE on failure. No lock needed (P.cache is driver-synchronised).
 static VkPipeline compute_create_in(const GfxShader *cs, const Layout *l, VkPipelineCache cache) {
-    uint64_t words;
-    const uint32_t *code = gfx_shader_spirv(cs, &words);
+    uint64_t words = 0;
+    int owned = 0;
+    const uint32_t *code = gfx_shader_spirv_acquire(cs, &words, &owned);
+    if (!code) return VK_NULL_HANDLE;
     VkShaderModule m = make_module_linked(cs, code, words, 0, l->ssbo_len);
-    if (!m) return VK_NULL_HANDLE;
+    if (!m) {
+        gfx_shader_spirv_release(code, owned);
+        return VK_NULL_HANDLE;
+    }
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rqc;
     VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
                                       .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                                                 .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main"},
                                       .flags = vk_pipeline_capture_flags(), .layout = l->layout};
     pin_subgroup32(&ci.stage, &rqc, code, words);
+    gfx_shader_spirv_release(code, owned);
     VkPipeline pipe = VK_NULL_HANDLE;
     if (cache && cache == P.cache) pcache_build_begin();
     if (vkCreateComputePipelines(P.device, cache, 1, &ci, NULL, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
@@ -3179,10 +3219,12 @@ static VkPipeline compute_create(const GfxShader *cs, const Layout *l) {
 // with the lengths in push constants (P.cs_ssbo_len). The rewrite runs on the translated module as a check; the module
 // made later (make_module_linked) is rewritten again after gfx_spirv_final.
 static int cs_lengths_rewritable(const GfxShader *cs) {
-    uint64_t words, ln = 0;
+    uint64_t words = 0, ln = 0;
     unsigned nl = 0;
-    const uint32_t *code = gfx_shader_spirv(cs, &words);
+    int owned = 0;
+    const uint32_t *code = gfx_shader_spirv_acquire(cs, &words, &owned);
     uint32_t *c = code ? spirv_ssbo_len(code, words, &ln, &nl) : NULL;
+    gfx_shader_spirv_release(code, owned);
     free(c);
     return c != NULL;
 }
@@ -4067,7 +4109,7 @@ static int pipeline_save(int try_only) {
 // The exit's save. Under the cache gate (pcache_gate_on, Intel's Windows driver) the copy waits for every build in
 // flight, and one pipeline library there took 148 s: Quit game left the game running that long (#3), as the exit
 // watchdog only starts after the saves (gfx_window.c gfx_exit_release). So the copy is tried for 5 s without blocking
-// new builds, then left: the cache file keeps what the last autosave (every 20 s) wrote, and the keys are flushed by
+// new builds, then left: the cache file keeps what the last autosave (DKB_PCACHE_EVERY) wrote, and the keys are flushed by
 // each try. Without the gate the first try copies at once, as before.
 void vk_pipeline_save(void) {
     plat_xchg32(&LB.stop, 1);
@@ -4080,7 +4122,10 @@ void vk_pipeline_save(void) {
 }
 
 // The game never shuts the device down (boot.c and the window end the process), so the cache is saved while it
-// runs: at most every 20 s, and only after new pipelines were built. New pipeline keys are appended every 2 s.
+// runs: at most every DKB_PCACHE_EVERY seconds (default 20, 300 on the PS5), and only after new pipelines were built.
+// On the PS5 the file is about 79 MiB, and reads made while it is written wait for it, the SPIR-V read back by
+// gfx_shader_spirv_acquire among them. A process that dies before a save loses compiled code only: the pipeline keys are
+// kept, and the next start builds those pipelines again. New pipeline keys are appended every 2 s.
 // The save also waits until nothing was built into the cache for DKB_PCACHE_QUIET ms (default 3000; 0 saves as soon as
 // something was), or for 2 minutes after the first build since the last save. vkGetPipelineCacheData holds the
 // driver's lock on the cache while it copies it (75-100 ms for 157-181 MiB on NVIDIA's Linux driver), and a build into
@@ -4091,7 +4136,7 @@ void vk_pipeline_save(void) {
 // the ones vk_pipeline_stats counts, come later at low priority.
 static void autosave_once(void) {
     static uint64_t last_n, last_ms, last_keys, seen_n, seen_ms, burst_ms;
-    static int quiet = -1;
+    static int quiet = -1, every;
     if (!P.ready) return;
     uint64_t now = plat_now_ms();
     if (*(volatile uint32_t *)&K.pend_n && now - last_keys >= 2000) last_keys = now, keys_flush();
@@ -4105,6 +4150,13 @@ static void autosave_once(void) {
         const char *e = cfg_get("DKB_PCACHE_QUIET");
         quiet = e && *e ? atoi(e) : 3000;
         if (quiet < 0) quiet = 0;
+#ifdef DKB_PS5
+        every = 300;
+#else
+        every = 20;
+#endif
+        const char *ev = cfg_get("DKB_PCACHE_EVERY");
+        if (ev && atoi(ev) > 0) every = atoi(ev) < 3600 ? atoi(ev) : 3600;
         if (quiet != 3000)
             rt_log("vk_pipeline: the cache autosave waits %d ms without a new pipeline or stage library (DKB_PCACHE_QUIET)", quiet);
     }
@@ -4112,7 +4164,7 @@ static void autosave_once(void) {
         if (!burst_ms) burst_ms = now;   // the first build since the last save
         seen_n = n, seen_ms = now;
     }
-    if (now - last_ms < 20000 || n == last_n) return;
+    if (now - last_ms < (uint64_t)every * 1000 || n == last_n) return;
     if (now - seen_ms < (uint64_t)quiet && now - burst_ms < 120000) return;
     if (!pipeline_save(1)) return;   // a build is in flight under the cache gate; retry on the next tick
     last_n = n, last_ms = now, burst_ms = 0;
