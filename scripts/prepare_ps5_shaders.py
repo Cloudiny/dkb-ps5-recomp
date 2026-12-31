@@ -1234,6 +1234,17 @@ def _augment_seed_nvn2_with_exefs_and_sead(
     return added + len(gs_records)
 
 
+def _stage_prepared_list(target_dir: Path) -> None:
+    """Copy the translator's variant list next to shader-cache.pack.
+
+    The runtime builds every compute pipeline it names in the background at boot. Without it, each one is built
+    while the game waits, the first time it is used.
+    """
+    src = target_dir.parent / "shaders-nvn2" / "shader-prepared.bin"
+    if src.is_file():
+        shutil.copy2(src, target_dir / src.name)
+
+
 def prepare_offline_ps5_shader_cache(
     romfs_dir: Path,
     out_dir: Path = DEFAULT_SHADER_CACHE_DIR,
@@ -1293,6 +1304,7 @@ def prepare_offline_ps5_shader_cache(
         and out_id_path.read_text(encoding="ascii").strip().lower() == base_id
         and recorded_prep_ver >= _PS5_SHADER_PREP_VERSION
     ):
+        _stage_prepared_list(target_dir)
         _log(
             f"[shaders] Reusing existing PS5 shader-cache.pack "
             f"({pack_path.stat().st_size / (1024 * 1024):.1f} MiB, xlate_id={base_id[:16]}...)"
@@ -1393,6 +1405,8 @@ def prepare_offline_ps5_shader_cache(
             if origin_src.is_file() and not (target_dir / "nvn2-origins.bin").is_file():
                 shutil.copy2(origin_src, target_dir / "nvn2-origins.bin")
                 break
+
+        _stage_prepared_list(target_dir)
 
         seed_stage_count = 0
         if seed_bin.is_file() and seed_bin.stat().st_size >= 12:

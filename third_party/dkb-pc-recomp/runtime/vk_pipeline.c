@@ -3232,7 +3232,10 @@ static int cs_lengths_rewritable(const GfxShader *cs) {
 // The layout of a compute shader in *B; NULL with *why on failure. Caller holds P.lock.
 static Layout *compute_layout(const GfxShader *cs, Bindings *B, const char **why) {
     Layout *l = NULL;
+    uint32_t local[3];
+    gfx_shader_local_size(cs, local);
     if (gfx_shader_stage(cs) != GFX_STAGE_CS) *why = "not a compute shader";
+    else if (!local[0] || !local[1] || !local[2]) *why = "a local size of 0";   // RADV divides by zero compiling one
     else if (!add_stage(B, cs, 0)) *why = "too many bindings";
     else if (!(l = layout_make(B, P.cs_ssbo_len && cs_lengths_rewritable(cs)))) *why = "descriptor layout creation failed";
     return l;
@@ -3583,8 +3586,12 @@ static void lb_start(const uint32_t pr_hist[16], const uint32_t fs_hist[4]) {
     LB.n = n;
     lb_state(pr_hist, fs_hist);
     LB.idle = 1;
-    int cpus = (int)plat_cpu_usable();
-    int t = te && *te ? atoi(te) : cpus / 4;
+#ifdef DKB_PS5
+    int dflt = 1;   // the largest compute shaders take about 500 MB each to compile
+#else
+    int dflt = (int)plat_cpu_usable() / 4;
+#endif
+    int t = te && *te ? atoi(te) : dflt;
     t = t < 1 ? 1 : t > LB_MAX_THREADS ? LB_MAX_THREADS : t;
     if ((size_t)t > n) t = (int)n;
     LB.t0 = now_ms();

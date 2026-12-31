@@ -3980,7 +3980,10 @@ size_t gfx_shader_warm_list(GfxWarmEnt **out) {
     plat_mutex_lock(&rec_io);                      // no append meanwhile
     answers_read(RC.ans_path, &ab, &an, 0);
     plat_mutex_unlock(&rec_io);
-    rec_read(prp, "TOTKSPRP", PRP_VERSION, PRP_REC, &pb, &pn);
+    if (!rec_read(prp, "TOTKSPRP", PRP_VERSION, PRP_REC, &pb, &pn)) {   // a builder ships the list with the cache pack
+        snprintf(prp, sizeof prp, "%s/shader-prepared.bin", cache_dir);
+        rec_read(prp, "TOTKSPRP", PRP_VERSION, PRP_REC, &pb, &pn);
+    }
     size_t na = an / ANS_REC, np = pn / PRP_REC, n = 0;
     GfxWarmEnt *e = calloc(na + np + 1, sizeof *e);
     Set64 seen = {0};

@@ -38,6 +38,7 @@ def test_loose_build_stages_self_contained_title_dir(tmp_path: Path, monkeypatch
             (sc_out / "shader-cache.pack").write_bytes(b"TKSPACK1")
             (sc_out / "dkb_xlate.id").write_text("a" * 64 + "\n", encoding="ascii")
             (sc_out / "nvn2-origins.bin").write_bytes(b"ORIG")
+            (sc_out / "shader-prepared.bin").write_bytes(b"TOTKSPRP")
         elif script == "gen_ps5_dkb_ini.py":
             out_idx = cmd.index("--out") + 1
             Path(cmd[out_idx]).write_text("[paths]\n", encoding="utf-8")
@@ -69,6 +70,7 @@ def test_loose_build_stages_self_contained_title_dir(tmp_path: Path, monkeypatch
     assert (title_dir / "shader-cache" / "shader-cache.pack").read_bytes() == b"TKSPACK1"
     assert (title_dir / "shader-cache" / "dkb_xlate.id").read_text(encoding="ascii").strip() == "a" * 64
     assert (title_dir / "shader-cache" / "nvn2-origins.bin").read_bytes() == b"ORIG"
+    assert (title_dir / "shader-cache" / "shader-prepared.bin").read_bytes() == b"TOTKSPRP"
     # Prompts mirrored into title_dir/romfs-patches-ps/
     assert (title_dir / "romfs-patches-ps" / "manifest.tsv").is_file()
     # --pack-romfs was passed
