@@ -123,6 +123,31 @@ def test_prepare_offline_fails_fast_on_empty_shader_pack(monkeypatch: pytest.Mon
         )
 
 
+def test_reused_shader_pack_still_gets_the_prepared_list(tmp_path: Path) -> None:
+    """A pack from an earlier build is reused as it is; the variant list must land next to it all the same."""
+    caps = pps.load_ps5_caps()
+    xlate_dir = tmp_path / "xlate"
+    xlate_dir.mkdir()
+    (xlate_dir / pps.XLATE_EXE_NAME).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (xlate_dir / pps.XLATE_EXE_NAME).chmod(0o755)
+    (xlate_dir / pps.XLATE_EXE_NAME).with_suffix(".id").write_text("a" * 64 + "\n", encoding="ascii")
+
+    out_dir = tmp_path / "build" / "shader-cache"
+    out_dir.mkdir(parents=True)
+    (out_dir / "shader-cache.pack").write_bytes(b"TKSPACK1" + bytes(2 << 20))
+    pps.write_ps5_shader_id_and_manifest(
+        out_dir=out_dir, caps=caps, base_xlate_id="a" * 64, xlate_dir=xlate_dir
+    )
+    seed_dir = tmp_path / "build" / "shaders-nvn2"
+    seed_dir.mkdir()
+    (seed_dir / "shader-prepared.bin").write_bytes(b"TOTKSPRP-LIST")
+
+    pps.prepare_offline_ps5_shader_cache(
+        romfs_dir=tmp_path / "missing", out_dir=out_dir, caps=caps, xlate_dir=xlate_dir
+    )
+    assert (out_dir / "shader-prepared.bin").read_bytes() == b"TOTKSPRP-LIST"
+
+
 def test_make_appimage_packages_prep_bin_independently_of_xlate() -> None:
     text = (pps.PROJECT_ROOT / "scripts" / "make_appimage.py").read_text(encoding="utf-8")
     assert "if xlate_bin.is_file() or prep_bin.is_file():" in text

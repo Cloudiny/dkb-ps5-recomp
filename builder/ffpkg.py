@@ -16,7 +16,12 @@ from builder.ftp_deploy import PROMPTS_DIR_NAMES, normalize_storage_root, storag
 from builder.game_source import EXEFS_REQUIRED, locate_extracted_dump
 
 DEFAULT_UFS2TOOL_DLL = PROJECT_ROOT / "tools" / "ufs2tool" / "UFS2Tool.dll"
-SHADER_CACHE_FILES: tuple[str, ...] = ("shader-cache.pack", "nvn2-origins.bin", "dkb_xlate.id")
+SHADER_CACHE_FILES: tuple[str, ...] = (
+    "shader-cache.pack",
+    "nvn2-origins.bin",
+    "dkb_xlate.id",
+    "shader-prepared.bin",
+)
 
 
 def resolve_ufs2tool_dll() -> Path:
@@ -112,7 +117,7 @@ def build_ffpkg(
       /aoc-0/{aoc-index.bin, romfs.bin}          (if present)
       /game/exefs/{main, sdk, rtld, main.npdm}
       /game/romfs/romfs.bin                      (or loose romfs/ files)
-      /shader-cache/{shader-cache.pack, nvn2-origins.bin, dkb_xlate.id}
+      /shader-cache/{shader-cache.pack, nvn2-origins.bin, dkb_xlate.id, shader-prepared.bin}
       /romfs-patches-ps/                         (western prompts overlay, if present)
       /romfs-patches-ps-nintendo/                (nintendo prompts overlay, if present)
 

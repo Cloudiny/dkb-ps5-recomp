@@ -110,6 +110,7 @@ def test_build_ffpkg_stages_all_assets_and_runs_newfs_and_fsck(
     (title_dir / "shader-cache").mkdir(parents=True)
     (title_dir / "shader-cache" / "shader-cache.pack").write_bytes(b"TKSPACK1_TITLE")
     (title_dir / "shader-cache" / "nvn2-origins.bin").write_bytes(b"ORIGINS")
+    (title_dir / "shader-cache" / "shader-prepared.bin").write_bytes(b"TOTKSPRP")
     (title_dir / "shader-cache" / "dkb_xlate.id").write_text("a" * 64 + "\n", encoding="utf-8")
     (title_dir / "romfs-patches-ps" / "Font").mkdir(parents=True)
     (title_dir / "romfs-patches-ps" / "manifest.tsv").write_text("m\n", encoding="utf-8")
@@ -194,6 +195,7 @@ def test_build_ffpkg_stages_all_assets_and_runs_newfs_and_fsck(
         "aoc-0/romfs.bin",
         "shader-cache/shader-cache.pack",
         "shader-cache/nvn2-origins.bin",
+        "shader-cache/shader-prepared.bin",
         "shader-cache/dkb_xlate.id",
         "romfs-patches-ps/manifest.tsv",
         "romfs-patches-ps/Font/Font.bfarc.zs",

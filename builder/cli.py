@@ -384,7 +384,7 @@ def format_layout(lang: str = "en", storage_root: str = "/data") -> str:
             "├── romfs-index.bin",
             "├── game/exefs/{main,sdk,rtld,main.npdm}",
             "├── game/romfs/romfs.bin",
-            "├── shader-cache/{shader-cache.pack, nvn2-origins.bin, dkb_xlate.id}",
+            "├── shader-cache/{shader-cache.pack, nvn2-origins.bin, dkb_xlate.id, shader-prepared.bin}",
             "└── romfs-patches-ps*/",
             f"{data_root}/                           [writable runtime data]",
             "├── dkb.ini",
@@ -413,6 +413,7 @@ def format_layout(lang: str = "en", storage_root: str = "/data") -> str:
             "├── shader-cache/",
             "│   ├── shader-cache.pack",
             "│   ├── nvn2-origins.bin",
+            "│   ├── shader-prepared.bin",
             "│   └── dkb_xlate.id",
             "├── mesa-cache/",
             "├── logs/",
@@ -607,7 +608,7 @@ def run_build_pipeline(
         # Rule 12b: ensure title_dir/shader-cache/ is self-contained (hyphenated name matches
         # dkb_platform_ps5.c and PS5RecompHub FTP deploy) even when shaders_dir is a sibling folder.
         title_shaders_dir = title_dir / "shader-cache"
-        for fname in ("shader-cache.pack", "dkb_xlate.id", "nvn2-origins.bin"):
+        for fname in ("shader-cache.pack", "dkb_xlate.id", "nvn2-origins.bin", "shader-prepared.bin"):
             src_f = resolved_shaders_dir / fname
             if src_f.is_file():
                 _stage_file_link_or_copy(src_f, title_shaders_dir / fname)
